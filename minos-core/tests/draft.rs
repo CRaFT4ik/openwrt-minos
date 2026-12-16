@@ -346,3 +346,80 @@ fn access_limits_and_consent_do_not_expand_boolean_contract() {
         Err(Malformed)
     ));
 }
+
+#[test]
+fn routing_graph_and_priority_survive_review_with_all_conditions() {
+    let mut d = Document::default();
+    let selector = json!({"sources":[{"ip":"2001:db8::/64"},{"mac":"02:00:00:00:00:01"}],"bridge":"br-lan","ports":[{"start":443,"end":445}],"transport":"tcp"});
+    let first = json!({"selector":selector,"domains":[{"geosite":"example@blue"},{"full":"a.example"},{"suffix":"example"},{"keyword":"test"},{"regexp":"^api[0-9]+"}],"exclude_domains":[{"full":"private.example"}],"ips":[{"geoip":"TEST"},{"ip":"198.51.100.0/24"}],"protocols":["tls","http"]});
+    let second = json!({"selector":{"sources":[],"bridge":null,"ports":[],"transport":"udp"},"domains":[],"exclude_domains":[],"ips":[],"protocols":["quic","dns"]});
+    for (i, id) in ["media", "work"].iter().enumerate() {
+        let rule = json!({"id":id,"alternatives":[first]});
+        d = approved(
+            &d,
+            json!({"section":"rules","op":"insert","id":id,"index":i,"value":rule}),
+        );
+    }
+    let rule = json!({"id":"work","alternatives":[first,second]});
+    d = approved(
+        &d,
+        json!({"section":"rules","op":"replace","id":"work","value":rule}),
+    );
+    assert_eq!(to_value(&d.rules[1]).unwrap(), rule);
+    let extra = json!({"id":"backup","strategy":"as_is","sniffing":"off","matcher":"hybrid","fake_dns":false,"geoview_ip":false,"bindings":[],"fallback":"direct"});
+    d = approved(
+        &d,
+        json!({"section":"route_profiles","op":"insert","id":"backup","index":1,"value":extra}),
+    );
+    let mut profile = json!({"id":"main","strategy":"ip_on_demand","sniffing":"override","matcher":"linear","fake_dns":true,"geoview_ip":true,"bindings":[
+ {"rule":"work","enabled":true,"fake_dns":true,"route":{"profile":"backup"}},
+ {"rule":"media","enabled":false,"fake_dns":false,"route":"default"}],"fallback":"direct"});
+    let replace =
+        |v: &Value| json!({"section":"route_profiles","op":"replace","id":v["id"],"value":v});
+    d = approved(&d, replace(&profile));
+    profile["bindings"].as_array_mut().unwrap().reverse();
+    d = approved(&d, replace(&profile));
+    assert_eq!(to_value(&d.profiles[0]).unwrap(), profile);
+    let mut cycle = extra.clone();
+    cycle["fallback"] = json!({"profile":"main"});
+    let remove = |section: &str, id: &str| json!({"section":section,"op":"remove","id":id});
+    for row in [
+        remove("rules", "media"),
+        remove("route_profiles", "main"),
+        remove("route_profiles", "backup"),
+        remove("rule_ids", "work"),
+        replace(&cycle),
+        json!({"section":"rules","op":"replace","id":"work","value":profile}),
+    ] {
+        assert!(
+            matches!(
+                Draft::default().review(&d, &request(json!({"row":row}))),
+                Err(Malformed)
+            ),
+            "{row}"
+        );
+    }
+    for (path, bad) in [
+        ("/bindings/0/rule", json!("absent")),
+        ("/bindings/0/rule", json!("work")),
+        ("/fallback", json!({"node":"absent"})),
+        ("/fallback", json!("default")),
+        ("/bindings/1/route", json!({"profile":"absent"})),
+    ] {
+        let mut invalid = profile.clone();
+        *invalid.pointer_mut(path).unwrap() = bad;
+        assert!(
+            matches!(
+                Draft::default().review(&d, &request(json!({"row":replace(&invalid)}))),
+                Err(Malformed)
+            ),
+            "{invalid}"
+        );
+    }
+    profile["bindings"] = json!([]);
+    d = approved(&d, replace(&profile));
+    d = approved(&d, remove("rules", "media"));
+    d = approved(&d, remove("route_profiles", "backup"));
+    assert_eq!(d.rules[0].id, "work");
+    assert_eq!(d.profiles.len(), 1);
+}

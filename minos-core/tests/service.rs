@@ -1043,3 +1043,95 @@ fn acl_payload_and_page_byte_caps() {
     assert_eq!(p["items"], json!(items[..n]));
     assert_eq!(page(&t, "acls", n).unwrap()["items"][0], items[n]);
 }
+
+#[test]
+fn routes_catalog_and_stale_approval_use_the_selected_graph() {
+    use minos_core::model::{Node, NodeSettings};
+    let t = Temp::new();
+    let mut d = Document::default();
+    let mut bindings = Vec::new();
+    let mut ids = Vec::new();
+    for i in 0..7 {
+        let id = format!("r{i}");
+        let node = format!("n{i}");
+        d.nodes.push(Node {
+            id: node.clone(),
+            subscription: None,
+            settings: NodeSettings::Socks {
+                host: "hidden.example".into(),
+                port: 443,
+                auth: None,
+            },
+        });
+        d.rules.push(serde_json::from_value(json!({"id":id,"alternatives":[{"selector":{"sources":[],"bridge":null,"ports":[],"transport":"both"},"domains":[{"suffix":format!("s{i}.example")}],"exclude_domains":[],"ips":[],"protocols":[]}]})).unwrap());
+        bindings.push(json!({"rule":id,"route":{"node":node},"enabled":true,"fake_dns":false}));
+        ids.push(json!({"id":id}));
+    }
+    let rules = json!(d.rules);
+    let mut store = t.store();
+    store.stage(d, 0).unwrap();
+    store.confirm(1).unwrap();
+    drop(store);
+    let server = t.start(Lab(Prepared::Guarded));
+    assert_eq!(page(&t, "rules", 0).unwrap()["items"], rules);
+    assert_eq!(page(&t, "rule_ids", 0).unwrap()["items"], json!(ids));
+    assert_eq!(
+        page(&t, "profiles", 0).unwrap()["items"],
+        json!([{"id":"main"}])
+    );
+    let mut profile = page(&t, "route_profiles", 0).unwrap()["items"][0].clone();
+    profile["bindings"] = json!(bindings);
+    profile["fallback"] = json!({"node":"n6"});
+    let row = json!({"section":"route_profiles","op":"replace","id":"main","value":profile});
+    let review = |tab| {
+        t.invoke(
+            Method::Review,
+            A,
+            tab,
+            json!({"version":1,"base_revision":"1","patch":{"row":row}}),
+        )
+        .unwrap()
+    };
+    let ack = |r: Value| json!({"version":1,"base_revision":"1","edit_id":r["edit_id"],"acknowledge_access":true});
+    let stale = ack(review(B));
+    let r = review(A);
+    assert!(!r.to_string().contains("hidden.example"));
+    assert_eq!(r["warnings"], json!(["access_change"]));
+    assert_eq!(
+        t.invoke(Method::Submit, A, A, ack(r)).unwrap()["revision"],
+        "2"
+    );
+    assert!(matches!(
+        t.invoke(Method::Submit, A, B, stale),
+        Err(Error::Conflict | Error::ExpiredEdit)
+    ));
+    assert_eq!(
+        page(&t, "route_profiles", 0).unwrap()["items"],
+        json!([profile])
+    );
+    drop(server);
+    let _g = t.start(Lab(Prepared::Guarded));
+    assert_eq!(
+        page(&t, "route_profiles", 0).unwrap()["items"],
+        json!([profile])
+    );
+}
+#[test]
+fn oversized_rule_is_never_a_partial_catalog_entry() {
+    let t = Temp::new();
+    let mut d = Document::default();
+    let domains = (0..500)
+        .map(|i| json!({"suffix":format!("host{i}.example")}))
+        .collect::<Vec<_>>();
+    d.rules.push(serde_json::from_value(json!({"id":"large","alternatives":[{"selector":{"sources":[],"bridge":null,"ports":[],"transport":"both"},"domains":domains,"exclude_domains":[],"ips":[],"protocols":[]}]})).unwrap());
+    let mut store = t.store();
+    store.stage(d, 0).unwrap();
+    store.confirm(1).unwrap();
+    drop(store);
+    let _g = t.start(Lab(Prepared::Guarded));
+    assert_eq!(page(&t, "rules", 0), Err(Error::Unavailable));
+    assert_eq!(
+        page(&t, "rule_ids", 0).unwrap()["items"],
+        json!([{"id":"large"}])
+    );
+}

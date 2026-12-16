@@ -182,6 +182,39 @@ mod tests {
         )
         .unwrap();
         assert_eq!(json!(reply)["items"][0]["port"], 10800);
+        let catalog = |section: &str| {
+            let payload = json!({"section":section,"offset":0}).to_string();
+            let reply = forward(
+                &dir,
+                Method::Catalog,
+                json!({"payload":payload}).to_string().as_bytes(),
+            )
+            .unwrap();
+            json!(reply)["items"].clone()
+        };
+        assert_eq!(catalog("rules"), json!([]));
+        assert_eq!(catalog("rule_ids"), json!([]));
+        let mut profile = catalog("route_profiles")[0].clone();
+        assert_eq!(profile["fallback"], "block");
+        profile["fallback"] = json!("direct");
+        let row = json!({"section":"route_profiles","op":"replace","id":"main","value":profile});
+        let proposal = send(
+            Method::Review,
+            &editor,
+            json!({"version":1,"base_revision":"0","patch":{"row":row}}),
+        )
+        .unwrap();
+        assert_eq!(proposal["changes"]["row"], row);
+        assert_eq!(proposal["warnings"], json!(["access_change"]));
+        assert_eq!(
+            send(
+                Method::Submit,
+                &editor,
+                json!({"version":1,"base_revision":"0","acknowledge_access":true,"edit_id":proposal["edit_id"]})
+            ),
+            Err(Error::Unavailable)
+        );
+        assert_eq!(catalog("route_profiles")[0]["fallback"], "block");
         let startup = events();
         assert_eq!(startup.as_array().unwrap().len(), 1);
         assert_eq!(startup[0]["code"], "started");

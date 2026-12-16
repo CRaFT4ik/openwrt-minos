@@ -1,6 +1,6 @@
 //! The access wire format has no field capable of carrying listener credentials.
 use super::{object, present, DraftError, DraftError::*};
-use crate::model::{Acl, Document, Listener, ListenerKind, Route};
+use crate::model::{Acl, Document, Listener, ListenerKind, Profile, Route, Rule};
 use serde::{Deserialize, Deserializer, Serialize};
 use std::net::IpAddr;
 
@@ -10,6 +10,9 @@ enum Section {
     Acls,
     Listeners,
     Profiles,
+    Rules,
+    RouteProfiles,
+    RuleIds,
     Nodes,
     Dns,
 }
@@ -41,6 +44,8 @@ impl From<&Listener> for Proxy {
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(untagged, deny_unknown_fields)]
 enum Item {
+    Rule(Rule),
+    Profile(Profile),
     Acl(Acl),
     Proxy(Proxy),
     Reference { id: String },
@@ -49,11 +54,13 @@ impl Item {
     fn matches(&self, section: Section) -> bool {
         matches!(
             (self, section),
-            (Self::Acl(_), Section::Acls)
+            (Self::Rule(_), Section::Rules)
+                | (Self::Profile(_), Section::RouteProfiles)
+                | (Self::Acl(_), Section::Acls)
                 | (Self::Proxy(_), Section::Listeners)
                 | (
                     Self::Reference { .. },
-                    Section::Profiles | Section::Nodes | Section::Dns
+                    Section::Profiles | Section::Nodes | Section::Dns | Section::RuleIds
                 )
         )
     }
@@ -114,12 +121,16 @@ impl Row {
     }
 
     pub(super) fn valid(&self) -> bool {
-        matches!(self.section, Section::Acls | Section::Listeners)
-            && self.index.is_some() == matches!(self.op, Op::Insert | Op::Move)
+        matches!(
+            self.section,
+            Section::Acls | Section::Listeners | Section::Rules | Section::RouteProfiles
+        ) && self.index.is_some() == matches!(self.op, Op::Insert | Op::Move)
             && self.value.is_some() == matches!(self.op, Op::Insert | Op::Replace)
             && self.value.as_ref().is_none_or(|v| {
                 v.matches(self.section)
                     && match v {
+                        Item::Rule(r) => r.id == self.id,
+                        Item::Profile(p) => p.id == self.id,
                         Item::Acl(a) => a.id == self.id,
                         Item::Proxy(l) => {
                             l.id == self.id && !(matches!(self.op, Op::Insert) && l.authenticated)
@@ -135,6 +146,22 @@ impl Row {
         }
         let mut d = active.clone();
         match self.section {
+            Section::Rules => self.edit(
+                &mut d.rules,
+                |r| &r.id,
+                |value, _| match value {
+                    Item::Rule(r) => Ok(r.clone()),
+                    _ => Err(Malformed),
+                },
+            )?,
+            Section::RouteProfiles => self.edit(
+                &mut d.profiles,
+                |p| &p.id,
+                |value, _| match value {
+                    Item::Profile(p) => Ok(p.clone()),
+                    _ => Err(Malformed),
+                },
+            )?,
             Section::Acls => self.edit(
                 &mut d.acls,
                 |a| &a.id,
@@ -244,7 +271,8 @@ mod pages {
             let total = match section {
                 Section::Acls => d.acls.len(),
                 Section::Listeners => d.listeners.len(),
-                Section::Profiles => d.profiles.len(),
+                Section::Profiles | Section::RouteProfiles => d.profiles.len(),
+                Section::Rules | Section::RuleIds => d.rules.len(),
                 Section::Nodes => d.nodes.len(),
                 Section::Dns => d.dns.len(),
             };
@@ -256,6 +284,11 @@ mod pages {
             let mut remaining = crate::draft::MAX_REPLY - 256;
             for i in offset..total.min(offset + PAGE) {
                 let item = match section {
+                    Section::Rules => Item::Rule(d.rules[i].clone()),
+                    Section::RouteProfiles => Item::Profile(d.profiles[i].clone()),
+                    Section::RuleIds => Item::Reference {
+                        id: d.rules[i].id.clone(),
+                    },
                     Section::Acls => Item::Acl(d.acls[i].clone()),
                     Section::Listeners => Item::Proxy(Proxy::from(&d.listeners[i])),
                     Section::Profiles => Item::Reference {
@@ -292,7 +325,7 @@ mod pages {
                 .is_ok_and(|v| v.to_string() == self.revision)
                 && self.total
                     <= match self.section {
-                        Section::Nodes | Section::Acls => 1024,
+                        Section::Nodes | Section::Acls | Section::Rules | Section::RuleIds => 1024,
                         _ => 128,
                     }
                 && self.offset <= self.total
