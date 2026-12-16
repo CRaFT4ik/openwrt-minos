@@ -41,7 +41,7 @@ pub fn compile(
         inputs.fake.as_ref().map(|pool| pool.network),
         accepted_insecure,
     )?;
-    inbound::install(doc, policy, inputs, &mut config)?;
+    inbound::install(doc, policy, inputs, &mut config, None)?;
     Ok(config)
 }
 #[cfg(target_os = "linux")]

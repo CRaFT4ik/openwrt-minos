@@ -72,11 +72,21 @@ fn selection<'a>(doc: &'a Document, o: &Origin) -> Result<&'a str, Error> {
     }
 }
 
+#[cfg(target_os = "linux")]
+pub(super) struct Adapter<'a> {
+    pub next: u16,
+    pub fronts: &'a mut Vec<crate::relay::server::Front>,
+    pub dual_stack: &'a [u16],
+}
+#[cfg(not(target_os = "linux"))]
+pub(super) type Adapter<'a> = &'a ();
+
 pub(super) fn install(
     doc: &Document,
     policy: &transit::Policy,
     i: &Inputs,
     c: &mut PrivateConfig,
+    #[allow(unused_mut, unused_variables)] mut adapter: Option<Adapter<'_>>,
 ) -> Result<(), Error> {
     // The existing one-port diversion can only select the default client.
     // A caller preparing distinct router / ACL sockets must supply separate
@@ -114,7 +124,38 @@ pub(super) fn install(
         }
         ports.insert(l.port);
         if l.kind == ListenerKind::MixedUdp {
-            program.check_udp(&l.route, i.fake.is_some())?;
+            let native = program.check_udp(&l.route, i.fake.is_some());
+            #[cfg(target_os = "linux")]
+            if let (Err(Error::UdpIsolationRequired), Some(a)) = (&native, adapter.as_mut()) {
+                if l.auth.is_some() || !i.transparent.is_empty() {
+                    return Err(Error::Unsupported);
+                }
+                program.check_relay(&l.route)?;
+                if l.bind.is_unspecified() && !a.dual_stack.contains(&l.port) {
+                    return Err(Error::Listener);
+                }
+                let port = a.next;
+                a.next = port.checked_add(2).ok_or(Error::Limit)?;
+                if port == 0
+                    || (port..a.next).any(|p| {
+                        p == dns.port() || doc.listeners.iter().any(|x| x.enabled && x.port == p)
+                    })
+                {
+                    return Err(Error::Listener);
+                }
+                let front = crate::relay::server::Front::new(SocketAddr::new(l.bind, l.port), port)
+                    .map_err(|_| Error::Listener)?;
+                // HTTP has its own parser and cannot negotiate UDP. Only the
+                // adapter can authenticate to the UDP-capable inbound.
+                program.add(json!({"listen":"127.0.0.1","port":port,"protocol":"socks","settings":{"udp":true,"auth":"password","accounts":[{"user":"relay","pass":front.key}]}}),&l.route)?;
+                program.add(
+                    json!({"listen":"127.0.0.1","port":port+1,"protocol":"http","settings":{}}),
+                    &l.route,
+                )?;
+                a.fronts.push(front);
+                continue;
+            }
+            native?;
         }
         program.add(listener(l)?, &l.route)?;
     }

@@ -9,7 +9,10 @@
 //! stuck in uninterruptible kernel sleep. Never share SIGCHLD reaping.
 pub use super::probe::HealthState;
 use super::{probe::Plan, PrivateConfig};
-use crate::model::Health;
+use crate::{
+    model::Health,
+    relay::server::{Front, Worker},
+};
 use std::{
     collections::HashSet,
     fs::{self, File},
@@ -164,7 +167,72 @@ struct Socket {
     addr: SocketAddr,
     udp: bool,
 }
+
+/// Separate local engine only. Reserve two private ports per affected
+/// listener and supply this engine's own DNS inputs and reserved pool.
+pub struct Local<'a> {
+    pub inputs: &'a super::Inputs,
+    pub health: &'a Health,
+    pub first_private: u16,
+    pub probe_ip: IpAddr,
+    pub first_probe: u16,
+    pub dual_stack: &'a [u16],
+}
+impl Local<'_> {
+    pub fn candidate(
+        &self,
+        doc: &crate::model::Document,
+        policy: &crate::transit::Policy,
+        inventory: &crate::transit::Inventory,
+        resolve: impl FnMut(&str) -> Option<IpAddr>,
+        accepted_insecure: &[&str],
+    ) -> Result<Candidate, super::Error> {
+        use super::{inbound, outbound, Error};
+        if !self.inputs.transparent.is_empty() {
+            return Err(Error::Unsupported);
+        }
+        let mut config = outbound::compile(
+            doc,
+            policy,
+            inventory,
+            resolve,
+            self.inputs.fake.as_ref().map(|p| p.network),
+            accepted_insecure,
+        )?;
+        let mut fronts = vec![];
+        inbound::install(
+            doc,
+            policy,
+            self.inputs,
+            &mut config,
+            Some(inbound::Adapter {
+                next: self.first_private,
+                fronts: &mut fronts,
+                dual_stack: self.dual_stack,
+            }),
+        )?;
+        let mut c = Candidate::new(
+            config,
+            self.health,
+            self.probe_ip,
+            self.first_probe,
+            self.dual_stack,
+        )
+        .map_err(|_| Error::Listener)?;
+        if fronts.len() > 4
+            || fronts
+                .iter()
+                .any(|f| c.plan.probes.values().any(|p| p.port == f.addr.port()))
+        {
+            return Err(Error::Limit);
+        }
+        c.fronts = fronts;
+        Ok(c)
+    }
+}
+
 pub struct Candidate {
+    fronts: Vec<Front>,
     input: Vec<u8>,
     sockets: HashSet<Socket>,
     dynamic: HashSet<u16>,
@@ -222,6 +290,7 @@ impl Candidate {
             return Err(Fault::Config);
         }
         Ok(Self {
+            fronts: vec![],
             plan,
             input,
             sockets,
@@ -313,11 +382,15 @@ fn owns(pid: u32, candidate: &Candidate, end: Instant) -> Result<bool, Fault> {
 }
 
 struct Running {
+    worker: Option<Worker>,
     process: Process,
     candidate: Candidate,
 }
 impl Running {
     fn verify(&mut self, binary: &File, end: Instant) -> Result<bool, Fault> {
+        if self.worker.as_ref().is_some_and(|w| !w.live()) {
+            return Err(Fault::Engine);
+        }
         let child = &mut self.process.child;
         if child.try_wait()?.is_some() {
             return Err(Fault::Engine);
@@ -423,6 +496,7 @@ impl Supervisor {
         }
         let process = self.launch(&c, false, end)?;
         let mut running = Running {
+            worker: None,
             process,
             candidate: c,
         };
@@ -431,6 +505,15 @@ impl Supervisor {
             pause(startup)?;
             while !running.verify(&self.binary, startup)? {
                 pause(startup)?
+            }
+        }
+        if !running.candidate.fronts.is_empty() {
+            running.worker = Some(Worker::start(
+                running.candidate.fronts.clone(),
+                running.process.child.id(),
+            )?);
+            if !running.verify(&self.binary, startup)? {
+                return Err(Fault::Engine);
             }
         }
         self.running = Some(running);
@@ -457,6 +540,7 @@ impl Supervisor {
         self.clock(synced())?;
         self.unchanged()?;
         if let Some(r) = &mut self.running {
+            r.worker.take();
             r.process.terminate()?
         }
         let previous = self.running.take().map(|r| r.candidate);
@@ -567,6 +651,7 @@ impl Supervisor {
     }
     pub fn stop(&mut self) -> Result<(), Fault> {
         if let Some(r) = &mut self.running {
+            r.worker.take();
             r.process.terminate()?
         }
         self.running = None;
@@ -601,5 +686,122 @@ mod tests {
         drop(p);
         assert!(!Path::new(&format!("/proc/{pid}")).exists());
         assert!(start.elapsed() < Duration::from_secs(3));
+    }
+}
+
+#[cfg(test)]
+#[path = "../../tests/support/snapshot.rs"]
+mod snapshot;
+#[cfg(test)]
+mod relay_tests {
+    use super::*;
+    use crate::{
+        import::{preview, Snapshot},
+        model::*,
+        transit::{Inventory, Policy},
+        xray::*,
+    };
+    fn imported() -> Document {
+        let data = serde_json::to_vec(&snapshot::fixture()).unwrap();
+        preview(Snapshot::decode(&data).unwrap())
+            .unwrap()
+            .into_candidate()
+            .unwrap()
+    }
+    fn local(d: &Document) -> Result<Candidate, Error> {
+        let inputs = Inputs {
+            resolver: "127.0.0.1:21553".parse().unwrap(),
+            transparent: vec![],
+            fake: Some(FakePool {
+                network: "198.18.0.0/16".parse().unwrap(),
+                size: 4096,
+            }),
+        };
+        Local {
+            health: &Health {
+                enabled: true,
+                timeout_secs: 3,
+                interval_secs: 60,
+                probe: Some(Secret("https://test.invalid/check".into())),
+            },
+            inputs: &inputs,
+            first_private: 23000,
+            probe_ip: "127.0.0.1".parse().unwrap(),
+            first_probe: 24000,
+            dual_stack: &[10800, 10801, 10802],
+        }
+        .candidate(
+            d,
+            &Policy::default(),
+            &Inventory::default(),
+            |_| Some("127.0.0.1".parse().unwrap()),
+            &["n1", "n2", "n3", "n4", "n5", "n6", "n7"],
+        )
+    }
+    #[test]
+    fn relay_requires_source_independent_policy() {
+        let mut d = imported();
+        local(&d).unwrap();
+        d.rules
+            .iter_mut()
+            .find(|r| r.id == "ad")
+            .unwrap()
+            .alternatives[0]
+            .selector
+            .sources
+            .push(Source::Ip("127.0.0.1".into()));
+        assert!(matches!(local(&d), Err(Error::Unsupported)));
+    }
+    #[test]
+    #[ignore = "run via lab/test_relay.py"]
+    fn relay_engine() {
+        let mut sup = Supervisor::new(
+            PathBuf::from(std::env::var("MINOS_TOOLS").unwrap()).join("xray-dist/xray"),
+            PathBuf::from(std::env::var("RELAY_ASSETS").unwrap()),
+            None,
+        )
+        .unwrap();
+        let mut d = imported();
+        // Collision on the second front must tear down the first one too.
+        let busy = std::net::UdpSocket::bind("127.0.0.1:10801").unwrap();
+        let end = Instant::now() + Duration::from_secs(5);
+        assert!(sup.start(local(&d).unwrap(), end).is_err());
+        assert!(Instant::now() < end && sup.running.is_none());
+        drop(busy);
+        for mode in ["import", "restart", "ports"] {
+            if mode == "ports" {
+                let ad = &mut d
+                    .rules
+                    .iter_mut()
+                    .find(|r| r.id == "ad")
+                    .unwrap()
+                    .alternatives[0];
+                ad.domains.clear();
+                ad.ips = vec![Destination::Ip("127.0.0.5".into())];
+                ad.selector.ports = vec![crate::model::Range {
+                    start: 22000,
+                    end: 22000,
+                }];
+            }
+            let c = local(&d).unwrap();
+            sup.start(c, Instant::now() + LOAD).unwrap();
+            let status = Command::new("python3")
+                .arg("../lab/test_relay.py")
+                .arg(mode)
+                .status()
+                .unwrap();
+            assert!(status.success());
+            assert!(sup.live(true).is_ok());
+            if mode == "restart" {
+                let r = sup.running.as_mut().unwrap();
+                r.process.terminate().unwrap();
+                let end = Instant::now() + Duration::from_secs(2);
+                while r.worker.as_ref().unwrap().live() {
+                    pause(end).unwrap()
+                }
+                assert!(sup.live(true).is_err());
+            }
+            sup.stop().unwrap();
+        }
     }
 }

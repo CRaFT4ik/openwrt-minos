@@ -124,6 +124,40 @@ impl<'a> Program<'a> {
         }
         Ok(())
     }
+
+    // The adapter changes the TCP source. Check reachable rules independently
+    // of the nested-chain cache, including shunt aliases and fallbacks.
+    #[cfg(target_os = "linux")]
+    pub fn check_relay(&self, route: &Route) -> Result<(), Error> {
+        let mut pending = vec![route];
+        let mut seen = std::collections::HashSet::new();
+        while let Some(route) = pending.pop() {
+            let Some(p) = self.profile(route)? else {
+                continue;
+            };
+            if !seen.insert(&p.id) {
+                continue;
+            }
+            pending.push(&p.fallback);
+            for b in p.bindings.iter().filter(|b| b.enabled) {
+                pending.push(&b.route);
+                let rule = self
+                    .doc
+                    .rules
+                    .iter()
+                    .find(|r| r.id == b.rule)
+                    .ok_or(Error::Document)?;
+                if rule
+                    .alternatives
+                    .iter()
+                    .any(|a| !a.selector.sources.is_empty())
+                {
+                    return Err(Error::Unsupported);
+                }
+            }
+        }
+        Ok(())
+    }
     fn redirect(&mut self) -> String {
         let outs = self.config.config["outbounds"].as_array_mut().unwrap();
         let tag = format!("jump-{}", outs.len());

@@ -20,7 +20,7 @@ pub enum HealthState {
 }
 
 pub(super) struct Probe {
-    port: u16,
+    pub(super) port: u16,
     timeout: Duration,
     interval: Duration,
     last: Option<Instant>,
