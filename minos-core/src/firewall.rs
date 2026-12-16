@@ -13,8 +13,9 @@ pub use observe::observe;
 pub type Active<'a> = Option<(&'a [u8; 32], Scope)>;
 const MAX_BYTES: usize = 4 * 1024 * 1024;
 mod receipt;
+mod wire;
 pub(crate) use receipt::Seal;
-pub use receipt::{Controller, Receipt, Scope};
+pub use receipt::{Controller, Receipt, RetirementController, Scope};
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Error {

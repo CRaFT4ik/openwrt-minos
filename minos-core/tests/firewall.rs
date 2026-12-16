@@ -126,6 +126,12 @@ fn even_agreeing_snapshots_require_guard_semantics_and_unique_handles() {
 }
 
 struct Lab(Vec<u8>);
+// The driver runs only in an empty disposable network namespace.
+impl minos_core::firewall::RetirementController for Lab {
+    fn verify_independent_barrier(&mut self) -> Result<(), Error> {
+        Ok(())
+    }
+}
 fn nft(args: &[&str], input: &str) -> Result<Vec<u8>, Error> {
     use std::{
         io::Write,
@@ -214,7 +220,8 @@ fn kernel_receipt() {
             transit::compile_with_acl(&p, &i, Some(&capture), &acl)
         }
         .unwrap();
-        let r = Receipt::install(&plan, scope, &mut lab).unwrap();
+        let (r, proof) = Receipt::install_with_retirement(&plan, scope, &mut lab).unwrap();
+        Receipt::verify_retirement(&proof, &r.bytes(), scope, &mut lab).unwrap();
         let list = lab.readback().unwrap();
         if generation == 1 {
             let mut replay = Capture(lab.0.clone(), list.clone());

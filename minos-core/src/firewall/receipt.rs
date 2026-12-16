@@ -59,8 +59,69 @@ impl Seal {
 /// A fingerprint, not a MAC. Save only in controller-private storage.
 /// Never reuse a generation ID or trust a receipt across namespace teardown.
 pub struct Receipt([u8; 32]);
+/// Trusted controller holding the exclusive lock in the pinned namespace.
+/// Check the independent forwarding barrier for both families. Maintain
+/// it continuously through retirement and subsequent reconciliation.
+pub trait RetirementController: Controller {
+    fn verify_independent_barrier(&mut self) -> Result<()>;
+}
+
 impl Receipt {
+    /// Like install, with a second private fingerprint for retirement only.
+    /// Hold the controller lock across the entire installation and storage.
+    pub fn install_with_retirement(
+        plan: &Plan,
+        scope: Scope,
+        controller: &mut impl Controller,
+    ) -> Result<(Self, [u8; 32])> {
+        let receipt = Self::commit(plan, scope, controller)?;
+        let before = super::wire::read(scope, &receipt.0)?;
+        let list = controller.readback()?;
+        Self::reopen(&receipt.0, scope, &list)?;
+        let after = super::wire::read(scope, &receipt.0)?;
+        if before != after {
+            return Err(Error::Changed);
+        }
+        let current = Snapshot::parse(&list, false)?;
+        require(current.table == after.table && current.chains.len() == after.chains.len())?;
+        for (name, c) in current.chains {
+            let (id, rules) = after
+                .chains
+                .get(format!("{name}\0").as_bytes())
+                .ok_or(Invalid)?;
+            require(
+                c.definition["handle"] == *id
+                    && c.rules
+                        .iter()
+                        .map(|r| r["handle"].as_u64())
+                        .eq(rules.iter().copied().map(Some)),
+            )?;
+        }
+        Ok((receipt, after.digest))
+    }
+
+    /// Check only immediately before retiring an independently known stale
+    /// generation under continuous lock. Never use to reopen active service,
+    /// remove the independent barrier, or bypass foreign inventory checks.
+    pub fn verify_retirement(
+        proof: &[u8; 32],
+        saved: &[u8; 32],
+        scope: Scope,
+        controller: &mut impl RetirementController,
+    ) -> Result<()> {
+        controller.verify_independent_barrier()?;
+        if super::wire::read(scope, saved)?.digest != *proof {
+            return Err(Error::Changed);
+        }
+        controller.verify_independent_barrier()
+    }
+
     pub fn install(plan: &Plan, scope: Scope, controller: &mut impl Controller) -> Result<Self> {
+        let receipt = Self::commit(plan, scope, controller)?;
+        Self::reopen(&receipt.0, scope, &controller.readback()?)?;
+        Ok(receipt)
+    }
+    fn commit(plan: &Plan, scope: Scope, controller: &mut impl Controller) -> Result<Self> {
         let b = &plan.nft_batch;
         if scope.boot == [0; 16]
             || scope.generation == 0
@@ -89,8 +150,6 @@ impl Receipt {
         require(echo.comment == marker)?;
         echo.check(plan)?;
         let receipt = Self(echo.digest(scope));
-        drop(echo);
-        Self::reopen(&receipt.0, scope, &controller.readback()?)?;
         Ok(receipt)
     }
     pub fn bytes(&self) -> [u8; 32] {
