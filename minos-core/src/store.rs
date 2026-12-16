@@ -127,9 +127,7 @@ impl Store {
             fs::TryLockError::WouldBlock => StoreError::Busy,
             fs::TryLockError::Error(_) => StoreError::Io,
         })?;
-        sync(&File::open(parent)?)?;
-        // Settle a previous process's rename before deleting any old generation.
-        sync(&directory)?;
+        // Ensure Drop unlocks even if the first durability barrier fails.
         let mut s = Self {
             root: root.into(),
             directory,
@@ -137,6 +135,13 @@ impl Store {
             state: State::default(),
             poisoned: false,
         };
+        #[cfg(test)]
+        if CUT.get() > 0 {
+            INHERITED.set(Some(s.directory.try_clone().unwrap()));
+        }
+        sync(&File::open(parent)?)?;
+        // Settle a previous process's rename before deleting any old generation.
+        sync(&s.directory)?;
         s.remove(TEMP)?;
         if s.exists(STATE)? {
             let state: State =
@@ -319,7 +324,10 @@ fn sync(file: &File) -> Result<()> {
 }
 
 #[cfg(test)]
-thread_local! {static CUT:std::cell::Cell<usize>=const{std::cell::Cell::new(0)};}
+thread_local! {
+    static CUT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static INHERITED: std::cell::Cell<Option<File>> = const { std::cell::Cell::new(None) };
+}
 fn checkpoint() {
     #[cfg(test)]
     if CUT.get() > 0 {
@@ -403,6 +411,8 @@ mod tests {
             let completed = catch_unwind(|| Store::open_for_test(&root).unwrap()).is_ok();
             assert_eq!(completed, CUT.get() != 0);
             CUT.set(0);
+            // Model a forked child retaining the locked descriptor across recovery.
+            let _inherited = INHERITED.take().unwrap();
             let s = Store::open_for_test(&root).unwrap();
             assert_eq!(s.load().unwrap().revision, 0);
             drop(s);
