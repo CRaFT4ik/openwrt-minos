@@ -196,6 +196,24 @@ mod tests {
         assert_eq!(catalog("dns"), json!([{"id":"local"}]));
         assert_eq!(catalog("subscription_schedules"), json!([]));
         assert_eq!(catalog("updates"), json!([]));
+        let row = json!({"section":"feeds","op":"insert","id":"example","index":0,"value":{"id":"example","kind":"feed"}});
+        let body = |url: &str| json!({"version":1,"base_revision":"0","patch":{"row":row},"private":{"url":url}});
+        assert!(matches!(
+            send(
+                Method::Review,
+                &editor,
+                body("http://hidden.example/marker")
+            ),
+            Err(Error::Malformed)
+        ));
+        let reply = send(
+            Method::Review,
+            &editor,
+            body("https://hidden.example/marker"),
+        )
+        .unwrap();
+        assert!(!reply.to_string().contains("marker") && reply["changes"] == json!({"row":row}));
+        assert!(catalog("feeds") == json!([]) && catalog("node_details") == json!([]));
         assert_eq!(catalog("rules"), json!([]));
         assert_eq!(catalog("rule_ids"), json!([]));
         let mut profile = catalog("route_profiles")[0].clone();

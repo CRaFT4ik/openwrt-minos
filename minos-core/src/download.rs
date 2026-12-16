@@ -3,6 +3,16 @@
 #[cfg(target_os = "linux")]
 mod http;
 mod origin;
+/// Offline validation for a changed feed. Preserve an exact HTTPS origin
+/// whenever an existing record might supply private request headers.
+pub(crate) fn accepts_feed_url(url: &str, pinned: Option<&str>) -> bool {
+    let Ok(next) = origin::Endpoint::parse(url) else {
+        return false;
+    };
+    pinned.is_none_or(|old| {
+        origin::Endpoint::parse(old).is_ok_and(|prior| prior.origin == next.origin)
+    })
+}
 mod request;
 #[cfg(target_os = "linux")]
 mod tls;

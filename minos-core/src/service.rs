@@ -476,6 +476,9 @@ impl Controller {
                         StoreError::Invalid | StoreError::TooLarge => Rejected,
                         _ => Uncertain,
                     })?;
+                // The selected generation is changing. Never retain another
+                // editor's source material across activation or rollback.
+                self.edits.retain(|_, entry| !entry.draft.has_private());
                 self.activate(&d, edit.source, revision, digest, deadline)?;
                 Ok(Reply::Submitted {
                     revision: revision.to_string(),
@@ -513,6 +516,19 @@ mod tests {
             )
             .unwrap();
         assert_eq!(controller.edits.len(), 1);
+        let scope = [2; 32];
+        let edit = serde_json::json!({"version":1,"base_revision":"0","patch":{"row":{
+            "section":"feeds","op":"insert","id":"feed","index":0,"value":{"id":"feed","kind":"feed"}
+        }},"private":{"url":"https://hidden.example/marker"}});
+        controller
+            .handle(
+                Method::Review,
+                Some(scope),
+                edit.to_string().as_bytes(),
+                at + REVIEW,
+            )
+            .unwrap();
+        assert!(controller.edits[&scope].draft.has_private());
         // Advance the boot-relative observation beyond expiry without touching any clock.
         controller.prune(at + REVIEW + Duration::from_secs(1));
         assert!(controller.edits.is_empty());

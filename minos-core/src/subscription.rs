@@ -26,6 +26,7 @@ impl std::fmt::Debug for Feed {
 }
 mod filter;
 mod parse;
+pub(crate) use parse::manual_link;
 /// Parse one complete response in memory. The caller must enforce transfer
 /// completeness and authenticate the source. Never apply partial results.
 pub fn parse(subscription: &Subscription, body: &[u8]) -> Result<Feed, Error> {

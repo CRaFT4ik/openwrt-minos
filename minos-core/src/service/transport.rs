@@ -341,8 +341,10 @@ impl Server {
             loop {
                 // Absolute boot-relative cadence. Even a stream of unrelated
                 // requests cannot indefinitely defer a controller observation.
-                let job = if !controller.uncertain && controller.runtime.periodic_observation() {
-                    let at = now()?;
+                let at = now()?;
+                controller.prune(at);
+                let mut wake = controller.edits.values().map(|e| e.expires).min();
+                if !controller.uncertain && controller.runtime.periodic_observation() {
                     let due = last_tick.max(controller.last_verified) + RENEW;
                     if at >= due {
                         // A request already handed off keeps its busy bit and
@@ -355,6 +357,11 @@ impl Server {
                         last_tick = now()?;
                         continue;
                     }
+                    wake = Some(wake.map_or(due, |expires| expires.min(due)));
+                }
+                // Expire private reviews even on an idle controller without
+                // periodic runtime observations.
+                let job = if let Some(due) = wake {
                     match rx.recv_timeout(due - at) {
                         Ok(job) => job,
                         Err(mpsc::RecvTimeoutError::Disconnected) => break,

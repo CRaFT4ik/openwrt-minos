@@ -141,6 +141,13 @@ fn authority(input: &str) -> Option<(String, String, u16, String)> {
     ))
 }
 
+pub(crate) fn manual_link(line: &str) -> Option<Vision> {
+    if line.len() > MAX_LINE || line.chars().any(char::is_control) {
+        return None;
+    }
+    parse_link(line).map(|(v, _)| v)
+}
+
 fn parse_link(line: &str) -> Option<(Vision, String)> {
     let (link, label) = line.split_once('#').unwrap_or((line, ""));
     if link.contains(char::is_whitespace) {

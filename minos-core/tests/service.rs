@@ -1233,3 +1233,111 @@ fn private_resolvers_and_subscription_sources_survive_same_identity_only() {
     }
     assert_eq!(t.store().load().unwrap().subscriptions[0].filter_mode, 3);
 }
+
+#[test]
+fn scoped_private_sources_are_consumed_and_never_reflected() {
+    let t = Temp::new();
+    let server = t.start(Lab(Prepared::Guarded));
+    let row = json!({"section":"node_details","op":"insert","id":"exit","index":0,"value":{"id":"exit","kind":"socks"}});
+    let review = |tab, host: &str| {
+        let body = json!({"version":1,"base_revision":"0","patch":{"row":row},"private":{"host":host,"port":1080}});
+        let reply = call(&t.0, Method::Review, Some(A), Some(tab), &body.to_string())?;
+        assert!(!format!("{reply:?}").contains("marker"));
+        let r = json!(reply);
+        assert!(r["changes"] == json!({"row":row}));
+        assert!(!r.to_string().contains("marker"));
+        Ok::<Value, Error>(
+            json!({"version":1,"base_revision":"0","edit_id":r["edit_id"],"acknowledge_access":true}),
+        )
+    };
+    let first = review(A, "first-marker.example").unwrap();
+    assert!(matches!(review(A, "bad marker"), Err(Error::Malformed)));
+    assert!(matches!(
+        t.invoke(Method::Submit, A, A, first),
+        Err(Error::ExpiredEdit)
+    ));
+    let cancel = review(A, "cancel-marker.example").unwrap();
+    t.invoke(Method::Cancel, A, A, json!({"edit_id":cancel["edit_id"]}))
+        .unwrap();
+    assert!(matches!(
+        t.invoke(Method::Submit, A, A, cancel),
+        Err(Error::ExpiredEdit)
+    ));
+    let mut injected = review(A, "submit-marker.example").unwrap();
+    injected["private"] = json!({"url":"https://hidden.example/foreign-marker"});
+    assert!(matches!(
+        t.invoke(Method::Submit, A, A, injected),
+        Err(Error::Malformed)
+    ));
+    let old = review(A, "old-marker.example").unwrap();
+    let current = review(A, "selected-marker.example").unwrap();
+    let other = review(B, "other-marker.example").unwrap();
+    assert!(matches!(
+        t.invoke(Method::Submit, A, A, old),
+        Err(Error::ExpiredEdit)
+    ));
+    assert!(matches!(
+        t.invoke(Method::Submit, A, B, current.clone()),
+        Err(Error::ExpiredEdit)
+    ));
+    assert!(!t.status().unwrap().to_string().contains("marker"));
+    assert!(!t.events().to_string().contains("marker"));
+    assert!(page(&t, "node_details", 0).unwrap()["items"] == json!([]));
+    t.invoke(Method::Submit, A, A, current).unwrap();
+    assert!(matches!(
+        t.invoke(Method::Submit, A, B, other),
+        Err(Error::ExpiredEdit)
+    ));
+    assert!(
+        page(&t, "node_details", 0).unwrap()["items"]
+            == json!([{"id":"exit","subscription":null,"kind":"socks","profile":null,"insecure":false,"fingerprint":null}])
+    );
+    assert!(page(&t, "nodes", 0).unwrap()["items"] == json!([{"id":"exit"}]));
+    drop(server);
+    let bytes = fs::read_to_string(t.0.join("data/generation-b")).unwrap();
+    assert!(bytes.contains("selected-marker.example"));
+    assert_eq!(bytes.matches("marker").count(), 1);
+}
+#[test]
+fn feed_url_replacement_preserves_every_other_setting() {
+    use minos_core::model::Subscription;
+    let t = Temp::new();
+    let mut d = Document::default();
+    let schedule = json!({"check":true,"automatic":true,"weekday":"monday","hour":3,"minute":45,"route":"direct"});
+    d.subscriptions.push(Subscription {
+        id: "feed".into(),
+        url: "https://hidden.example/feed-marker".into(),
+        user_agent: Some("agent-marker".into()),
+        hwid: Some("device-marker".into()),
+        schedule: serde_json::from_value(schedule).unwrap(),
+        filter_mode: 3,
+        include: vec!["include-marker".into()],
+        exclude: vec!["exclude-marker".into()],
+    });
+    let mut store = t.store();
+    store.stage(d, 0).unwrap();
+    store.confirm(1).unwrap();
+    drop(store);
+    let server = t.start(Lab(Prepared::Guarded));
+    assert!(page(&t, "feeds", 0).unwrap()["items"] == json!([{"id":"feed"}]));
+    let row =
+        json!({"section":"feeds","op":"replace","id":"feed","value":{"id":"feed","kind":"feed"}});
+    let edit = json!({"version":1,"base_revision":"1","patch":{"row":row},"private":{"url":"https://hidden.example/new-marker"}});
+    let r = t.invoke(Method::Review, A, A, edit).unwrap();
+    assert!(!r.to_string().contains("marker"));
+    t.invoke(
+        Method::Submit,
+        A,
+        A,
+        json!({"version":1,"base_revision":"1","edit_id":r["edit_id"],"acknowledge_access":true}),
+    )
+    .unwrap();
+    drop(server);
+    let bytes = fs::read_to_string(t.0.join("data/generation-a")).unwrap();
+    assert!(!bytes.contains("feed-marker"));
+    for marker in ["agent", "device", "include", "exclude", "new"] {
+        assert!(bytes.contains(&format!("{marker}-marker")));
+    }
+    let sub = &t.store().load().unwrap().subscriptions[0];
+    assert!(sub.filter_mode == 3 && sub.schedule.automatic);
+}

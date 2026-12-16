@@ -538,3 +538,173 @@ fn component_sources_and_enabled_routes_are_explicit() {
     d = approved(&d, json!({"section":"updates","op":"remove","id":"minos"}));
     assert_eq!(d.updates.len(), 4);
 }
+
+const VISION_SOURCE:&str="vless://12345678-1234-1234-1234-123456789abc@hidden.example:443?security=reality&type=tcp&encryption=none&flow=xtls-rprx-vision&sni=front.invalid&fp=chrome&pbk=hSDwCYkwp1R0i33ctD73Wg2_Og0mOBr066SpjqqbTmo&sid=01af&spx=%2Fhidden#remark";
+
+fn source_edit(
+    active: &Document,
+    row: Value,
+    private: Option<Value>,
+) -> Result<Document, minos_core::draft::DraftError> {
+    let mut draft = Draft::default();
+    let mut envelope =
+        json!({"version":1,"base_revision":active.revision.to_string(),"patch":{"row":row}});
+    if let Some(value) = private {
+        envelope["private"] = value;
+    }
+    let reply = draft.review(active, envelope.to_string().as_bytes())?;
+    let serialized = to_value(reply).unwrap();
+    assert!(serialized["changes"] == json!({"row":row}));
+    assert!(serialized["warnings"] == json!(["access_change"]));
+    assert!(serialized.as_object().unwrap().len() == 5);
+    assert!(!format!("{reply:?}").contains("hidden"));
+    let ack = json!({"version":1,"base_revision":serialized["base_revision"],"edit_id":serialized["edit_id"],"acknowledge_access":true});
+    draft.prepare(active, ack.to_string().as_bytes())
+}
+#[test]
+fn single_manual_link_is_private_and_strict() {
+    let row = json!({"section":"node_details","op":"insert","id":"exit","index":0,"value":{"id":"exit","kind":"vless"}});
+    let d = Document::default();
+    let insert = |private| source_edit(&d, row.clone(), private);
+    for private in [
+        None,
+        Some(Value::Null),
+        Some(json!({"host":"hidden.example","port":443})),
+        Some(json!({"link":VISION_SOURCE,"token":"hidden"})),
+        Some(json!({"link":VISION_SOURCE.replace("security=reality","security=tls")})),
+        Some(json!({"link":VISION_SOURCE.replace("&sid","&allowInsecure=true&sid")})),
+        Some(json!({"link":format!("{VISION_SOURCE}\n{VISION_SOURCE}")})),
+        Some(json!({"link":format!("{VISION_SOURCE}\n")})),
+    ] {
+        assert!(matches!(insert(private), Err(Malformed)));
+    }
+    let mut d = insert(Some(json!({"link":VISION_SOURCE}))).unwrap();
+    let node = json!(d.public().nodes[0]);
+    assert!(
+        node == json!({"id":"exit","subscription":null,"kind":"vless_reality_vision","insecure":false,"fingerprint":"chrome","profile":null})
+    );
+    let replace = json!({"section":"node_details","op":"replace","id":"exit","value":{"id":"exit","kind":"vless"}});
+    assert!(matches!(
+        source_edit(&d, replace.clone(), Some(json!({"link":VISION_SOURCE}))),
+        Err(NoChanges)
+    ));
+    d = source_edit(
+        &d,
+        replace,
+        Some(json!({"link":VISION_SOURCE.replace("sid=01af","sid=01ab")})),
+    )
+    .unwrap();
+    let downgrade = json!({"section":"node_details","op":"replace","id":"exit","value":{"id":"exit","kind":"socks"}});
+    assert!(source_edit(
+        &d,
+        downgrade,
+        Some(json!({"host":"hidden.example","port":1080}))
+    )
+    .is_err());
+    let mut managed = d.clone();
+    managed=source_edit(&managed,json!({"section":"feeds","op":"insert","id":"feed","index":0,"value":{"id":"feed","kind":"feed"}}),Some(json!({"url":"https://hidden.example/feed"}))).unwrap();
+    managed.nodes[0].subscription = Some("feed".into());
+    managed.validate().unwrap();
+    for (section, id) in [("node_details", "exit"), ("feeds", "feed")] {
+        assert!(source_edit(
+            &managed,
+            json!({"section":section,"op":"remove","id":id}),
+            None
+        )
+        .is_err());
+    }
+    assert!(source_edit(&managed,json!({"section":"node_details","op":"replace","id":"exit","value":{"id":"exit","kind":"vless"}}),Some(json!({"link":VISION_SOURCE}))).is_err());
+}
+#[test]
+fn source_identity_and_credentialled_origins_are_bound() {
+    use minos_core::model::{Auth, NodeSettings};
+    let mut d = Document::default();
+    let socks = json!({"id":"edge","kind":"socks"});
+    let private = json!({"host":"hidden.example","port":1080});
+    d = source_edit(
+        &d,
+        json!({"section":"node_details","op":"insert","id":"edge","index":0,"value":socks}),
+        Some(private.clone()),
+    )
+    .unwrap();
+    let row = json!({"section":"node_details","op":"replace","id":"edge","value":socks});
+    let next = json!({"host":"other.example","port":1080});
+    d = source_edit(&d, row.clone(), Some(next)).unwrap();
+    if let NodeSettings::Socks { auth, .. } = &mut d.nodes[0].settings {
+        *auth = Some(Auth {
+            username: "hidden".into(),
+            password: "hidden".into(),
+        });
+    }
+    assert!(matches!(
+        source_edit(&d, row, Some(private.clone())),
+        Err(Malformed)
+    ));
+    let shunt = json!({"section":"node_details","op":"insert","id":"via","index":1,"value":{"id":"via","kind":"shunt","profile":"main"}});
+    assert!(source_edit(&d, shunt.clone(), Some(private.clone())).is_err());
+    d = source_edit(&d, shunt, None).unwrap();
+    d.profiles[0].fallback = minos_core::model::Route::Node("edge".into());
+    assert!(source_edit(
+        &d,
+        json!({"section":"node_details","op":"remove","id":"edge"}),
+        None
+    )
+    .is_err());
+    let feed = json!({"id":"feed","kind":"feed"});
+    let insert = json!({"section":"feeds","op":"insert","id":"feed","index":0,"value":feed});
+    for url in [
+        "http://hidden.example/a",
+        "https://secret@hidden.example/a",
+        "https://127.0.0.1/a",
+        "https://hidden.example/%0A",
+    ] {
+        assert!(source_edit(&d, insert.clone(), Some(json!({"url":url}))).is_err());
+    }
+    d = source_edit(
+        &d,
+        insert,
+        Some(json!({"url":"https://HIDDEN.example/initial"})),
+    )
+    .unwrap();
+    assert!(!d.subscriptions[0].schedule.check && !d.subscriptions[0].schedule.automatic);
+    let replace = json!({"section":"feeds","op":"replace","id":"feed","value":feed});
+    for header in ["hwid", "user_agent"] {
+        let mut pinned = d.clone();
+        if header == "hwid" {
+            pinned.subscriptions[0].hwid = Some("hidden".into());
+        } else {
+            pinned.subscriptions[0].user_agent = Some("hidden".into());
+        }
+        for url in [
+            "https://other.example/next",
+            "https://hidden.example:444/next",
+            "https://hidden.example.evil.example/next",
+        ] {
+            assert!(source_edit(&pinned, replace.clone(), Some(json!({"url":url}))).is_err());
+        }
+        source_edit(
+            &pinned,
+            replace.clone(),
+            Some(json!({"url":"https://hidden.example:443/next"})),
+        )
+        .unwrap();
+    }
+    source_edit(
+        &d,
+        replace,
+        Some(json!({"url":"https://other.example/next"})),
+    )
+    .unwrap();
+    assert!(source_edit(
+        &d,
+        json!({"section":"feeds","op":"remove","id":"feed"}),
+        Some(private.clone())
+    )
+    .is_err());
+    assert!(source_edit(
+        &d,
+        json!({"section":"listeners","op":"remove","id":"proxy"}),
+        Some(private.clone())
+    )
+    .is_err());
+}

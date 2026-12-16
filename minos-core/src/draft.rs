@@ -1,5 +1,6 @@
 //! Offline, one pending review per authenticated editor. No persistence or activation.
 mod access;
+mod sources;
 #[cfg(target_os = "linux")]
 pub use access::Catalog;
 pub(crate) const MAX_EDIT: usize = 4096;
@@ -101,6 +102,8 @@ struct Edit {
     base_revision: String,
     #[serde(deserialize_with = "object")]
     patch: Patch,
+    #[serde(default, deserialize_with = "access::some_object")]
+    private: Option<sources::Input>,
 }
 
 #[derive(Deserialize)]
@@ -128,7 +131,13 @@ fn check(version: u8, base: &str, active: &Document) -> Result<(), DraftError> {
 
 #[derive(Default)]
 pub struct Draft {
-    pending: Option<Review>,
+    pending: Option<Pending>,
+}
+
+// Only the public summary is cloned into the RPC reply.
+struct Pending {
+    review: Review,
+    private: Option<sources::Input>,
 }
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -174,8 +183,15 @@ impl fmt::Debug for Review {
 
 impl Draft {
     #[cfg(target_os = "linux")]
+    pub(crate) fn has_private(&self) -> bool {
+        self.pending.as_ref().is_some_and(|p| p.private.is_some())
+    }
+
+    #[cfg(target_os = "linux")]
     pub(crate) fn matches(&self, id: &str) -> bool {
-        self.pending.as_ref().is_some_and(|r| r.edit_id == id)
+        self.pending
+            .as_ref()
+            .is_some_and(|r| r.review.edit_id == id)
     }
 
     #[cfg(target_os = "linux")]
@@ -190,8 +206,9 @@ impl Draft {
             version,
             base_revision,
             mut patch,
+            private,
         } = decode_limit(bytes, MAX_EDIT)?;
-        if patch.row.is_none() && bytes.len() > 1024 {
+        if patch.row.is_none() && (bytes.len() > 1024 || private.is_some()) {
             return Err(Malformed);
         }
         check(version, &base_revision, active)?;
@@ -200,7 +217,7 @@ impl Draft {
                 return Err(Malformed);
             }
             row.check_wire(bytes)?;
-            row.apply(active)?;
+            row.apply(active, private.as_ref())?;
         }
         patch.client_vpn = patch.client_vpn.filter(|v| *v != active.client_vpn);
         patch.router_vpn = patch.router_vpn.filter(|v| *v != active.router_vpn);
@@ -219,19 +236,20 @@ impl Draft {
         std::fs::File::open("/dev/urandom")
             .and_then(|mut file| file.read_exact(&mut nonce))
             .map_err(|_| Unavailable)?;
-        Ok(self.pending.insert(Review {
+        let review = Review {
             version,
             base_revision,
             edit_id: format!("{:032x}", u128::from_be_bytes(nonce)),
             changes: patch,
             warnings,
-        }))
+        };
+        Ok(&self.pending.insert(Pending { review, private }).review)
     }
 
     /// Consumes the reviewed edit even on failure. The caller must stage the
     /// private candidate against this same revision under the store lock.
     pub fn prepare(&mut self, active: &Document, bytes: &[u8]) -> Result<Document, DraftError> {
-        let review = self.pending.take().ok_or(ExpiredEdit)?;
+        let Pending { review, private } = self.pending.take().ok_or(ExpiredEdit)?;
         let approval: Approval = decode(bytes)?;
         check(approval.version, &approval.base_revision, active)?;
         if approval.base_revision != review.base_revision || approval.edit_id != review.edit_id {
@@ -249,7 +267,7 @@ impl Draft {
             if approval.acknowledge_access != Some(true) {
                 return Err(AccessRequired);
             }
-            return row.apply(active);
+            return row.apply(active, private.as_ref());
         }
         if approval.acknowledge_access.is_some() {
             return Err(Malformed);

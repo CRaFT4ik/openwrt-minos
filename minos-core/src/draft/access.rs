@@ -1,5 +1,10 @@
 //! The access wire format has no field capable of carrying listener credentials.
-use super::{object, present, DraftError, DraftError::*};
+use super::{
+    object, present,
+    sources::{Details, Input, Summary},
+    DraftError,
+    DraftError::*,
+};
 use crate::model::{
     Acl, Component, DnsProfile, Document, Listener, ListenerKind, NodeSettings, Profile, PublicDns,
     PublicResolver, Resolver, Route, Rule, Schedule, Update, UpdateSource,
@@ -17,6 +22,8 @@ enum Section {
     RouteProfiles,
     RuleIds,
     Nodes,
+    NodeDetails,
+    Feeds,
     Dns,
     DnsProfiles,
     SubscriptionSchedules,
@@ -50,6 +57,8 @@ impl From<&Listener> for Proxy {
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(untagged, deny_unknown_fields)]
 enum Item {
+    Source(Summary),
+    Details(Details),
     Dns(PublicDns),
     Job { id: String, schedule: Schedule },
     Rule(Rule),
@@ -62,7 +71,8 @@ impl Item {
     fn matches(&self, section: Section) -> bool {
         matches!(
             (self, section),
-            (Self::Dns(_), Section::DnsProfiles)
+            (Self::Details(_), Section::NodeDetails)
+                | (Self::Dns(_), Section::DnsProfiles)
                 | (
                     Self::Job { .. },
                     Section::SubscriptionSchedules | Section::Updates
@@ -73,7 +83,11 @@ impl Item {
                 | (Self::Proxy(_), Section::Listeners)
                 | (
                     Self::Reference { .. },
-                    Section::Profiles | Section::Nodes | Section::Dns | Section::RuleIds
+                    Section::Profiles
+                        | Section::Nodes
+                        | Section::Dns
+                        | Section::RuleIds
+                        | Section::Feeds
                 )
         )
     }
@@ -197,6 +211,7 @@ impl Row {
 
     pub(super) fn valid(&self) -> bool {
         let editable = match self.section {
+            Section::NodeDetails | Section::Feeds => !matches!(self.op, Op::Move),
             Section::SubscriptionSchedules => matches!(self.op, Op::Replace),
             Section::Acls
             | Section::Listeners
@@ -210,6 +225,11 @@ impl Row {
             && self.index.is_some() == matches!(self.op, Op::Insert | Op::Move)
             && self.value.is_some() == matches!(self.op, Op::Insert | Op::Replace)
             && self.value.as_ref().is_none_or(|v| {
+                if let Item::Source(summary) = v {
+                    return matches!(self.section, Section::NodeDetails | Section::Feeds)
+                        && summary.id == self.id
+                        && summary.valid(self.section == Section::Feeds);
+                }
                 v.matches(self.section)
                     && match v {
                         Item::Dns(d) => d.id == self.id,
@@ -220,17 +240,46 @@ impl Row {
                         Item::Proxy(l) => {
                             l.id == self.id && !(matches!(self.op, Op::Insert) && l.authenticated)
                         }
-                        Item::Reference { .. } => false,
+                        Item::Source(_) | Item::Details(_) | Item::Reference { .. } => false,
                     }
             })
     }
 
-    pub(super) fn apply(&self, active: &Document) -> Result<Document, DraftError> {
-        if !self.valid() {
+    pub(super) fn apply(
+        &self,
+        active: &Document,
+        private: Option<&Input>,
+    ) -> Result<Document, DraftError> {
+        if !self.valid() || (private.is_some() && !matches!(self.value, Some(Item::Source(_)))) {
             return Err(Malformed);
         }
         let mut d = active.clone();
         match self.section {
+            Section::NodeDetails => {
+                if active
+                    .nodes
+                    .iter()
+                    .any(|n| n.id == self.id && n.subscription.is_some())
+                {
+                    return Err(Malformed);
+                }
+                self.edit(
+                    &mut d.nodes,
+                    |n| &n.id,
+                    |value, old| match value {
+                        Item::Source(s) => s.node(old, private),
+                        _ => Err(Malformed),
+                    },
+                )?;
+            }
+            Section::Feeds => self.edit(
+                &mut d.subscriptions,
+                |s| &s.id,
+                |value, old| match value {
+                    Item::Source(s) => s.feed(old, private),
+                    _ => Err(Malformed),
+                },
+            )?,
             Section::DnsProfiles => {
                 if matches!(self.op, Op::Remove)
                     && active
@@ -337,9 +386,11 @@ impl Row {
             }
             (Op::Replace, Some(i), None, Some(v)) => {
                 let updated = build(v, Some(&rows[i]))?;
-                // Credentials are retained unchanged, so masked equality suffices here.
-                if serde_json::to_vec(&updated).map_err(|_| Malformed)?
-                    == serde_json::to_vec(&rows[i]).map_err(|_| Malformed)?
+                // The source builders compare private fields before returning.
+                // All other edits retain credentials and can compare masked views.
+                if !matches!(self.value, Some(Item::Source(_)))
+                    && serde_json::to_vec(&updated).map_err(|_| Malformed)?
+                        == serde_json::to_vec(&rows[i]).map_err(|_| Malformed)?
                 {
                     return Err(NoChanges);
                 }
@@ -399,10 +450,10 @@ mod pages {
                 Section::Listeners => d.listeners.len(),
                 Section::Profiles | Section::RouteProfiles => d.profiles.len(),
                 Section::Rules | Section::RuleIds => d.rules.len(),
-                Section::Nodes => d.nodes.len(),
+                Section::Nodes | Section::NodeDetails => d.nodes.len(),
                 Section::Dns | Section::DnsProfiles => d.dns.len(),
                 Section::Updates => d.updates.len(),
-                Section::SubscriptionSchedules => d.subscriptions.len(),
+                Section::SubscriptionSchedules | Section::Feeds => d.subscriptions.len(),
             };
             if offset > total {
                 return Err(Malformed);
@@ -412,6 +463,10 @@ mod pages {
             let mut remaining = crate::draft::MAX_REPLY - 256;
             for i in offset..total.min(offset + PAGE) {
                 let item = match section {
+                    Section::NodeDetails => Item::Details(Details::from(&d.nodes[i])),
+                    Section::Feeds => Item::Reference {
+                        id: d.subscriptions[i].id.clone(),
+                    },
                     Section::DnsProfiles => Item::Dns(PublicDns::from(&d.dns[i])),
                     Section::SubscriptionSchedules => Item::Job {
                         id: d.subscriptions[i].id.clone(),
@@ -462,7 +517,11 @@ mod pages {
                 .is_ok_and(|v| v.to_string() == self.revision)
                 && self.total
                     <= match self.section {
-                        Section::Nodes | Section::Acls | Section::Rules | Section::RuleIds => 1024,
+                        Section::Nodes
+                        | Section::NodeDetails
+                        | Section::Acls
+                        | Section::Rules
+                        | Section::RuleIds => 1024,
                         Section::Updates => 5,
                         _ => 128,
                     }
