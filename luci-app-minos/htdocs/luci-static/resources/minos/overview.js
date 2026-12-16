@@ -42,6 +42,19 @@ function show(node, text) {
 		node.textContent = text;
 }
 
+function guide() {
+	const scenarios = [
+		['Устройства в сети', 'Включите «VPN для клиентов», чтобы направлять трафик по правилам Minos. Если при сбое VPN прямой выход недопустим, оставьте Kill Switch включённым. Защищённые устройства могут временно остаться без интернета.'],
+		['Приложения роутера', 'Включите «VPN для роутера», если самому роутеру нужен VPN. Для устройств в сети этот флажок не нужен. Ответы на входящие SSH-подключения с WAN идут напрямую.'],
+		['Изменение маршрута', 'Выберите «Проверить изменения», сверьте список и нажмите «Подтвердить». Дождитесь обновления строк «Сейчас». Для Kill Switch проверьте статус «Защита действует». Если видите «Нет данных», проверьте связь с роутером и дождитесь актуального статуса.'],
+		['Подписки и порты', 'После обновления подписки перезапускать файрвол вручную не нужно. Чтобы открыть порт, настройте правило в разделе межсетевого экрана LuCI и примените его там.']
+	];
+	return E('details', { class: 'minos-guide' }, [
+		E('summary', {}, ['Когда применять изменения']),
+		E('dl', {}, scenarios.flatMap(([label, hint]) => [E('dt', {}, [label]), E('dd', {}, [hint])]))
+	]);
+}
+
 return baseclass.extend({
 	create({ canEdit, review, prepare, cancel } = {}) {
 		const editable = canEdit === true && [review, prepare, cancel].every(fn => typeof fn === 'function');
@@ -78,7 +91,8 @@ return baseclass.extend({
 			...rows,
 			E('p', {}, ['Kill Switch не распространяется на роутер, исключения ACL и локальные прокси с прямым выходом.']),
 			danger, alert, consent,
-			E('div', { class: 'minos-actions' }, [reset, action, confirmation])
+			E('div', { class: 'minos-actions' }, [reset, action, confirmation]),
+			guide()
 		]);
 
 		function patch() {
