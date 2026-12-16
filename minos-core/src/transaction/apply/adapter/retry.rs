@@ -38,6 +38,29 @@ mod tests {
         }
     }
     #[test]
+    fn backoff_maintains_continuity_before_due_and_before_guard_acquisition() {
+        let start = Instant::now();
+        for delay in [4, 8, 16, 32, 60] {
+            let due = start + Duration::from_secs(delay);
+            let mut expires = start + Duration::from_secs(10);
+            for seconds in (4..=delay).step_by(4) {
+                let at = start + Duration::from_secs(seconds);
+                let ready = retry_due(at, due, || {
+                    require(at < expires)?;
+                    expires = at + Duration::from_secs(10);
+                    Ok(())
+                })
+                .unwrap();
+                assert_eq!(ready, at == due);
+            }
+            // In the guest guard acquisition alone took three seconds.
+            assert!(due + Duration::from_secs(3) < expires);
+            for at in [start, due] {
+                assert!(retry_due(at, due, || Err(invalid())).is_err());
+            }
+        }
+    }
+    #[test]
     fn long_outage_does_not_restart_the_budget() {
         let mut b = Backoff::default();
         let mut now = Instant::now();
@@ -80,6 +103,13 @@ impl Backoff {
     }
 }
 
+// The wait is longer than the topology lease. Sample on every timer
+// tick, including the due tick before entering a slow guard acquisition.
+fn retry_due(now: Instant, due: Instant, reobserve: impl FnOnce() -> Result<()>) -> Result<bool> {
+    reobserve()?;
+    Ok(now >= due)
+}
+
 fn still_down(loss: PathLoss, check: impl FnOnce() -> Result<bool>) -> Result<bool> {
     Ok(loss == PathLoss::Peer(Transient::Disconnect) && check()?)
 }
@@ -88,6 +118,15 @@ fn stage<T>(label: &'static str, result: Result<T>) -> Result<T> {
 }
 
 impl<S: Environment> Adapter<S> {
+    // Renew only by matching a full snapshot on the original uninterrupted
+    // watch. An expired or invalid watch can never recover here.
+    fn continuity(&mut self, doc: &Document, ticket: Ticket) -> Result<()> {
+        self.current(doc, ticket)?;
+        self.safety.custody(self.machine.log.state(), doc)?;
+        let live = self.machine.live.as_mut().ok_or_else(invalid)?;
+        verified(live.e.reobserve())?;
+        self.current(doc, ticket)
+    }
     fn intact(&mut self, doc: &Document, ticket: Ticket) -> Result<()> {
         require(
             self.safety.allow_recovery()
@@ -140,6 +179,8 @@ impl<S: Environment> Adapter<S> {
     fn wait(&mut self, ticket: Ticket, loss: PathLoss) -> Result<()> {
         // Return the independent guard to the watcher between attempts. It
         // remains installed if the last attempt reached the relaunch boundary.
+        let live = self.machine.live.as_mut().ok_or_else(invalid)?;
+        verified(live.e.reobserve())?;
         self.machine.log.writer.shield = None;
         let due = self
             .retry
@@ -159,8 +200,10 @@ impl<S: Environment> Adapter<S> {
         require(self.active.is_none())?;
         verified(authority.check())?;
         let doc = verified(authority.store().load())?;
-        self.current(&doc, ticket)?;
-        if Instant::now() < due {
+        if !stage(
+            "backoff continuity",
+            retry_due(Instant::now(), due, || self.continuity(&doc, ticket)),
+        )? {
             return Ok(());
         }
         self.retry.waiting = None;
@@ -189,6 +232,7 @@ impl<S: Environment> Adapter<S> {
             return stage("retry scheduling", self.wait(ticket, loss));
         }
         for index in 0..2 {
+            stage("engine continuity", self.continuity(&doc, ticket))?;
             self.rescue()?;
             verified(authority.check())?;
             let engine = &mut self.machine.running.as_mut().ok_or_else(invalid)?.engines[index];
@@ -201,6 +245,7 @@ impl<S: Environment> Adapter<S> {
         }
         self.rescue()?;
         verified(authority.check())?;
+        stage("publication continuity", self.continuity(&doc, ticket))?;
         stage("publication", self.publish(&doc, ticket, authority))?;
         self.retry.backoff.success(Instant::now());
         eprintln!("minos: confirmed generation recovered");
