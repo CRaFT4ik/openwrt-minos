@@ -151,6 +151,8 @@ pub fn call(
         Method::Jobs => 6,
         Method::Site => 7,
         Method::Resolver => 8,
+        Method::Recovery => 9,
+        Method::Reconnect => 10,
     });
     if !matches!(
         method,
@@ -160,6 +162,7 @@ pub fn call(
             | Method::Jobs
             | Method::Site
             | Method::Resolver
+            | Method::Recovery
     ) {
         let digest = Sha256::new()
             .chain_update(token(editor)?.as_bytes())
@@ -238,6 +241,8 @@ fn decode_reply(method: Method, bytes: &[u8]) -> Result<Reply, Error> {
         (Method::Jobs, Reply::Jobs(page)) => page.valid(),
         (Method::Site, Reply::Site(report)) => report.valid(),
         (Method::Resolver, Reply::Resolver(report)) => report.valid(),
+        (Method::Recovery, Reply::Recovery(state)) => state.valid(),
+        (Method::Reconnect, Reply::Queued { queued }) => *queued,
         (Method::Review, Reply::Review(review)) => review.valid(),
         (Method::Cancel, Reply::Cancelled {}) => true,
         (Method::Events, Reply::Events { events }) => events.len() <= super::events::LIMIT,
@@ -265,11 +270,13 @@ impl Job {
             [6, body @ ..] => (Method::Jobs, None, body),
             [7, body @ ..] => (Method::Site, None, body),
             [8, body @ ..] => (Method::Resolver, None, body),
+            [9, body @ ..] => (Method::Recovery, None, body),
             [4, body @ ..] => (Method::Events, None, body),
-            [id @ 1..=3, rest @ ..] if rest.len() >= 32 => {
+            [id @ (1..=3 | 10), rest @ ..] if rest.len() >= 32 => {
                 let method = match id {
                     1 => Method::Review,
                     2 => Method::Cancel,
+                    10 => Method::Reconnect,
                     _ => Method::Submit,
                 };
                 let scope: Scope = rest[..32].try_into().map_err(|_| Denied)?;

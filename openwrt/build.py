@@ -57,6 +57,7 @@ def manifest(bins, version):
         (bins["minos-rpcd"], "usr/libexec/rpcd/minos", 0o755),
         (files / "etc/init.d/minos", "etc/init.d/minos", 0o755),
         (files / "etc/config/minos", "etc/config/minos", 0o600),
+        (files / "lib/upgrade/keep.d/minos", "lib/upgrade/keep.d/minos", 0o644),
         (files / acl, acl, 0o644),
     ]
     content = [(ui / "root" / menu, menu, 0o644)]

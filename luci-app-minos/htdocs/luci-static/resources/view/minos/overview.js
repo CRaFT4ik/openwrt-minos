@@ -10,6 +10,8 @@ const access = rpc.declare({
 });
 const status = rpc.declare({ object: 'minos', method: 'status', reject: true });
 const events = rpc.declare({ object: 'minos', method: 'events', reject: true });
+const recovery = rpc.declare({ object:'minos',method:'recovery',reject:true });
+const reconnect = rpc.declare({ object:'minos',method:'reconnect',params:['tab','payload'],reject:true });
 const resolver = rpc.declare({ object:'minos', method:'resolver', reject:true });
 const site = rpc.declare({ object: 'minos', method: 'site', reject: true });
 const jobs = rpc.declare({ object:'minos', method:'jobs', params:['payload'], reject:true });
@@ -96,6 +98,70 @@ async function snapshot() {
 	catch (error) {
 		return { data: null, error };
 	}
+}
+
+function recoveryPanel() {
+	const heading = E('strong'), detail = E('p'), notice = E('p',{role:'status'});
+	const retry = E('button',{type:'button','class':'btn cbi-button cbi-button-action'},'Повторить подключение');
+	const node = E('section',{id:'minos-recovery',hidden:true},[heading,detail,retry,notice]);
+	const tab = Array.from(window.crypto.getRandomValues(new Uint8Array(16)),
+		n=>n.toString(16).padStart(2,'0')).join('');
+	const permitted = async()=> (await bounded(access('ubus','minos','reconnect')))?.access===true;
+	let epoch=0, grant, used, writing=false;
+	function reset() {
+		node.hidden=true;
+		retry.disabled=true;
+		grant=null;
+	}
+	retry.addEventListener('click',async()=>{
+		const g=grant, deadline=g?.end;
+		if (!g || writing || retry.disabled || document.hidden || Date.now()>=g.end) return;
+		writing=true;
+		retry.disabled=true;
+		try {
+			if (!await permitted() || grant!==g || document.hidden || Date.now()>=Math.min(deadline,g.end)) return;
+			used=g.ticket;
+			const reply=await request(reconnect,tab,JSON.stringify({revision:g.revision,ticket:g.ticket}));
+			if (grant?.ticket===used)
+				notice.textContent=reply.queued===true ? 'Попытка поставлена в очередь.' : 'Результат неизвестен. Дождитесь обновления.';
+		}
+		catch (_) {
+			if (grant?.ticket===used) notice.textContent='Результат неизвестен. Дождитесь обновления.';
+		}
+		finally { writing=false; }
+	});
+	return {node,async update(data,end) {
+		const token=++epoch;
+		if (!data || data.runtime!==null || !data.revision || document.hidden) return reset();
+		if (grant && grant.revision!==data.revision) reset();
+		try {
+			const r=await request(recovery);
+			if (token!==epoch) return;
+			if (r.revision!==data.revision || !['waiting','exhausted','queued'].includes(r.state) ||
+				!['peer','engine'].includes(r.cause) || typeof r.direct!=='boolean' ||
+				!Number.isInteger(r.seconds) || r.seconds<0 || r.seconds>60 ||
+				!Number.isInteger(r.attempt) || r.attempt<1 || r.attempt>5 ||
+				(r.state!=='waiting' && r.attempt!==5) ||
+				(r.state==='queued' && r.seconds!==0) ||
+				(r.ticket!==null && (r.state!=='exhausted' || r.seconds!==0 ||
+					typeof r.ticket!=='string' || !/^[0-9a-f]{32}$/.test(r.ticket)))) return reset();
+			const canRetry=r.ticket!==null && await permitted();
+			if (token!==epoch) return;
+			if (document.hidden || Date.now()>=end) return reset();
+			heading.textContent=r.cause==='peer' ? 'VPN-сервер недоступен' : 'Процесс Xray остановился';
+			const action = r.state==='waiting' ? 'Попытка '+r.attempt+' из 5 через '+r.seconds+' с.' :
+				r.state==='queued' ? 'Попытка поставлена в очередь.' :
+				'Автоматические попытки закончились.'+(r.seconds ? ' Повтор будет доступен через '+r.seconds+' с.' : '');
+			detail.textContent=action+(r.direct ? ' Прямой прокси остаётся под контролем Minos.' : '');
+			if (!r.ticket || r.ticket!==used) notice.textContent='';
+			if (canRetry && grant?.revision===r.revision && grant.ticket===r.ticket) grant.end=end;
+			else grant=canRetry ? {revision:r.revision,ticket:r.ticket,end} : null;
+			retry.hidden=!canRetry;
+			retry.disabled=!canRetry || writing || r.ticket===used;
+			node.hidden=false;
+		}
+		catch (_) { if(token===epoch) reset(); }
+	}};
 }
 
 function sitePanel() {
@@ -430,6 +496,7 @@ return view.extend({
 	render([tab, initial]) {
 		const log = journal();
 		const schedules = scheduledFeeds();
+		const outage = recoveryPanel();
 		const network = sitePanel(), dns = resolverPanel();
 		const rowTab = tab && Array.from(window.crypto.getRandomValues(new Uint8Array(16)),
 			n => n.toString(16).padStart(2,'0')).join('');
@@ -474,6 +541,7 @@ return view.extend({
 			submitting = true;
 			try {
 				rows.suspend();
+				outage.update(null);
 				schedules.update(null); network.update(null); dns.update(null);
 				if (scope === rowTab)
 					panel.update(null,'pending');
@@ -490,12 +558,14 @@ return view.extend({
 			const remaining = Math.min(5000, expires - Date.now());
 			if (data && remaining > 0) {
 				panel.update(data);
+				outage.update(data,expires);
 				rows.update(data,expires);
 				schedules.update(data); network.update(data); dns.update(data);
-				expiry = window.setTimeout(() => {panel.update(null); rows.update(null,0); schedules.update(null); network.update(null); dns.update(null);}, remaining);
+				expiry = window.setTimeout(() => {panel.update(null); outage.update(null); rows.update(null,0); schedules.update(null); network.update(null); dns.update(null);}, remaining);
 			}
 			else {
 				panel.update(null, error);
+				outage.update(null);
 				rows.update(null,0);
 				schedules.update(null); network.update(null); dns.update(null);
 			}
@@ -518,6 +588,6 @@ return view.extend({
 		display(initial);
 		poll.add(log.refresh, 3);
 		poll.add(refresh, 3);
-		return [E('link', { rel: 'stylesheet', href: L.resource('minos/overview.css') }), panel.node, network.node, dns.node, rows.node, schedules.node, log.node];
+		return [E('link', { rel: 'stylesheet', href: L.resource('minos/overview.css') }), panel.node, outage.node, network.node, dns.node, rows.node, schedules.node, log.node];
 	}
 });

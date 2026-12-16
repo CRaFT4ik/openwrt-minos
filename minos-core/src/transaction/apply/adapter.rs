@@ -392,6 +392,17 @@ impl<S: Environment> Runtime for Adapter<S> {
     fn recovery_pending(&self) -> bool {
         self.retry.waiting.is_some()
     }
+    fn recovery(&mut self, doc: &Document) -> crate::service::RecoveryStatus {
+        self.recovery_status(doc)
+    }
+    fn request_retry(
+        &mut self,
+        doc: &Document,
+        ticket: &str,
+        end: std::time::Duration,
+    ) -> std::result::Result<(), crate::service::Error> {
+        self.request(doc, ticket, end)
+    }
     fn maintain(&mut self, lease: crate::service::Recovery<'_>) {
         if self.restore(lease.0).is_err() {
             eprintln!("minos: recovery unavailable");
