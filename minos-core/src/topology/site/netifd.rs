@@ -42,6 +42,20 @@ struct Device {
     #[serde(rename = "hw-tc-offload")]
     hardware: Option<bool>,
 }
+impl Device {
+    // netifd uses a generic type for Linux interfaces. In that case
+    // devtype is needed to distinguish Ethernet from other devices.
+    fn agrees(&self, expected: &str, issues: &mut BTreeSet<Blocker>) -> bool {
+        if self.kind == "dsa" || self.devtype.as_deref() == Some("dsa") {
+            issues.insert(Blocker::Dsa);
+        }
+        match self.kind.as_str() {
+            "Network device" => expected != "bridge" && self.devtype.as_deref() == Some(expected),
+            kind => kind == expected && self.devtype.as_deref().is_none_or(|v| v == expected),
+        }
+    }
+}
+
 #[derive(PartialEq, Eq)]
 pub(super) struct Net {
     interfaces: BTreeMap<String, Interface>,
@@ -187,14 +201,10 @@ impl Net {
             issues.insert(Blocker::Netifd);
             return Some(idx);
         };
-        if !dev.up
+        if !dev.agrees(link.kind.as_deref().unwrap_or("ethernet"), issues)
+            || !dev.up
             || dev.present == Some(false)
             || dev.carrier == Some(false)
-            || (dev.kind == "bridge") != (side.kind == Kind::Bridge)
-            || dev
-                .devtype
-                .as_deref()
-                .is_some_and(|k| (k == "bridge") != (side.kind == Kind::Bridge))
         {
             issues.insert(fault);
         }
@@ -208,7 +218,8 @@ impl Net {
                 || policy::validate_link(p, Role::Port).is_err()
                 || inv.addresses.iter().any(|a| a.index == id && a.scope == 0)
                 || self.devices.get(&p.name).is_none_or(|d| {
-                    d.present == Some(false)
+                    !d.agrees(p.kind.as_deref().unwrap_or("ethernet"), issues)
+                        || d.present == Some(false)
                         || d.carrier.is_some_and(|v| v != p.carrier)
                         || d.up != (p.flags & 1 != 0)
                 })

@@ -177,3 +177,19 @@ fn named_docker_exclusion_requires_veth_membership_and_never_grants_ownership() 
     inv.links.get_mut(&6).unwrap().master = Some(2);
     assert_eq!(assess(&input, &inv, &net, Offload::Clear).docker.matched, 0);
 }
+
+#[test]
+fn kernel_and_device_types_must_agree_for_ports_and_both_roles() {
+    let (inv, dump, devices) = fixture();
+    for name in ["port-private", "wan-private", "bridge-private"] {
+        for (field, kind) in [("devtype", "dsa"), ("devtype", "unknown"), ("type", "bad")] {
+            let mut dev = devices.clone();
+            dev[name][field] = json!(kind);
+            let result = report(&inv, &dump, &dev);
+            assert_eq!(result.state, State::Unsupported);
+            if kind == "dsa" {
+                assert!(result.blockers.contains(&Blocker::Dsa));
+            }
+        }
+    }
+}
