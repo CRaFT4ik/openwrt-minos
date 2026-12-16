@@ -2,7 +2,7 @@
 //! invocation of a program is part of the end-user protocol.
 mod activation;
 pub(crate) use activation::Authority;
-pub use activation::{Completion, Outcome, Preparation, Prepared};
+pub use activation::{ActivationBudget, Completion, Outcome, Preparation, Prepared};
 mod transport;
 use crate::{
     draft::{decode, Draft, DraftError, Review},
@@ -123,6 +123,12 @@ impl Observation {
             },
         })
     }
+    pub(crate) fn timely(self) -> bool {
+        now()
+            .ok()
+            .and_then(|at| self.fresh(self.revision, Duration::ZERO, at))
+            .is_some()
+    }
     fn fresh(self, revision: u64, since: Duration, end: Duration) -> Option<Facts> {
         (self.revision == revision && self.at > since && end.checked_sub(self.at)? < OBSERVATION)
             .then_some(self.facts)
@@ -133,6 +139,11 @@ impl Observation {
 /// calls. The transport never waits on clients while a transition is owned.
 /// A client timeout cannot cancel an already started durable transaction.
 pub trait Runtime: Send + 'static {
+    /// One shared deadline across preparation and completion, including
+    /// verification and any rollback. Independent evidence expires as usual.
+    fn activation_budget(&self) -> ActivationBudget {
+        ActivationBudget::STANDARD
+    }
     /// Read-only gate for status and submit. Certify independent reconciliation with the
     /// confirmed document before any activation, including after process death.
     /// Store::open can already have discarded an interrupted pending document.
@@ -142,9 +153,18 @@ pub trait Runtime: Send + 'static {
     fn ready(&mut self, _confirmed: &Document) -> bool {
         false
     }
+    /// Request autonomous full observations on the same single writer.
+    /// The periodic check cannot extend a lost lease or grant authority
+    /// after a scheduling stall.
+    fn periodic_observation(&self) -> bool {
+        false
+    }
     fn observe(&mut self, _confirmed: &Document) -> Option<Observation> {
         None
     }
+    /// Revoke all runtime evidence and stop owned children if the controller
+    /// loses authority, including between preparation and completion.
+    fn quarantine(&mut self) {}
     /// Establish and verify the guarded candidate beneath independent rescue.
     /// Both private snapshots are ephemeral. Never log or retain them.
     fn prepare(&mut self, phase: Preparation<'_>) -> Prepared;
@@ -195,9 +215,10 @@ struct Controller {
     runtime: Box<dyn Runtime>,
     edits: HashMap<Scope, Entry>,
     since: Duration,
+    last_verified: Duration,
     uncertain: bool,
 }
-fn source(doc: &Document) -> Result<[u8; 32], Error> {
+pub(crate) fn source(doc: &Document) -> Result<[u8; 32], Error> {
     Ok(Sha256::digest(crate::private::encode(doc).map_err(|_| Error::Unavailable)?).into())
 }
 impl Controller {
@@ -211,11 +232,13 @@ impl Controller {
             }
         })?;
         store.load().map_err(|_| Uncertain)?;
+        let since = now()?;
         Ok(Self {
             store,
             runtime: Box::new(runtime),
             edits: HashMap::new(),
-            since: now()?,
+            since,
+            last_verified: since,
             uncertain: false,
         })
     }
@@ -243,6 +266,7 @@ impl Controller {
         let result = self.execute(method, scope, payload, end);
         if matches!(result, Err(Uncertain)) {
             self.uncertain = true;
+            self.runtime.quarantine();
             self.edits.clear()
         }
         result
@@ -257,7 +281,7 @@ impl Controller {
     ) -> Result<(), Error> {
         let candidate = self.staged(digest)?;
         let start = now().map_err(|_| Uncertain)?;
-        let end = start + activation::BUDGET;
+        let end = start + self.runtime.activation_budget().duration();
         let phase = Preparation::new(&self.store, confirmed, &candidate, digest, end);
         let authority = phase.authority();
         phase.check()?;
@@ -295,6 +319,9 @@ impl Controller {
         }
         authority.check()?;
         self.since = now().map_err(|_| Uncertain)?;
+        if !matches!(prepared, Prepared::Rejected) {
+            self.last_verified = self.since;
+        }
         if !committed {
             // The old revision is current again. Its earlier approvals
             // must not cross this intervening runtime generation.
@@ -348,7 +375,11 @@ impl Controller {
                     None
                 };
                 self.store.check_activation(None).map_err(|_| Uncertain)?;
-                let runtime = obs.and_then(|o| o.fresh(d.revision, self.since, now().ok()?));
+                let end = now()?;
+                let runtime = obs.and_then(|o| o.fresh(d.revision, self.since, end));
+                if runtime.is_some() {
+                    self.last_verified = end;
+                }
                 Ok(Reply::Status {
                     revision: d.revision.to_string(),
                     policy: Policy {

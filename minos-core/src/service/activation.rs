@@ -7,6 +7,18 @@ use Error::Uncertain;
 
 pub(super) const BUDGET: Duration = Duration::from_secs(30);
 
+/// Opaque boot-relative activation budget. Only the internal machine
+/// adapter can select the longer bound for two engine transitions.
+#[derive(Clone, Copy)]
+pub struct ActivationBudget(Duration);
+impl ActivationBudget {
+    pub(super) const STANDARD: Self = Self(BUDGET);
+    pub(crate) const ENGINE: Self = Self(Duration::from_secs(75));
+    pub(crate) fn duration(self) -> Duration {
+        self.0
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 pub enum Prepared {
     /// Candidate verified with Kill Switch on under continuous independent
@@ -37,7 +49,10 @@ pub(crate) struct Authority<'a> {
 }
 impl<'a> Authority<'a> {
     pub(crate) fn current(store: &'a Store) -> Result<Self, Error> {
-        let authority = Self::confirmed(store, now()? + BUDGET);
+        Self::with_budget(store, ActivationBudget::STANDARD)
+    }
+    pub(crate) fn with_budget(store: &'a Store, budget: ActivationBudget) -> Result<Self, Error> {
+        let authority = Self::confirmed(store, now()? + budget.duration());
         authority.check()?;
         Ok(authority)
     }

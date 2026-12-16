@@ -22,6 +22,7 @@ use std::{
 };
 use Error::*;
 
+const RENEW: Duration = Duration::from_secs(4);
 const MAX: usize = 1 + 32 + 1024;
 const CLIENTS: usize = 16;
 const READ: Duration = Duration::from_secs(1);
@@ -296,15 +297,42 @@ impl Server {
         let busy = Arc::new(AtomicBool::new(false));
         let occupied = busy.clone();
         let worker = thread::Builder::new().spawn(move || {
-            while let Ok(job) = rx.recv() {
+            let mut last_tick = now()?;
+            loop {
+                // Absolute boot-relative cadence. Even a stream of unrelated
+                // requests cannot indefinitely defer a controller observation.
+                let job = if !controller.uncertain && controller.runtime.periodic_observation() {
+                    let at = now()?;
+                    let due = last_tick.max(controller.last_verified) + RENEW;
+                    if at >= due {
+                        // A request already handed off keeps its busy bit and
+                        // original deadline. Never consume a client's job here.
+                        let queued = occupied.swap(true, Ordering::AcqRel);
+                        let _ = controller.handle(Method::Status, None, b"{}", at + READ);
+                        if !queued {
+                            occupied.store(false, Ordering::Release);
+                        }
+                        last_tick = now()?;
+                        continue;
+                    }
+                    match rx.recv_timeout(due - at) {
+                        Ok(job) => job,
+                        Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                        Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                    }
+                } else {
+                    let Ok(job) = rx.recv() else { break };
+                    job
+                };
                 let result = controller.handle(job.method, job.scope, &job.body, job.end);
                 occupied.store(false, Ordering::Release);
                 respond(&job.stream, result)
             }
+            Ok::<_, Error>(())
         })?;
         let result = self.serve(stop, &tx, &busy, &worker);
         drop(tx);
-        worker.join().map_err(|_| Uncertain)?;
+        worker.join().map_err(|_| Uncertain)??;
         result
     }
     fn serve(
@@ -312,7 +340,7 @@ impl Server {
         stop: &AtomicBool,
         tx: &mpsc::SyncSender<Job>,
         busy: &AtomicBool,
-        worker: &thread::JoinHandle<()>,
+        worker: &thread::JoinHandle<Result<(), Error>>,
     ) -> Result<(), Error> {
         let mut waiting: Vec<(Socket, Duration)> = Vec::with_capacity(CLIENTS);
         while !stop.load(Ordering::Acquire) {

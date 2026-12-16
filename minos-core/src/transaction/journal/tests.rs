@@ -438,3 +438,20 @@ fn stale_group() {
     }
     fs::remove_dir_all(path).unwrap();
 }
+
+#[test]
+fn live_writer_cannot_erase_missing_or_stale_witness() {
+    let path = lab("witness");
+    let mut log = Log::open(Writer::lab(&path), true).unwrap();
+    let old = fs::read(log.durable.path(".witness")).unwrap();
+    log.burn().unwrap();
+    let current = fs::read(log.durable.path(".witness")).unwrap();
+    fs::write(log.durable.path(".witness"), old).unwrap();
+    assert!(log.change(Change::Degrade).is_err());
+    fs::write(log.durable.path(".witness"), current).unwrap();
+    fs::remove_file(log.runtime.path(".witness")).unwrap();
+    assert!(log.change(Change::Degrade).is_err());
+    assert!(!log.runtime.path(".witness").exists());
+    drop(log);
+    fs::remove_dir_all(path).unwrap();
+}

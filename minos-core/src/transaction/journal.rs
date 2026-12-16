@@ -151,6 +151,15 @@ impl Pair {
         self.sequence = seq;
         Ok(Some(value))
     }
+    // A live writer must never repair missing or divergent journal bytes.
+    fn verify<T: Serialize>(&self, value: &T) -> Result<()> {
+        let expected = serde_json::to_vec(value)?;
+        for suffix in ["", ".witness"] {
+            let (seq, bytes) = self.read(suffix)?.ok_or_else(invalid)?;
+            require(seq == self.sequence && bytes[40..] == expected)?;
+        }
+        Ok(())
+    }
     fn save<T: Serialize>(&mut self, value: &T) -> Result<()> {
         let seq = self.sequence.checked_add(1).ok_or_else(invalid)?;
         let mut bytes = vec![0; 32];
@@ -291,6 +300,27 @@ fn cut() {
     tests::cut();
 }
 impl Log {
+    fn verify_writer(&self) -> Result<()> {
+        self.check()?;
+        require(self.armed)?;
+        self.durable.verify(&Allocation {
+            high: self.high,
+            boot: self.boot(),
+        })?;
+        self.runtime.verify(&self.record)
+    }
+    pub(super) fn verify_live(&self) -> Result<()> {
+        self.verify_writer()?;
+        let state = self.state();
+        require(
+            self.live_incumbent
+                && !self.live_candidate
+                && state.incumbent.is_some()
+                && state.candidate.is_none()
+                && state.pending.is_none()
+                && !state.degraded,
+        )
+    }
     pub(super) fn state(&self) -> &State {
         &self.record.state
     }
@@ -298,8 +328,7 @@ impl Log {
         self.record.identity.boot
     }
     pub(super) fn change(&mut self, change: Change<'_>) -> Result<()> {
-        self.check()?;
-        require(self.armed)?;
+        self.verify_writer()?;
         let incumbent = match change {
             Change::Activate(_) => true,
             Change::Discard(Target::Incumbent) | Change::Degrade | Change::TableAbsent => false,

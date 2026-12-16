@@ -1,5 +1,6 @@
 //! Private controller entry. Rescue is external and must survive the writer.
 //! No operation here releases it, including successful retirement.
+mod adapter;
 use super::{
     journal::{require, Log},
     recover::*,
@@ -56,7 +57,7 @@ trait Safety {
     /// A name, index or group match alone cannot supply it after watch loss.
     fn lifetime(&self, g: &Generation) -> Result<()>;
     fn synced(&self) -> bool;
-    fn settings(&self) -> Result<dispatch::Settings<'_>>;
+    fn settings(&self, doc: &Document) -> Result<dispatch::Settings<'_>>;
     fn resolve(&self, name: &str) -> Option<std::net::IpAddr>;
     fn accepted_insecure(&self) -> &[&str];
     fn engines(&self) -> Result<(Supervisor, Supervisor)>;
@@ -151,11 +152,7 @@ impl Machine {
             self.live = None;
             // Stop our own children even on journal poison. The independent
             // barrier remains mandatory until all shutdowns have been verified.
-            if let Some(mut r) = self.running.take() {
-                for engine in &mut r.engines {
-                    let _ = engine.stop();
-                }
-            }
+            self.stop_owned();
             let _ = self.log.change(Change::Degrade);
         }
         result
@@ -185,7 +182,7 @@ impl Machine {
             )?;
         }
         if launch {
-            let settings = s.settings()?;
+            let settings = s.settings(doc)?;
             self.stage(s, request, Stage::Prepare(settings.clone()))?;
             self.stage(s, request, Stage::Launch(settings))
         } else {
@@ -421,15 +418,26 @@ impl Machine {
         self.check_engines(s)?;
         s.services(doc, self.running.is_some())
     }
+    fn stop_owned(&mut self) {
+        if let Some(mut r) = self.running.take() {
+            for engine in &mut r.engines {
+                let _ = engine.stop();
+            }
+        }
+    }
     fn check_engines(&mut self, s: &impl Safety) -> Result<()> {
+        self.engine_pids(s).map(drop)
+    }
+    fn engine_pids(&mut self, s: &impl Safety) -> Result<[Option<u32>; 2]> {
+        let mut ids = [None; 2];
         if let Some(r) = &mut self.running {
-            for (engine, needed) in r.engines.iter_mut().zip(r.needed) {
+            for ((engine, needed), id) in r.engines.iter_mut().zip(r.needed).zip(&mut ids) {
                 if needed {
-                    verified(engine.ready(s.synced()))?;
+                    *id = Some(verified(engine.ready(s.synced()))?);
                 }
             }
         }
-        Ok(())
+        Ok(ids)
     }
     fn route(&mut self, e: &mut Evidence, t: Target, index: usize, add: bool) -> Result<()> {
         let g = self.log.state().get(t)?;

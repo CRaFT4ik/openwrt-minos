@@ -2,6 +2,9 @@ import fcntl
 import os
 from pathlib import Path
 import subprocess
+import select
+import socket
+import struct
 import sys
 import tempfile
 import time
@@ -65,6 +68,103 @@ class Transaction(unittest.TestCase):
     @unittest.skipUnless(os.environ.get("MINOS_TOOLS"), "requires isolated Xray")
     def test_engines(self):
         self.run_stage(["MINOS_ENGINES=1"])
+
+    @unittest.skipUnless(os.environ.get("MINOS_TOOLS"), "requires isolated Xray")
+    def test_switching(self):
+        from lab import test_topology
+        setup = test_topology.KernelTopology()
+        setup.setUp()
+        self.addCleanup(setup.doCleanups)
+        setup.setup_policy()
+        names = setup.net.names
+        captures = []
+        senders = []
+        # Hold sockets in their own namespaces, restore the outer lab before
+        # starting the service. No commands or probes on the host network.
+        with open("/proc/self/ns/net", "rb") as outer:
+            try:
+                for role in ["router", "lan"]:
+                    with open(f"/var/run/netns/{names[role]}", "rb") as ns:
+                        os.setns(ns.fileno(), os.CLONE_NEWNET)
+                    if role == "router":
+                        for dev in ["lan", "wan"]:
+                            s = self.enterContext(socket.socket(
+                                socket.AF_PACKET, socket.SOCK_RAW, socket.htons(3)))
+                            s.bind((dev, 0))
+                            s.setblocking(False)
+                            captures.append(s)
+                    else:
+                        for family in [socket.AF_INET, socket.AF_INET6]:
+                            senders.append(self.enterContext(socket.socket(family, socket.SOCK_DGRAM)))
+            finally:
+                os.setns(outer.fileno(), os.CLONE_NEWNET)
+
+        counts = {}
+        def drain():
+            for index, receiver in enumerate(captures):
+                for _ in range(4096):
+                    try:
+                        packet, addr = receiver.recvfrom(65536)
+                    except BlockingIOError:
+                        break
+                    if (addr[2] == socket.PACKET_OUTGOING) == bool(index):
+                        for token, count in counts.items():
+                            if token in packet:
+                                count[3 + index] += 1
+                else:
+                    self.fail("capture did not drain")
+                _, drops = struct.unpack("II", receiver.getsockopt(263, 6, 8))
+                self.assertEqual(drops, 0)
+
+        def probe(name, permitted):
+            for sender, host in zip(senders, ["198.51.100.2", "2001:db8:4::2"]):
+                marker = os.urandom(24)
+                counts[marker] = [name, host, permitted, 0, 0]
+                for i in range(10):
+                    sender.sendto(marker, (host, 31100 + i))
+            # Wait for the original controls, without resending. Check all
+            # earlier tokens on every drain to catch delayed forwarding.
+            end = time.monotonic() + 3
+            while time.monotonic() < end:
+                select.select(captures, [], [], 0.1)
+                drain()
+                if all(i >= 10 and (not allow or e >= 10)
+                       for _, _, allow, i, e in counts.values()):
+                    break
+            time.sleep(0.2)
+            drain()
+            for stage, host, allowed, ingress, egress in counts.values():
+                self.assertEqual((ingress, egress), (10, 10 if allowed else 0), (stage, host))
+
+        # A newly enslaved port can emit a delayed RTM_NEWLINK after
+        # the default 15 s forward delay. Start the lifetime watch only
+        # after fixture setup settles, never discard an event once live.
+        time.sleep(17)
+        probe("before", True)
+        with subprocess.Popen(["ip", "netns", "exec", names["router"], "env",
+                               "MINOS_TRANSACTION_LAB=isolated", os.environ["MINOS_TRANSACTION_LAB"],
+                               "--ignored", "--exact", "transaction::apply::tests::switching", "--nocapture"],
+                              stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                              stderr=subprocess.STDOUT) as driver:
+            output = b""
+            try:
+                for name in ["guarded", "opted-out", "rearmed", "rejected", "launched", "outage", "retired"]:
+                    end = time.monotonic() + 50
+                    while name.encode() not in output.splitlines():
+                        self.assertTrue(select.select([driver.stdout], [], [], max(0, end-time.monotonic()))[0], output)
+                        block = os.read(driver.stdout.fileno(), 4096)
+                        self.assertTrue(block, output)
+                        output += block
+                    probe(name, name in ["opted-out", "retired"])
+                    driver.stdin.write(b"continue\n")
+                    driver.stdin.flush()
+                output += driver.communicate(timeout=10)[0]
+                self.assertEqual(driver.returncode, 0, output)
+                self.assertIn(b"1 passed", output)
+                self.assertIn(b"submit timed out", output)
+            finally:
+                if driver.poll() is None:
+                    driver.kill()
 
     def run_stage(self, flags):
         from lab import test_topology

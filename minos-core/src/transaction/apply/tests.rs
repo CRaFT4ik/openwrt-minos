@@ -37,7 +37,19 @@ fn intent(inv: &Inventory, roles: &[(&str, Role)]) -> Intent {
     }
 }
 
+#[path = "switching.rs"]
+mod client;
+
+#[test]
+#[ignore = "disconnected OpenWrt guest or lab/test_transaction.py only"]
+fn switching() {
+    client::run()
+}
+
 struct Lab {
+    outage: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    delayed: std::cell::Cell<bool>,
+    pids: std::sync::Arc<[std::sync::atomic::AtomicU32; 2]>,
     guest: bool,
     safe: bool,
     stopped: bool,
@@ -49,6 +61,24 @@ struct Lab {
     fail_disarm: bool,
     fail_retirement: bool,
     lose_barrier: std::cell::Cell<u8>,
+}
+fn isolated(guest: bool) -> Lab {
+    Lab {
+        outage: Default::default(),
+        delayed: Default::default(),
+        pids: Default::default(),
+        guest,
+        safe: true,
+        stopped: true,
+        dns: true,
+        fail_route: false,
+        fail_launch: false,
+        unavailable: false,
+        fail_install: false,
+        fail_disarm: false,
+        fail_retirement: false,
+        lose_barrier: std::cell::Cell::new(0),
+    }
 }
 impl Safety for Lab {
     fn rescue(&self, state: &State) -> Result<()> {
@@ -146,13 +176,20 @@ impl Safety for Lab {
     fn accepted_insecure(&self) -> &[&str] {
         &[]
     }
-    fn settings(&self) -> Result<dispatch::Settings<'_>> {
+    fn settings(&self, doc: &Document) -> Result<dispatch::Settings<'_>> {
+        let mut transparent = vec![crate::xray::Transparent {
+            origin: crate::xray::Origin::Client,
+            port: 17991,
+        }];
+        if doc.router_vpn {
+            transparent.push(crate::xray::Transparent {
+                origin: crate::xray::Origin::Router,
+                port: 17992,
+            });
+        }
         Ok(dispatch::Settings {
             loopback_isolated: true,
-            transparent: vec![crate::xray::Transparent {
-                origin: crate::xray::Origin::Client,
-                port: 17991,
-            }],
+            transparent,
             resolver: "127.0.0.1:21553".parse().unwrap(),
             transit_fake: None,
             local_fake: None,
@@ -207,19 +244,7 @@ fn kernel() {
         .unwrap()
     };
     let mut m = Machine::new(open(true)).unwrap();
-    let mut lab = Lab {
-        guest,
-        safe: true,
-        stopped: true,
-        dns: true,
-        fail_route: false,
-        fail_launch: false,
-        unavailable: false,
-        fail_install: false,
-        fail_disarm: false,
-        fail_retirement: false,
-        lose_barrier: std::cell::Cell::new(0),
-    };
+    let mut lab = isolated(guest);
     if let (false, Ok(phase)) = (guest, std::env::var("MINOS_GROUP_RENAME")) {
         renamed_group(m, &lab, &phase, open);
         fs::remove_dir_all(path).unwrap();

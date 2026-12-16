@@ -1,0 +1,250 @@
+//! Private bridge between the selector owner and the network writer.
+//! Rescue is acquired and released independently, never by this adapter.
+//! The caller must fence before submitting, retain the fence through any
+//! uncertain outcome (including transport timeout), and independently prove
+//! reconciliation before release. Status is a sample, not a release token.
+use super::*;
+use crate::service::{
+    source, ActivationBudget, Observation, Outcome as Decision, Prepared, Protection, Route,
+    Runtime,
+};
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) struct Plan {
+    /// Nonzero, never reused across changes to settings, resolution,
+    /// approvals, service bindings or other external policy inputs.
+    pub epoch: u64,
+    pub launch: bool,
+}
+
+/// Trusted, bounded controller probes under the Safety exclusion contract.
+/// Keep the plan stable during a transition. A guard-only plan can only
+/// authorize the guarded/fallback dataplane, never assert engine success.
+pub(super) trait Environment: Safety + Send + 'static {
+    fn plan(&self, doc: &Document) -> Result<Plan>;
+    /// Check actual route health and required service bindings against the
+    /// exact document and the supervisor's live pair. Unknown facts are None.
+    fn measure(&self, doc: &Document, pids: [Option<u32>; 2]) -> Result<[Option<Route>; 2]>;
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Binding {
+    digest: [u8; 32],
+    plan: Plan,
+}
+#[derive(Clone, Copy)]
+struct Ticket {
+    binding: Binding,
+    generation: u64,
+}
+enum Pending {
+    Activate(Binding, Ticket),
+    Restore(Binding, Ticket),
+}
+pub(super) struct Adapter<S> {
+    machine: Machine,
+    safety: S,
+    active: Option<Ticket>,
+    pending: Option<Pending>,
+}
+impl<S: Environment> Adapter<S> {
+    /// A recovered incumbent needs independent fenced retirement first.
+    /// No journal record by itself grants readiness after process death.
+    pub(super) fn start(store: &Store, machine: Machine, safety: S) -> Result<Self> {
+        let mut a = Self {
+            machine,
+            safety,
+            active: None,
+            pending: None,
+        };
+        let authority = verified(Authority::with_budget(store, a.activation_budget()))?;
+        let doc = verified(store.load())?;
+        let binding = a.bind(&doc)?;
+        a.machine.execute(
+            &a.safety,
+            Transition {
+                authority,
+                doc: &doc,
+            },
+            binding.plan.launch,
+        )?;
+        let ticket = a.ticket(binding)?;
+        a.verify(&doc, ticket)?;
+        a.rescue()?;
+        a.current(&doc, ticket)?;
+        verified(authority.check())?;
+        a.active = Some(ticket);
+        Ok(a)
+    }
+
+    fn bind(&self, doc: &Document) -> Result<Binding> {
+        let plan = self.safety.plan(doc)?;
+        require(plan.epoch != 0)?;
+        Ok(Binding {
+            digest: verified(source(doc))?,
+            plan,
+        })
+    }
+    fn ticket(&self, binding: Binding) -> Result<Ticket> {
+        Ok(Ticket {
+            binding,
+            generation: self.machine.log.state().get(Incumbent)?.id,
+        })
+    }
+    fn rescue(&self) -> Result<()> {
+        self.safety.rescue(self.machine.log.state())
+    }
+    fn current(&mut self, doc: &Document, ticket: Ticket) -> Result<()> {
+        require(self.bind(doc)? == ticket.binding)?;
+        let m = &mut self.machine;
+        m.log.verify_live()?;
+        let g = m.log.state().get(Incumbent)?;
+        require(
+            g.revision == doc.revision
+                && g.id == ticket.generation
+                && m.running.is_some() == ticket.binding.plan.launch,
+        )?;
+        verified(m.live.as_mut().ok_or_else(invalid)?.e.check())
+    }
+    fn verify(&mut self, doc: &Document, ticket: Ticket) -> Result<Observation> {
+        self.current(doc, ticket)?;
+        let m = &mut self.machine;
+        let s = &self.safety;
+        let pids = m.engine_pids(s)?;
+        s.services(doc, m.running.is_some())?;
+        let [client, router] = s.measure(doc, pids)?;
+        // Timestamp at measurement, before potentially slow kernel and
+        // engine checks. Never refresh a stale measurement by restamping.
+        let observation = verified(Observation::now(
+            doc.revision,
+            client,
+            router,
+            Some(if doc.kill_switch {
+                Protection::Active
+            } else {
+                Protection::Off
+            }),
+        ))?;
+        let live = m.live.as_mut().ok_or_else(invalid)?;
+        let inv = live.inventory(&m.log, Incumbent)?;
+        let (receipt, scope) = live.receipt.as_ref().ok_or_else(invalid)?;
+        let intent = s.intent(&mut live.e, doc, Some((receipt, *scope)))?;
+        let prepared = verified(live.e.prepare(&live.admission, doc, intent, inv, true))?;
+        let g = m.log.state().get(Incumbent)?;
+        require(serde_json::to_vec(prepared.policy())? == serde_json::to_vec(&g.policy)?)?;
+        require(m.engine_pids(s)? == pids)?;
+        self.current(doc, ticket)?;
+        require(observation.timely())?;
+        Ok(observation)
+    }
+    fn stage(&mut self, phase: Preparation<'_>) -> Result<Prepared> {
+        let old = self.active.take().ok_or_else(invalid)?;
+        self.rescue()?;
+        self.verify(phase.confirmed(), old)?;
+        verified(phase.check())?;
+        let target = self.bind(phase.staged())?;
+        let guard = phase.guarded();
+        let guarded = self.bind(&guard)?;
+        require(
+            old.binding.plan.epoch == target.plan.epoch && target.plan.epoch == guarded.plan.epoch,
+        )?;
+        // A partial machine transition has no affirmative live proof. Do
+        // not retire, disarm or overwrite it in-band. Recovery requires
+        // independent rescue and explicit journal reconciliation.
+        self.machine
+            .prepare(&phase, &self.safety, guarded.plan.launch)?;
+        let ticket = self.ticket(guarded)?;
+        let accepted = self.verify(&guard, ticket).is_ok();
+        self.rescue()?;
+        verified(phase.check())?;
+        self.current(&guard, ticket)?;
+        if accepted {
+            require(self.bind(phase.staged())? == target)?;
+            self.pending = Some(Pending::Activate(target, ticket));
+            Ok(Prepared::Guarded)
+        } else {
+            // The installed candidate failed its final probe. Retain the
+            // guarded incumbent under rescue. Replacement rechecks its exact
+            // ownership and live inventory before any network mutation.
+            require(self.bind(phase.confirmed())? == old.binding)?;
+            self.pending = Some(Pending::Restore(old.binding, ticket));
+            Ok(Prepared::Restore)
+        }
+    }
+    fn finish(&mut self, phase: Completion<'_>) -> Result<()> {
+        verified(phase.check())?;
+        self.rescue()?;
+        let doc = phase.selected();
+        let binding = self.bind(doc)?;
+        self.machine.log.verify_live()?;
+        let reuse = match self.pending.take().ok_or_else(invalid)? {
+            Pending::Activate(target, guarded) => {
+                require(phase.committed() && target == binding)?;
+                require(self.ticket(guarded.binding)?.generation == guarded.generation)?;
+                if doc.kill_switch {
+                    require(guarded.binding == binding)?;
+                    Some(guarded)
+                } else {
+                    None
+                }
+            }
+            Pending::Restore(old, guarded) => {
+                require(self.ticket(guarded.binding)?.generation == guarded.generation)?;
+                require(!phase.committed() && old == binding)?;
+                None
+            }
+        };
+        let ticket = if let Some(ticket) = reuse {
+            ticket
+        } else {
+            self.machine
+                .complete(&phase, &self.safety, binding.plan.launch)?;
+            self.ticket(binding)?
+        };
+        self.verify(doc, ticket)?;
+        self.rescue()?;
+        self.current(doc, ticket)?;
+        verified(phase.check())?;
+        self.active = Some(ticket);
+        Ok(())
+    }
+}
+impl<S: Environment> Runtime for Adapter<S> {
+    fn activation_budget(&self) -> ActivationBudget {
+        ActivationBudget::ENGINE
+    }
+    fn periodic_observation(&self) -> bool {
+        self.active.is_some()
+    }
+    fn ready(&mut self, doc: &Document) -> bool {
+        if self.active.is_some_and(|t| self.current(doc, t).is_ok()) {
+            return true;
+        }
+        self.quarantine();
+        false
+    }
+    fn observe(&mut self, doc: &Document) -> Option<Observation> {
+        let ticket = self.active?;
+        match self.verify(doc, ticket) {
+            Ok(obs) => Some(obs),
+            Err(_) => {
+                self.quarantine();
+                None
+            }
+        }
+    }
+    fn quarantine(&mut self) {
+        self.active = None;
+        self.pending = None;
+        self.machine.stop_owned();
+    }
+    fn prepare(&mut self, phase: Preparation<'_>) -> Prepared {
+        self.stage(phase).unwrap_or(Prepared::Uncertain)
+    }
+    fn complete(&mut self, phase: Completion<'_>) -> Decision {
+        match self.finish(phase) {
+            Ok(()) => Decision::Verified,
+            Err(_) => Decision::Uncertain,
+        }
+    }
+}
