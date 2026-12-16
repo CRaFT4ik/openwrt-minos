@@ -172,7 +172,7 @@ test('scheduled feed shows automatic activation and separates unsafe proposals',
 	const [p,section]=await jobsPanel(t);
 	await section.locator('summary').click();
 	await section.getByText('Есть изменения',{exact:true}).waitFor();
-	for (const [state,label] of [['activated','Обновление применено'],['review_required','Требуется подтверждение']]) {
+	for (const [state,label] of [['activated','Обновление применено'],['review_required','Нужна ручная проверка']]) {
 		await p.evaluate(state=>{job.state=state;},state);
 		await poll(p);
 		await section.getByText(label,{exact:true}).waitFor({timeout:2000});
