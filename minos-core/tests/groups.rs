@@ -214,6 +214,25 @@ fn kernel() {
         })
         .is_err());
     run("ip", &["link", "set", "dev", "b0", "group", "0"]);
+    let mut e = sample();
+    let pending = Pool::new(30, 31)
+        .unwrap()
+        .reserve(&mut e, &[a, b], checks(&policy))
+        .unwrap();
+    let (mut current, admitted) = pending
+        .assign(e, |_| {
+            run("ip", &["link", "set", "dev", "b0", "group", "31"]);
+            run("ip", &["link", "set", "dev", "a0", "group", "30"]);
+            Ok(())
+        })
+        .unwrap();
+    current.reobserve().unwrap();
+    admitted.verify(&mut current).unwrap();
+    assert_eq!(current.inventory().links[&a.0].group, 30);
+    assert_eq!(current.inventory().links[&b.0].group, 31);
+    for dev in ["a0", "b0"] {
+        run("ip", &["link", "set", "dev", dev, "group", "0"]);
+    }
     assign("b0");
     let mut e = sample();
     let pending = Pool::new(24, 24)

@@ -17,8 +17,17 @@ use Error::Invalid;
 /// exclusion across the transition. Equal listings cannot exclude ABA changes.
 pub fn assess(policy: &Policy, active: Active<'_>, first: &[u8], second: &[u8]) -> Result<Nft> {
     policy.validate_policy().map_err(|_| Invalid)?;
-    let (_, before) = inspect(policy.mask(), active, first)?;
-    let (state, after) = inspect(policy.mask(), active, second)?;
+    assess_mask(policy.mask(), active, first, second)
+}
+
+pub(super) fn assess_mask(
+    mask: u32,
+    active: Active<'_>,
+    first: &[u8],
+    second: &[u8],
+) -> Result<Nft> {
+    let (_, before) = inspect(mask, active, first)?;
+    let (state, after) = inspect(mask, active, second)?;
     if before != after {
         return Err(Error::Changed);
     }

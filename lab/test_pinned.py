@@ -19,6 +19,17 @@ class Pinned(unittest.TestCase):
         test_topology.KernelTopology.setUp(self)
         test_topology.KernelTopology.setup_policy(self)
         nft(self.net, """
+table inet native {
+ chain publication {
+ type nat hook prerouting priority dstnat;
+ iifname "wan" udp dport {8443,8444} dnat ip to 192.0.2.6:8000
+ iifname "wan" udp dport {8443,8444} dnat ip6 to [2001:db8:2::2]:8000
+ }
+}
+""")
+
+    def instrument(self):
+        nft(self.net, """
 table inet probe {
  chain before { type filter hook prerouting priority -151; udp dport 443 meta mark set 0x72000000; }
  chain after {
@@ -41,6 +52,10 @@ table inet probe {
  type filter hook prerouting priority -89;
  udp dport 53 fib daddr type local counter
  }
+ chain incoming {
+ type filter hook prerouting priority -151;
+ udp dport 8443 counter
+ }
  chain outgoing {
  type filter hook output priority -149;
  udp dport 9999 meta mark & 0x1000000 != 0 counter
@@ -49,11 +64,6 @@ table inet probe {
  chain loop {
  type filter hook prerouting priority -151;
  iifname "lo" udp dport 9999 meta mark & 0x1000000 != 0 counter
- }
- chain publication {
- type nat hook prerouting priority dstnat;
- iifname "wan" udp dport {8443,8444} dnat ip to 192.0.2.6:8000
- iifname "wan" udp dport {8443,8444} dnat ip6 to [2001:db8:2::2]:8000
  }
 }
 """)
@@ -66,6 +76,7 @@ table inet probe {
         except subprocess.CalledProcessError as e:
             self.fail(e.stdout + e.stderr)
         self.assertIn("1 passed", result.stdout)
+        self.instrument()
 
     def send(self, role, sport, dport, spoof=False):
         self.net.run(role, ["python3", "-c", f"""
@@ -107,15 +118,76 @@ for source,target in [('192.0.2.6','198.51.100.1'),('2001:db8:2::2','2001:db8:4:
         self.send("docker", 8000, 11004)
         self.assertEqual(self.counts()[:6], [2, 4, 2, 2, 4, 2])
 
+    def test_same_index_bridge(self):
+        self.install("reserve")
+        self.send("docker", 11000, 443)
+        self.send("docker", 11020, 53)
+        self.send("wan", 11002, 8443)
+        self.send("docker", 8000, 11002)
+        before = self.counts()
+        self.assertEqual(before[:8], [2, 0, 0, 2, 2, 2, 2, 2])
+        index = self.index("containers")
+        self.command("ip link del containers")
+        self.command(f"ip link add containers index {index} type bridge")
+        self.command("ip link set docker master containers")
+        self.command("ip link set containers up")
+        self.command("ip addr add 192.0.2.5/30 dev containers")
+        self.command("ip addr add 2001:db8:2::1/64 dev containers nodad")
+        self.assertEqual(self.index("containers"), index)
+        for group in [0, 99999]:
+            if group:
+                self.command("ip link set dev containers group 99999")
+            self.send("docker", 11003, 443)
+            self.send("docker", 11021, 53)
+            self.send("wan", 11004, 8443)
+            self.send("docker", 8000, 11002)
+            after = self.counts()
+            self.assertEqual(after[:8], [2, before[1] + 2, 0, 2, before[4] + 2, 2, 2, 2])
+            before = after
+
+    def index(self, name):
+        link = self.net.run("router", ["ip", "-o", "link", "show", name])
+        return int(link.stdout.split(":")[0])
+
+    def test_same_index_wan(self):
+        self.install("reserve")
+        self.send("docker", 11001, 443)
+        self.send("wan", 11007, 8443)
+        self.assertEqual(self.counts()[4:7], [2, 2, 2])
+        index = self.index("wan")
+        self.command("ip link del wan")
+        self.command(f"ip link add wan index {index} type veth peer name eth0 netns {self.net.names['wan']}")
+        self.command("ip link set wan up")
+        self.command("ip addr add 198.51.100.1/30 dev wan")
+        self.command("ip addr add 2001:db8:4::1/64 dev wan nodad")
+        self.assertEqual(self.index("wan"), index)
+        for cmd in ["ip link set eth0 up", "ip addr add 198.51.100.2/30 dev eth0",
+                    "ip addr add 2001:db8:4::2/64 dev eth0 nodad"]:
+            self.net.run("wan", cmd.split())
+        self.send("docker", 11003, 443)
+        self.send("docker", 8000, 11007)
+        self.send("wan", 11008, 8443)
+        after = self.counts()
+        self.assertEqual(after[8], 4)
+        self.assertEqual(after[4:7], [2, 2, 2])
+
     def test_existing_mapping(self):
         self.send("wan", 11005, 8443)
+        self.send("wan", 11009, 8444)
+        nft(self.net, """
+table inet previous {
+ chain old { type filter hook prerouting priority -151; udp dport 8444 ct mark set 0x02000000; }
+}
+""")
         self.send("wan", 11006, 8444)
+        self.command("nft delete table inet previous")
         self.install("rpdb")
         before = self.counts()[3]
         self.send("docker", 8000, 11005)
         accepted = self.counts()[3]
         self.assertEqual(accepted - before, 2)
         self.send("docker", 8000, 11006)
+        self.send("docker", 8000, 11009)
         self.assertEqual(self.counts()[3] - accepted, 0)
 
     def test_live(self):
@@ -143,6 +215,12 @@ for source,target in [('192.0.2.6','198.51.100.1'),('2001:db8:2::2','2001:db8:4:
         self.send("tunnel", 11008, 8443)
         self.assertEqual(self.counts()[3:5], [0, 2])
         self.assertEqual(self.counts()[6], 2)
+
+    def test_incomplete(self):
+        self.install("incomplete")
+
+    def test_conflict(self):
+        self.install("conflict")
 
     def test_retirement(self):
         self.install("stale")

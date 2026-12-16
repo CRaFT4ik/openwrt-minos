@@ -362,16 +362,19 @@ pub fn compile_with_dispatch(
 pub(crate) struct Bindings {
     pub(crate) epoch: Option<std::sync::Arc<()>>,
     indices: std::collections::BTreeMap<String, u32>,
+    groups: std::collections::BTreeMap<String, u32>,
 }
 impl Bindings {
     #[cfg(target_os = "linux")]
     pub(crate) fn live(
         epoch: std::sync::Arc<()>,
         indices: std::collections::BTreeMap<String, u32>,
+        groups: std::collections::BTreeMap<String, u32>,
     ) -> Self {
         Self {
             epoch: Some(epoch),
             indices,
+            groups,
         }
     }
     pub(crate) fn trusted_outputs<'a>(&self, p: &'a Policy) -> BTreeSet<&'a str> {
@@ -385,6 +388,9 @@ impl Bindings {
             BTreeSet::new()
         }
     }
+    pub(crate) fn group(&self, name: &str) -> u32 {
+        self.groups[name]
+    }
     fn pinned(&self) -> bool {
         self.epoch.is_some()
     }
@@ -396,6 +402,11 @@ impl Bindings {
         if self.pinned() {
             let prefix = if key.starts_with("fib ") { "" } else { "meta " };
             out.push_str(&format!(r#" {prefix}{key} "{name}""#));
+            // The FIB query in prerouting has no output group. The
+            // forward guard checks the actual device after routing.
+            if name != "lo" && !key.starts_with("fib ") {
+                out.push_str(&format!(" meta {key}group {}", self.group(name)));
+            }
         }
         out
     }
@@ -474,7 +485,9 @@ impl Bindings {
                     .iter()
                     .map(|l| &l.dev)
                     .chain(&p.wan)
-                    .any(|n| !self.indices.contains_key(n))
+                    .any(|n| !self.indices.contains_key(n) || !self.groups.contains_key(n))
+                || !p.sources.is_empty()
+                || !p.bypass.is_empty()
                 || ordered.is_none())
         {
             return Err(Error::Interface);
@@ -687,22 +700,10 @@ fn batch(
             p.trusted
         ));
     }
-    if !p.wan.is_empty() {
-        // A stored conntrack bit predates a potential WAN replacement.
-        // Verify the live symmetric route before granting the reply mark.
-        let action = if pins.pinned() {
-            s.push_str("add chain inet minos reply_path\n");
-            for dev in &p.wan {
-                s.push_str(&format!(
-                    "add rule inet minos reply_path {} meta mark set meta mark | {:#x} return\n",
-                    pins.selector("fib daddr oif", dev),
-                    p.trusted
-                ));
-            }
-            "jump reply_path".to_string()
-        } else {
-            format!("meta mark set meta mark | {:#x}", p.trusted)
-        };
+    // A conntrack mark can outlive a publication or device. Only
+    // offline fixtures retain the generic marked DNAT exception.
+    if !pins.pinned() && !p.wan.is_empty() {
+        let action = format!("meta mark set meta mark | {:#x}", p.trusted);
         for link in &p.internal {
             let family = if link.network.is_ipv4() { "ip" } else { "ip6" };
             s.push_str(&format!(
@@ -762,9 +763,16 @@ fn batch(
         "add chain inet minos guard { type filter hook forward priority -150; policy drop; }\n",
     );
     if pins.pinned() {
+        s.push_str("add chain inet minos egress\n");
         for dev in pins.trusted_outputs(p) {
             s.push_str(&format!(
-                "add rule inet minos guard {} meta mark & {:#x} != 0 accept\n",
+                "add rule inet minos guard {} goto egress\n",
+                pins.input(dev)
+            ));
+        }
+        for dev in pins.trusted_outputs(p) {
+            s.push_str(&format!(
+                "add rule inet minos egress {} meta mark & {:#x} != 0 accept\n",
                 pins.selector("oif", dev),
                 p.trusted
             ));
@@ -775,10 +783,11 @@ fn batch(
             p.trusted
         ));
     }
+    let output = if pins.pinned() { "egress" } else { "guard" };
     for link in &p.internal {
         let family = if link.network.is_ipv4() { "ip" } else { "ip6" };
         s.push_str(&format!(
-            "add rule inet minos guard {} {family} daddr {}/{} accept\n",
+            "add rule inet minos {output} {} {family} daddr {}/{} accept\n",
             pins.selector("oif", &link.dev),
             link.network,
             link.prefix

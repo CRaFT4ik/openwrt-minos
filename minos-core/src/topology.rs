@@ -87,17 +87,17 @@ use crate::{dispatch, model::Document, transit};
 impl Evidence {
     /// Production compiler entry. Hold writer exclusion and independently
     /// attest every assignment and external fact for this exact observation.
-    /// A pin blocks different-index replacements and renames immediately.
-    /// Same-name, same-index reuse and address or membership changes still
-    /// require external hotplug fences, including during controller downtime.
+    /// Require the continuous post-assignment epoch even for opt-out.
+    /// Keep external fences for address, membership and group changes.
     pub fn prepare<'a>(
         &mut self,
+        admission: &groups::Admission,
         document: &'a Document,
         intent: policy::Intent,
         inventory: transit::Inventory,
         dns_ready: bool,
     ) -> Result<dispatch::Prepared<'a>> {
-        self.reobserve()?;
+        admission.verify(self)?;
         let approved = policy::resolve(self.inventory(), document, intent)?;
         let mut indices = BTreeMap::new();
         for (&index, link) in &self.inventory().links {
@@ -108,7 +108,12 @@ impl Evidence {
                 return Err(Error::Conflict);
             }
         }
-        let bindings = transit::Bindings::live(self.epoch.clone(), indices);
+        let groups = admission
+            .writes
+            .iter()
+            .map(|w| (w.name().to_owned(), w.group()))
+            .collect();
+        let bindings = transit::Bindings::live(self.epoch.clone(), indices, groups);
         let prepared = dispatch::Prepared::compile(
             document,
             approved.policy,

@@ -1,4 +1,4 @@
-use super::{assess, Active, Error, Result};
+use super::{foreign::assess_mask, Active, Error, Result};
 use crate::transit::{Nft, Policy};
 use std::{
     io::{ErrorKind, Read},
@@ -8,8 +8,13 @@ use std::{
     time::{Duration, Instant},
 };
 
-/// Read-only. See [assess] for required locks, trust boundary and separate checks.
+/// Read-only. See [super::assess] for required locks, trust boundary and separate checks.
 pub fn observe(policy: &Policy, active: Active<'_>) -> Result<Nft> {
+    policy.validate_policy().map_err(|_| Error::Invalid)?;
+    observe_mask(policy.mask(), active)
+}
+
+pub(crate) fn observe_mask(mask: u32, active: Active<'_>) -> Result<Nft> {
     let list = || {
         let mut nft = Command::new("/usr/sbin/nft");
         nft.args(["-nj", "list", "ruleset"])
@@ -17,7 +22,7 @@ pub fn observe(policy: &Policy, active: Active<'_>) -> Result<Nft> {
             .current_dir("/");
         read(nft, Duration::from_secs(3))
     };
-    assess(policy, active, &list()?, &list()?)
+    assess_mask(mask, active, &list()?, &list()?)
 }
 
 fn read(mut command: Command, budget: Duration) -> Result<Vec<u8>> {

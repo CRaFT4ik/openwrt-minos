@@ -57,17 +57,21 @@ impl Checks<'_> {
         if !self.exclusive || !self.durable_range || !self.opaque_users_excluded {
             return Err(Error::Guard);
         }
-        check_names()?;
-        // Strict foreign grammar excludes both meta group keys at any
-        // depth. Only a verified table receipt can cover the active policy.
-        firewall::observe(self.policy, self.active).map_err(|_| Conflict)?;
-        // Includes FRA_SUPPRESS_IFGROUP (13), even zero, regardless of
-        // table, priority or family. Never filter to Minos-owned priorities.
-        if rpdb::observe()?.rules.iter().any(|r| r.unsupported) {
-            return Err(Conflict);
-        }
-        Ok(())
+        self.policy.validate_policy().map_err(|_| Conflict)?;
+        consumers(self.policy.mask(), self.active)
     }
+}
+
+pub(crate) fn consumers(mask: u32, active: firewall::Active<'_>) -> Result<()> {
+    // Strict foreign grammar excludes both meta group keys at any
+    // depth. Only a verified table receipt can cover the active policy.
+    firewall::observe_mask(mask, active).map_err(|_| Conflict)?;
+    // Includes FRA_SUPPRESS_IFGROUP (13), even zero, regardless of
+    // table, priority or family. Never filter to Minos-owned priorities.
+    if rpdb::observe()?.rules.iter().any(|r| r.unsupported) {
+        return Err(Conflict);
+    }
+    check_names()
 }
 
 /// Single writer's monotonically consumed part of a durably burned range.
@@ -192,7 +196,7 @@ impl Reservation<'_> {
 /// consumers and independent controller facts at each future installation.
 pub struct Admission {
     epoch: Arc<()>,
-    writes: Vec<Assignment>,
+    pub(super) writes: Vec<Assignment>,
 }
 impl Admission {
     pub fn verify(&self, evidence: &mut Evidence) -> Result<()> {

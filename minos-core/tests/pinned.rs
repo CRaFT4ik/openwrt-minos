@@ -4,7 +4,7 @@ use minos_core::{
     firewall::{Controller, Error, Receipt, Scope},
     model::*,
     rpdb,
-    topology::{policy::*, Inventory, Watch},
+    topology::{groups, policy::*, Inventory, Watch},
     transit,
     xray::{Origin, Transparent},
 };
@@ -172,6 +172,50 @@ fn synthetic_settings() -> Settings<'static> {
 fn run(roles: &[(&str, Role)], stage: &str) {
     let acquire = || Watch::subscribe().unwrap().acquire().unwrap();
     let mut e = acquire();
+    let targets: Vec<_> = intent(e.inventory(), roles)
+        .assignments
+        .into_iter()
+        .filter(|a| !matches!(a.role, Role::Port | Role::Dormant))
+        .map(|a| (a.index, a.name))
+        .collect();
+    let mut targets: Vec<_> = targets.iter().map(|(i, n)| (*i, n.as_str())).collect();
+    if stage == "incomplete" {
+        targets.retain(|(_, n)| *n != "tunnel");
+    }
+    let policy = transit::Policy::default();
+    let mut pool = groups::Pool::new(123456780, 123456799).unwrap();
+    let pending = pool
+        .reserve(
+            &mut e,
+            &targets,
+            groups::Checks {
+                policy: &policy,
+                active: None,
+                exclusive: true,
+                opaque_users_excluded: true,
+                durable_range: true,
+            },
+        )
+        .unwrap();
+    let (mut e, admission) = pending
+        .assign(e, |writes| {
+            for write in writes.iter().rev() {
+                assert!(Command::new("ip")
+                    .args([
+                        "link",
+                        "set",
+                        "dev",
+                        write.name(),
+                        "group",
+                        &write.group().to_string()
+                    ])
+                    .status()
+                    .unwrap()
+                    .success());
+            }
+            Ok(())
+        })
+        .unwrap();
     let mut i = intent(e.inventory(), roles);
     let mut doc = Document::default();
     if stage != "guard" {
@@ -203,8 +247,23 @@ fn run(roles: &[(&str, Role)], stage: &str) {
             });
         }
     }
+    assert!(acquire()
+        .prepare(
+            &admission,
+            &doc,
+            intent(e.inventory(), roles),
+            transit::Inventory::default(),
+            true
+        )
+        .is_err());
+    if stage == "incomplete" {
+        assert!(e
+            .prepare(&admission, &doc, i, transit::Inventory::default(), true)
+            .is_err());
+        return;
+    }
     let prepared = e
-        .prepare(&doc, i, transit::Inventory::default(), true)
+        .prepare(&admission, &doc, i, transit::Inventory::default(), true)
         .unwrap();
     let bound;
     let plan = if stage == "guard" {
@@ -227,6 +286,38 @@ fn run(roles: &[(&str, Role)], stage: &str) {
     }
     assert!(Receipt::install_with_retirement(plan, SCOPE, &mut Lab).is_err());
     assert!(Receipt::install_pinned(plan, SCOPE, &mut Lab, &mut acquire(), None).is_err());
+    if stage == "conflict" {
+        nft(&["-f","-"], "add table inet foreign\nadd chain inet foreign c\nadd rule inet foreign c meta iifgroup 0 counter\n");
+        assert!(matches!(
+            Receipt::install_pinned(plan, SCOPE, &mut Lab, &mut e, None),
+            Err(Error::Conflict)
+        ));
+        nft(&["delete", "table", "inet", "foreign"], "");
+        assert!(Command::new("ip")
+            .args([
+                "-6",
+                "rule",
+                "add",
+                "priority",
+                "126",
+                "lookup",
+                "main",
+                "suppress_ifgroup",
+                "0"
+            ])
+            .status()
+            .unwrap()
+            .success());
+        assert!(matches!(
+            Receipt::check_pinned(plan, SCOPE, &mut Lab, &mut e, None),
+            Err(Error::Conflict)
+        ));
+        assert!(Command::new("ip")
+            .args(["-6", "rule", "del", "priority", "126"])
+            .status()
+            .unwrap()
+            .success());
+    }
     let (receipt, proof) = Receipt::install_pinned(plan, SCOPE, &mut Lab, &mut e, None).unwrap();
     let list = Lab.readback().unwrap();
     assert!(Receipt::reopen(&receipt.bytes(), SCOPE, &list).is_err());
@@ -273,7 +364,7 @@ fn run(roles: &[(&str, Role)], stage: &str) {
             ..Default::default()
         };
         let wrong = e
-            .prepare(&doc, intent(e.inventory(), roles), wrong, true)
+            .prepare(&admission, &doc, intent(e.inventory(), roles), wrong, true)
             .unwrap();
         assert!(Receipt::install_pinned(
             wrong.guarded(),
@@ -284,7 +375,7 @@ fn run(roles: &[(&str, Role)], stage: &str) {
         )
         .is_err());
         let prep = e
-            .prepare(&doc, intent(e.inventory(), roles), inv, true)
+            .prepare(&admission, &doc, intent(e.inventory(), roles), inv, true)
             .unwrap();
         assert!(Receipt::install_pinned(prep.guarded(), next, &mut Lab, &mut e, None).is_err());
         Receipt::check_pinned(

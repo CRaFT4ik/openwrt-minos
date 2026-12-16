@@ -33,6 +33,7 @@ pub(crate) struct Seal {
     epoch: Option<Arc<()>>,
     clear_mask: u32,
     guard: Vec<Value>,
+    egress: Vec<Value>,
 }
 fn routing_digest(rpdb: &[Vec<String>], undo: &[Vec<String>]) -> [u8; 32] {
     let mut hash = Sha256::new();
@@ -49,13 +50,21 @@ impl Seal {
         undo: &[Vec<String>],
     ) -> Self {
         let mut guard = Vec::new();
+        let mut egress = Vec::new();
         if p.kill_switch {
             let trusted = json!({"match":{"op":"!=","left":{"&":[{"meta":{"key":"mark"}},p.trusted]},"right":0}});
             if pins.epoch.is_some() {
                 for name in pins.trusted_outputs(p) {
                     guard.push(json!([
+                        {"match":{"op":"==","left":{"meta":{"key":"iifname"}},"right":name}},
+                        {"match":{"op":"==","left":{"meta":{"key":"iif"}},"right":name}},
+                        {"match":{"op":"==","left":{"meta":{"key":"iifgroup"}},"right":pins.group(name)}},
+                        {"goto":{"target":"egress"}}
+                    ]));
+                    egress.push(json!([
                         {"match":{"op":"==","left":{"meta":{"key":"oifname"}},"right":name}},
                         {"match":{"op":"==","left":{"meta":{"key":"oif"}},"right":name}},
+                        {"match":{"op":"==","left":{"meta":{"key":"oifgroup"}},"right":pins.group(name)}},
                         trusted,{"accept":null}
                     ]));
                 }
@@ -79,8 +88,14 @@ impl Seal {
                         1,
                         json!({"match":{"op":"==","left":{"meta":{"key":"oif"}},"right":l.dev}}),
                     );
+                    rule.as_array_mut().unwrap().insert(
+                        2,
+                        json!({"match":{"op":"==","left":{"meta":{"key":"oifgroup"}},"right":pins.group(&l.dev)}}),
+                    );
+                    egress.push(rule);
+                } else {
+                    guard.push(rule);
                 }
-                guard.push(rule);
             }
         }
         Self {
@@ -94,6 +109,7 @@ impl Seal {
             clear_mask: p.clear_owned(u32::MAX),
             batch: Sha256::digest(batch).into(),
             guard,
+            egress,
         }
     }
 }
@@ -181,10 +197,15 @@ impl Receipt {
     ) -> Result<()> {
         Self::previous(plan, scope, controller, evidence, previous)?;
         let (tagged, _) = Self::transaction(plan, scope)?;
+        Self::verify_consumers(plan, previous)?;
         controller.check(&tagged)?;
         evidence
             .authorize(plan.seal.epoch.as_ref().ok_or(Invalid)?)
             .map_err(|_| Error::Changed)
+    }
+    fn verify_consumers(plan: &Plan, previous: Option<(&Receipt, Scope)>) -> Result<()> {
+        crate::topology::groups::consumers(!plan.seal.clear_mask, previous.map(|(r, s)| (&r.0, s)))
+            .map_err(|_| Error::Conflict)
     }
     fn previous(
         plan: &Plan,
@@ -217,10 +238,13 @@ impl Receipt {
     ) -> Result<(Self, [u8; 32])> {
         Self::previous(plan, scope, controller, evidence, previous)?;
         let epoch = plan.seal.epoch.as_ref().ok_or(Invalid)?;
+        Self::verify_consumers(plan, previous)?;
         let receipt = Self::commit(plan, scope, controller, || {
+            Self::verify_consumers(plan, previous)?;
             evidence.authorize(epoch).map_err(|_| Error::Changed)
         })?;
         let installed = receipt.capture(scope, controller)?;
+        Self::verify_consumers(plan, Some((&installed.0, scope)))?;
         evidence.authorize(epoch).map_err(|_| Error::Changed)?;
         Ok(installed)
     }
@@ -530,10 +554,12 @@ impl Snapshot {
                     {"mangle":{"key":{"meta":{"key":"mark"}},"value":{"&":[{"meta":{"key":"mark"}},plan.seal.clear_mask]}}}
                 ]),
         )?;
-        let guard = self.chains.get("guard");
-        require(guard.is_some() != plan.seal.guard.is_empty())?;
-        if let Some(c) = guard {
-            require(c.rules.iter().map(|r| &r["expr"]).eq(&plan.seal.guard))?;
+        for (name, expected) in [("guard", &plan.seal.guard), ("egress", &plan.seal.egress)] {
+            let chain = self.chains.get(name);
+            require(chain.is_some() != expected.is_empty())?;
+            if let Some(c) = chain {
+                require(c.rules.iter().map(|r| &r["expr"]).eq(expected))?;
+            }
         }
         Ok(())
     }
@@ -545,7 +571,10 @@ impl Snapshot {
 fn check_interfaces(words: Vec<&str>, expr: &Value) -> Result<()> {
     let mut expected = Vec::new();
     for (i, &key) in words.iter().enumerate() {
-        if !matches!(key, "iif" | "oif" | "iifname" | "oifname") {
+        if !matches!(
+            key,
+            "iif" | "oif" | "iifname" | "oifname" | "iifgroup" | "oifgroup"
+        ) {
             continue;
         }
         let left = if i >= 2 && words[i - 2..i] == ["fib", "daddr"] {
@@ -558,14 +587,22 @@ fn check_interfaces(words: Vec<&str>, expr: &Value) -> Result<()> {
             .get(i + 1 + usize::from(neg))
             .ok_or(Invalid)?
             .trim_matches('"');
+        let right = if key.ends_with("group") {
+            json!(right.parse::<u32>().map_err(|_| Invalid)?)
+        } else {
+            json!(right)
+        };
         let op = if neg { "!=" } else { "==" };
         expected.push(json!({"match":{"left":left,"right":right,"op":op}}));
     }
     let actual = expr.as_array().ok_or(Invalid)?.iter().filter(|v| {
         let l = &v["match"]["left"];
-        [&l["meta"]["key"], &l["fib"]["result"]]
-            .iter()
-            .any(|k| matches!(k.as_str(), Some("iif" | "oif" | "iifname" | "oifname")))
+        [&l["meta"]["key"], &l["fib"]["result"]].iter().any(|k| {
+            matches!(
+                k.as_str(),
+                Some("iif" | "oif" | "iifname" | "oifname" | "iifgroup" | "oifgroup")
+            )
+        })
     });
     require(actual.eq(&expected))
 }
@@ -631,8 +668,25 @@ mod tests {
     use crate::transit::{acl::Ordered, Bindings, Inventory};
 
     #[test]
+    fn missing_or_changed_group_rejected() {
+        for key in ["iifgroup", "oifgroup"] {
+            let rule = ["meta", key, "123"];
+            assert!(check_interfaces(rule.to_vec(), &json!([])).is_err());
+            for group in [0, 122, 123] {
+                let expr =
+                    json!([{"match":{"op":"==","left":{"meta":{"key": key}},"right": group}}]);
+                assert_eq!(check_interfaces(rule.to_vec(), &expr).is_ok(), group == 123);
+            }
+        }
+    }
+
+    #[test]
     fn modified_routing_commands_cannot_pass_preflight() {
-        let bindings = Bindings::live(Arc::new(()), BTreeMap::from([("lo".to_owned(), 1)]));
+        let bindings = Bindings::live(
+            Arc::new(()),
+            BTreeMap::from([("lo".to_owned(), 1)]),
+            BTreeMap::new(),
+        );
         let ordered = Ordered {
             rules: vec![],
             l2: vec![],
