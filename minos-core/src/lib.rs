@@ -6,6 +6,7 @@ pub mod download;
 pub mod draft;
 #[cfg(target_os = "linux")]
 pub mod firewall;
+pub mod geo;
 pub mod import;
 pub mod model;
 mod private;

@@ -59,7 +59,7 @@ fn token(s: &str, n: usize) -> bool {
         && s.bytes()
             .all(|c| c.is_ascii_alphanumeric() || b"_.-".contains(&c))
 }
-fn hostname(s: &str) -> bool {
+pub(crate) fn hostname(s: &str) -> bool {
     s.len() <= 253
         && s.split('.').all(|part| {
             !part.is_empty()
@@ -152,15 +152,16 @@ fn domain(d: &Domain) -> bool {
         Domain::Full(s) | Domain::Suffix(s) => hostname(s),
         Domain::Keyword(s) => text(s, 256) && !s.contains(char::is_whitespace),
         Domain::Geosite(s) => s.len() <= 128 && s.split('@').all(|part| token(part, 64)),
-        Domain::Regexp(s) => {
-            text(s, 1024)
-                && regex_syntax::ast::parse::ParserBuilder::new()
-                    .nest_limit(32)
-                    .build()
-                    .parse(s)
-                    .is_ok_and(|ast| repeat_limit(&ast, 1000))
-        }
+        Domain::Regexp(s) => domain_regexp(s),
     }
+}
+pub(crate) fn domain_regexp(s: &str) -> bool {
+    text(s, 1024)
+        && regex_syntax::ast::parse::ParserBuilder::new()
+            .nest_limit(32)
+            .build()
+            .parse(s)
+            .is_ok_and(|ast| repeat_limit(&ast, 1000))
 }
 fn alternative(a: &Alternative) -> bool {
     selector(&a.selector)
