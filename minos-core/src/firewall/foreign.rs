@@ -35,7 +35,14 @@ pub(super) fn assess_mask(
 }
 
 fn inspect(mask: u32, active: Active<'_>, bytes: &[u8]) -> Result<(Nft, [u8; 32])> {
-    let mut entries = decode(bytes)?;
+    inspect_entries(mask, active, decode(bytes)?)
+}
+
+pub(super) fn inspect_entries(
+    mask: u32,
+    active: Active<'_>,
+    mut entries: Vec<Value>,
+) -> Result<(Nft, [u8; 32])> {
     let (header, objects) = entries.split_first_mut().ok_or(Invalid)?;
     let m = &header["metainfo"];
     require(

@@ -43,7 +43,14 @@ trait Safety {
     /// Prove DNS path and health, ports, ACL and session isolation. Require
     /// exact candidate service readiness if launched, no engines otherwise.
     fn services(&self, doc: &Document, launched: bool) -> Result<()>;
-    fn intent(&self, inv: &topology::Inventory, doc: &Document) -> Result<Intent>;
+    /// Renew publication evidence through Manifest::attest using this live
+    /// subscription and receipt. Persisted retirement bytes cannot substitute.
+    fn intent(
+        &self,
+        evidence: &mut Evidence,
+        doc: &Document,
+        active: Option<(&Receipt, Scope)>,
+    ) -> Result<Intent>;
     /// Independent proof of original link lifetime for extant effects.
     /// A name, index or group match alone cannot supply it after watch loss.
     fn lifetime(&self, g: &Generation) -> Result<()>;
@@ -141,7 +148,7 @@ impl Machine {
             Some(live) => return self.replace(s, doc, stage, live, false),
             None => verified(verified(Watch::subscribe())?.acquire())?,
         };
-        let i = s.intent(e.inventory(), doc)?;
+        let i = s.intent(&mut e, doc, None)?;
         let targets: Vec<_> = i
             .assignments
             .iter()
@@ -222,7 +229,11 @@ impl Machine {
     ) -> Result<()> {
         let old = if cold { Candidate } else { Incumbent };
         let inv = live.inventory(&self.log, old)?;
-        let i = s.intent(live.e.inventory(), doc)?;
+        let i = s.intent(
+            &mut live.e,
+            doc,
+            live.receipt.as_ref().map(|(r, s)| (r, *s)),
+        )?;
         if let Stage::Prepare(ref settings) | Stage::Launch(ref settings) = stage {
             require(settings.dual_stack == i.verified.fw4_dual_stack)?;
         }

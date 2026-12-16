@@ -257,6 +257,15 @@ impl<'a> Prepared<'a> {
             }
             reserved.extend(engine.ports());
         }
+        // Native wildcard forwarding and active or retiring local sockets
+        // must never claim the same service.
+        if self.policy.published.iter().any(|p| {
+            [p.port, p.server_port].iter().any(|port| {
+                reserved.contains(port) || previous.contains(port) || ports.contains(port)
+            })
+        }) {
+            return Err(Error::Listener);
+        }
         for port in &ports {
             reserved.remove(port);
         }

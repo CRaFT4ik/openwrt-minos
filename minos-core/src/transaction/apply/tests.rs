@@ -109,7 +109,12 @@ impl Safety for Lab {
         }
         require(self.dns && !(running && self.fail_launch))
     }
-    fn intent(&self, inv: &Inventory, _: &Document) -> Result<Intent> {
+    fn intent(
+        &self,
+        evidence: &mut Evidence,
+        _: &Document,
+        _: Option<(&Receipt, Scope)>,
+    ) -> Result<Intent> {
         let roles: &[(&str, Role)] = if self.guest {
             &[
                 ("eth0", Role::Port),
@@ -127,7 +132,7 @@ impl Safety for Lab {
                 ("tunnel", Role::Wan),
             ]
         };
-        Ok(intent(inv, roles))
+        Ok(intent(evidence.inventory(), roles))
     }
     fn lifetime(&self, _: &Generation) -> Result<()> {
         Ok(())

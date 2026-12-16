@@ -8,6 +8,7 @@ use serde_json::Value;
 use std::fmt;
 mod foreign;
 mod observe;
+pub mod publications;
 pub use foreign::assess;
 pub use observe::observe;
 pub(crate) use observe::{observe_mask, retirement_consumers};

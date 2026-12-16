@@ -257,6 +257,13 @@ impl Receipt {
             .map_err(|_| Error::Changed)?;
         Ok(state)
     }
+    /// Keep the active fingerprint internal and bound to the installation epoch.
+    pub(super) fn pinned_digest(&self, evidence: &mut Evidence) -> Result<&[u8; 32]> {
+        evidence
+            .authorize(self.1.as_ref().ok_or(Invalid)?)
+            .map_err(|_| Error::Changed)?;
+        Ok(&self.0)
+    }
     /// Fresh foreign inventory with the in-memory active fingerprint.
     pub fn observe_pinned(
         &self,

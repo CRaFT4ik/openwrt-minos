@@ -25,6 +25,7 @@ pub enum Role {
     Dormant,
 }
 /// Expected identity from management evidence independent of the dump.
+#[derive(Clone)]
 pub struct Assignment {
     pub index: u32,
     pub name: String,
@@ -34,7 +35,7 @@ pub struct Assignment {
 
 /// External facts for this exact document, policy and observed generation.
 /// Fail closed by default. Never deserialize from administrator input.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct Verified {
     /// Approved wildcard ports for this document including both IP families,
     /// all transports, native firewall restrictions and no WAN access.
@@ -62,6 +63,7 @@ pub struct Verified {
     /// Enforce source ownership including anti-spoofing and L2 separation.
     pub source_validation: bool,
 }
+#[derive(Clone)]
 pub struct Intent {
     pub assignments: Vec<Assignment>,
     /// Supply marks and verified native publications only. Dispatch uses

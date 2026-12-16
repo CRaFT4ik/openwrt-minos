@@ -187,7 +187,7 @@ impl Policy {
     }
 }
 
-fn validate_name(s: &str) -> Result<(), Error> {
+pub(crate) fn validate_name(s: &str) -> Result<(), Error> {
     if s.len() > 15
         || matches!(s, "lo" | "." | ".." | "")
         || s.starts_with('-')
