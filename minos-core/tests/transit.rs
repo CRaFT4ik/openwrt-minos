@@ -113,3 +113,16 @@ fn exact_replay_only() {
     inv.owned[0].push("extra".into());
     assert!(compile(&p, &inv).is_err());
 }
+
+#[test]
+fn validate_transparent_policy() {
+    for input in [
+        r#"{"transparent_port":0}"#,
+        r#"{"router_vpn":true}"#,
+        r#"{"wan":["wan*"]}"#,
+        r#"{"wan":["wan"],"bypass":["wan"]}"#,
+    ] {
+        let p: Policy = serde_json::from_str(input).unwrap();
+        assert!(compile(&p, &Inventory::default()).is_err());
+    }
+}

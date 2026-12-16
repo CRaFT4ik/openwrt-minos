@@ -6,7 +6,7 @@
 //! validation there sees a protected iif without the forward packet's mark.
 //! Reject incompatible configurations without modifying system settings.
 //! Treat any other producer of these mark bits (including tc and restores)
-//! as a reservation. Unknown ownership or unsupported selectors must fail
+//! as a reservation in both packet and conntrack mark spaces. Unknown ownership or unsupported selectors must fail
 //! inventory collection. The JSON example consumes synthetic snapshots only.
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
@@ -24,9 +24,21 @@ pub struct Link {
     pub prefix: u8,
 }
 
+/// Explicit address bypass scoped to its trusted ingress.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Source {
+    pub dev: String,
+    pub address: IpAddr,
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Policy {
+    pub transparent_port: Option<u16>,
+    pub router_vpn: bool,
+    pub wan: Vec<String>,
+    pub sources: Vec<Source>,
     pub bypass: Vec<String>,
     pub internal: Vec<Link>,
     pub intercept: u32,
@@ -37,6 +49,10 @@ pub struct Policy {
 impl Default for Policy {
     fn default() -> Self {
         Self {
+            transparent_port: None,
+            router_vpn: false,
+            wan: vec![],
+            sources: vec![],
             bypass: vec![],
             internal: vec![],
             intercept: 1 << 24,
@@ -64,15 +80,28 @@ impl Policy {
             return Err(Error::Marks);
         }
         let mut names = BTreeSet::new();
-        for name in &self.bypass {
+        if self.transparent_port == Some(0) || (self.router_vpn && self.transparent_port.is_none())
+        {
+            return Err(Error::Listener);
+        }
+        for name in self.bypass.iter().chain(&self.wan) {
             validate_name(name)?;
             if !names.insert(name) {
+                return Err(Error::Interface);
+            }
+        }
+        for source in &self.sources {
+            validate_name(&source.dev)?;
+            if self.wan.contains(&source.dev) {
                 return Err(Error::Interface);
             }
         }
         let mut nets = BTreeSet::new();
         for link in &self.internal {
             validate_name(&link.dev)?;
+            if self.wan.contains(&link.dev) {
+                return Err(Error::Interface);
+            }
             let valid = match link.network {
                 IpAddr::V4(addr) => {
                     link.prefix > 0
@@ -108,6 +137,7 @@ fn validate_name(s: &str) -> Result<(), Error> {
 
 #[derive(Debug)]
 pub enum Error {
+    Listener,
     Marks,
     Interface,
     Network,
@@ -276,6 +306,37 @@ fn batch(p: &Policy, state: &Nft) -> String {
             p.trusted
         ));
     }
+    for source in &p.sources {
+        let family = if source.address.is_ipv4() {
+            "ip"
+        } else {
+            "ip6"
+        };
+        s.push_str(&format!(
+            "add rule inet minos pre iifname \"{}\" {family} saddr {} meta mark set meta mark | {:#x}\n",
+            source.dev, source.address, p.trusted
+        ));
+    }
+    // Record WAN provenance before native DNAT. Never restore this bit
+    // wholesale: only a published service's actual reply may transit.
+    for dev in &p.wan {
+        s.push_str(&format!(
+            "add rule inet minos pre iifname \"{dev}\" ct direction original fib daddr type local ct mark set ct mark | {:#x}\n",
+            p.trusted
+        ));
+    }
+    if !p.wan.is_empty() {
+        for link in &p.internal {
+            let family = if link.network.is_ipv4() { "ip" } else { "ip6" };
+            s.push_str(&format!(
+                "add rule inet minos pre iifname \"{}\" {family} saddr {}/{} ct direction reply ct status dnat ct mark & {:#x} != 0 meta mark set meta mark | {:#x}\n",
+                link.dev, link.network, link.prefix, p.trusted, p.trusted
+            ));
+        }
+    }
+    if let Some(port) = p.transparent_port {
+        transparent(&mut s, p, port);
+    }
     s.push_str(
         "add chain inet minos guard { type filter hook forward priority -150; policy drop; }\n",
     );
@@ -291,4 +352,81 @@ fn batch(p: &Policy, state: &Nft) -> String {
         ));
     }
     s
+}
+
+fn transparent(s: &mut String, p: &Policy, port: u16) {
+    use std::fmt::Write;
+    let mark = p.intercept;
+    writeln!(s, "add chain inet minos deliver").unwrap();
+    // A failed tproxy expression skips the rest of the rule.
+    writeln!(
+        s,
+        "add rule inet minos deliver meta l4proto {{ tcp, udp }} tproxy to :{port} meta mark set meta mark | {mark:#x} accept"
+    ).unwrap();
+    writeln!(s, "add rule inet minos deliver drop").unwrap();
+    writeln!(
+        s,
+        "add rule inet minos pre iifname \"lo\" meta mark & {mark:#x} != 0 jump deliver"
+    )
+    .unwrap();
+    writeln!(s, "add rule inet minos pre iifname \"lo\" return").unwrap();
+    writeln!(
+        s,
+        "add rule inet minos pre meta mark & {:#x} != 0 return",
+        p.trusted
+    )
+    .unwrap();
+    for dev in &p.wan {
+        writeln!(s, "add rule inet minos pre iifname \"{dev}\" return").unwrap();
+    }
+    if p.router_vpn {
+        writeln!(
+            s,
+            "add chain inet minos out {{ type route hook output priority -150; policy accept; }}"
+        )
+        .unwrap();
+        writeln!(
+            s,
+            "add rule inet minos out meta mark & {:#x} != 0 return",
+            p.socket
+        )
+        .unwrap();
+        writeln!(s, "add rule inet minos out ct direction reply return").unwrap();
+        writeln!(s, "add rule inet minos out oifname \"lo\" return").unwrap();
+    }
+    for chain in ["pre", "out"] {
+        if chain == "out" && !p.router_vpn {
+            continue;
+        }
+        let rule = format!("add rule inet minos {chain}");
+        writeln!(
+            s,
+            "{rule} fib daddr type {{ local, broadcast, multicast }} return"
+        )
+        .unwrap();
+        writeln!(s, "{rule} ip6 daddr fe80::/10 return").unwrap();
+        for link in &p.internal {
+            let family = if link.network.is_ipv4() { "ip" } else { "ip6" };
+            writeln!(
+                s,
+                "{rule} {family} daddr {}/{} return",
+                link.network, link.prefix
+            )
+            .unwrap();
+        }
+        let tcp_udp = format!("{rule} meta l4proto {{ tcp, udp }}");
+        if chain == "out" {
+            // Select only new router connections. Already established direct
+            // sessions keep their path across activation. Never propagate the
+            // selection to the reply direction or through the forward hook.
+            writeln!(
+                s,
+                "{tcp_udp} ct direction original ct state new ct mark set ct mark | {mark:#x}"
+            )
+            .unwrap();
+            writeln!(s, "{tcp_udp} ct direction original ct mark & {mark:#x} != 0 meta mark set meta mark | {mark:#x}").unwrap();
+        } else {
+            writeln!(s, "{tcp_udp} jump deliver").unwrap();
+        }
+    }
 }
