@@ -15,5 +15,5 @@
 
 **Files:** openwrt, lab, README.md.
 
-- [ ] Exercise the signed package set in a clean simulated root, test tamper, dependency and upgrade behavior, reject lab binaries, verify release contents and modes.
-- [ ] Build and verify the actual packages and index. Document reproducible build inputs and current commissioning limits. Obtain QA and independent review before integration.
+- [x] Exercise the signed package set in a clean simulated root, test tamper, dependency and upgrade behavior, reject lab binaries, verify release contents and modes.
+- [x] Build and verify the actual packages and index. Document reproducible build inputs and current commissioning limits. Obtain QA and independent review before integration.
