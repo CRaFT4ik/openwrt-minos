@@ -92,7 +92,13 @@ pub(super) fn run() {
     let mode = std::env::var("MINOS_RECOVERY").unwrap();
     let factory = matches!(
         mode.as_str(),
-        "factory-prepare" | "factory-before" | "factory-after" | "factory-release"
+        "factory-stale"
+            | "factory-weakened"
+            | "factory-partial"
+            | "factory-prepare"
+            | "factory-before"
+            | "factory-after"
+            | "factory-release"
     );
     let (mut store, writer, dir) = if guest {
         (
@@ -120,6 +126,7 @@ pub(super) fn run() {
     }
     let log = Log::open(writer, factory).unwrap();
     let mut lab = isolated(guest);
+    lab.handoff_path(dir.parent().unwrap());
     lab.restart = Some(mode.clone());
     let result = if factory {
         Adapter::start(&store, Machine::new(log).unwrap(), lab)
@@ -128,7 +135,12 @@ pub(super) fn run() {
     };
     if matches!(
         mode.as_str(),
-        "recover-denied" | "lost-lifetime" | "lost-custody" | "store-conflict"
+        "factory-stale"
+            | "factory-weakened"
+            | "recover-denied"
+            | "lost-lifetime"
+            | "lost-custody"
+            | "store-conflict"
     ) {
         let Err(error) = result else {
             panic!("recovery should have failed")

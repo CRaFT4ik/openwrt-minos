@@ -128,9 +128,9 @@ pub(in crate::rescue) fn exercise(guard: &mut Guard, action: &str) {
         }),
     };
     match action {
-        "no-gate" => assert!(maintain(guard, &lease).is_err()),
+        "no-gate" => assert!(maintain(guard, &lease, &mut None).is_err()),
         "maintain" => {
-            assert!(maintain(guard, &lease).unwrap() == gate);
+            assert!(maintain(guard, &lease, &mut None).unwrap() == Some(gate));
             assert!(
                 guard
                     .record
@@ -140,6 +140,28 @@ pub(in crate::rescue) fn exercise(guard: &mut Guard, action: &str) {
                     .gate
                     == Some(gate)
             );
+        }
+        "withdrawn" => {
+            let mut inactive = None;
+            assert!(maintain(guard, &lease, &mut inactive).unwrap().is_none());
+            assert_eq!(
+                inactive,
+                Some((
+                    guard
+                        .record
+                        .load_inner::<Owner>(false)
+                        .unwrap()
+                        .unwrap()
+                        .nonce,
+                    guard.record.sequence()
+                ))
+            );
+            assert!(maintain(guard, &lease, &mut inactive).unwrap().is_none());
+        }
+        "fixture-release" => {
+            let mut owner = guard.record.load_inner::<Owner>(false).unwrap().unwrap();
+            owner.released = true;
+            guard.record.save(&owner).unwrap();
         }
         "fixture-admit" | "fixture-withdraw" => {
             guard.verify(&lease).unwrap();

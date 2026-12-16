@@ -16,6 +16,8 @@ use std::{
     time::Duration,
 };
 
+mod handoff;
+pub(crate) use handoff::Held;
 const TABLE: &str = "minos_rescue";
 const PROTOCOL: u8 = 243;
 const FAMILIES: [u8; 2] = [2, 10];
@@ -115,6 +117,8 @@ struct Owner {
     handles: Option<[u64; 2]>,
     // Written before submitting a rule. No adoption on first contact.
     claimed: [bool; 2],
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    released: bool,
     #[cfg(any(test, feature = "isolated-rescue"))]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     gate: Option<startup::Gate>,
@@ -213,7 +217,7 @@ impl Guard {
     pub(crate) fn acquire() -> Result<Self> {
         Self::new(Writer::rescue()?)
     }
-    fn new(writer: Writer) -> Result<Self> {
+    pub(crate) fn new(writer: Writer) -> Result<Self> {
         let record = Pair::new(writer.directory(), "owner", 0, 1024)?;
         Ok(Self { writer, record })
     }
@@ -275,7 +279,7 @@ impl Guard {
             .record
             .load_inner::<Owner>(false)?
             .ok_or_else(invalid)?;
-        require(owner.handles.is_some() && owner.claimed == [true, true])?;
+        require(!owner.released && owner.handles.is_some() && owner.claimed == [true, true])?;
         let full = Snapshot {
             handles: owner.handles,
             routes: [true, true],
@@ -286,6 +290,7 @@ impl Guard {
     pub(crate) fn install(&mut self, fence: &impl Exclusion) -> Result<()> {
         self.check(fence, None)?;
         let saved = self.record.load::<Owner>()?;
+        require(saved.as_ref().is_none_or(|o| !o.released))?;
         let mut live = self.inspect(fence, saved.as_ref())?;
         let mut owner = match saved {
             Some(o) => o,
@@ -294,6 +299,7 @@ impl Guard {
                 nonce: nonce()?,
                 handles: None,
                 claimed: [false; 2],
+                released: false,
                 #[cfg(any(test, feature = "isolated-rescue"))]
                 gate: None,
             },
@@ -322,7 +328,9 @@ impl Guard {
                     self.record.save(&owner)?;
                 }
                 require(self.inspect(fence, Some(&owner))? == live)?;
-                self.writer.add_rescue(family).map_err(|_| invalid())?;
+                self.writer
+                    .rescue_rule(family, true)
+                    .map_err(|_| invalid())?;
                 #[cfg(test)]
                 if i == 0 {
                     tests::cut("cut-v4");

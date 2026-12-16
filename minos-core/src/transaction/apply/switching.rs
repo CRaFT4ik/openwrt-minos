@@ -14,7 +14,7 @@ impl Environment for Lab {
     }
     fn plan(&self, doc: &Document) -> Result<Plan> {
         Ok(Plan {
-            epoch: 1,
+            epoch: if self.stale.get() { 2 } else { 1 },
             launch: doc.router_vpn,
         })
     }
@@ -23,6 +23,29 @@ impl Environment for Lab {
         doc: &Document,
         pids: [Option<u32>; 2],
     ) -> Result<[Option<service::Route>; 2]> {
+        // Change the epoch or drop one replacement barrier during the
+        // final release measurement after the rescue rules have gone.
+        if !self.guest
+            && matches!(
+                self.restart.as_deref(),
+                Some("factory-stale" | "factory-weakened")
+            )
+            && !verified(rpdb::observe())?
+                .rules
+                .iter()
+                .any(|r| r.priority == 1)
+        {
+            if self.restart.as_deref() == Some("factory-stale") {
+                self.stale.set(true);
+            } else {
+                assert!(std::process::Command::new("ip")
+                    .args(["-4", "rule", "del", "priority", "15"])
+                    .status()
+                    .unwrap()
+                    .success());
+            }
+            eprintln!("\nchanged-before-release");
+        }
         // Reject after a real, otherwise successful kernel change.
         require(doc.client_vpn)?;
         if !self.guest && self.restart.is_none() && !doc.kill_switch && !self.delayed.replace(true)
@@ -108,7 +131,9 @@ pub(super) fn run() {
         )
         .unwrap()
     };
-    let lab = isolated(guest);
+    let mut lab = isolated(guest);
+    lab.handoff_path(&path);
+    let pause = lab.pause.clone();
     let pids = lab.pids.clone();
     let outage = lab.outage.clone();
     let cold = Instant::now();
@@ -205,6 +230,7 @@ pub(super) fn run() {
     checkpoint(true, "guarded");
     change(0, json!({"kill_switch":false}), 1);
     checkpoint(true, "opted-out");
+    pause.store(true, Ordering::Release);
     change(1, json!({"kill_switch":true}), 2);
     checkpoint(true, "rearmed");
     change(2, json!({"client_vpn":false}), 2);
@@ -250,7 +276,9 @@ pub(super) fn run() {
     checkpoint(true, "outage");
     stop.store(true, Ordering::Release);
     worker.join().unwrap();
-    open(false).retire(&isolated(guest)).unwrap();
+    let mut safety = isolated(guest);
+    safety.handoff_path(&path);
+    open(false).retire(&safety).unwrap();
     checkpoint(true, "retired");
     fs::remove_dir_all(path).unwrap();
 }

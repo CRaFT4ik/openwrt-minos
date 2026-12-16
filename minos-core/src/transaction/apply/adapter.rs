@@ -1,13 +1,28 @@
 //! Private bridge between the selector owner and the network writer.
-//! Rescue is acquired and released independently, never by this adapter.
-//! The caller must fence before submitting, retain the fence through any
-//! uncertain outcome (including transport timeout), and independently prove
-//! reconciliation before release. Status is a sample, not a release token.
+//! Optional independent guard handoff is confined to this writer. Generic
+//! fixtures retain their own external fencing contract. A status sample,
+//! activation timeout or prior process receipt never authorizes release.
 use super::*;
 use crate::service::{
     source, ActivationBudget, Observation, Outcome as Decision, Prepared, Protection, Route,
     Runtime,
 };
+
+/// Can only be constructed by this adapter while borrowing its live writer.
+pub(crate) struct Replacement<'a> {
+    probe: &'a mut dyn FnMut(bool) -> Result<()>,
+    #[cfg(test)]
+    disarmed: bool,
+}
+impl Replacement<'_> {
+    pub(crate) fn check(&mut self, final_inventory: bool) -> Result<()> {
+        (self.probe)(final_inventory)
+    }
+    #[cfg(test)]
+    pub(crate) fn disarmed(&self) -> bool {
+        self.disarmed
+    }
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) struct Plan {
@@ -57,7 +72,7 @@ impl<S: Environment> Adapter<S> {
     /// Open the Store first (discarding any pending trial) and the existing
     /// journal without factory permission. Burn a fresh allocation before
     /// touching kernel state. One deadline includes retirement and reapply.
-    pub(super) fn recover(store: &Store, log: Log, safety: S) -> Result<Self> {
+    pub(super) fn recover(store: &Store, mut log: Log, safety: S) -> Result<Self> {
         let authority = verified(Authority::with_budget(store, ActivationBudget::ENGINE))?;
         let doc = verified(store.load())?;
         let next = verified(store.refresh_next(&doc))?;
@@ -80,6 +95,9 @@ impl<S: Environment> Adapter<S> {
             verified(authority.check())
         };
         check(log.state())?;
+        attach(&mut log, &safety)?;
+        fenced(&log, &safety)?;
+        check(log.state())?;
         safety.quiesce()?;
         check(log.state())?;
         let mut machine = Machine::new(log)?;
@@ -90,8 +108,9 @@ impl<S: Environment> Adapter<S> {
 
     /// A recovered incumbent needs independent fenced retirement first.
     /// No journal record by itself grants readiness after process death.
-    pub(super) fn start(store: &Store, machine: Machine, safety: S) -> Result<Self> {
+    pub(super) fn start(store: &Store, mut machine: Machine, safety: S) -> Result<Self> {
         let authority = verified(Authority::with_budget(store, ActivationBudget::ENGINE))?;
+        attach(&mut machine.log, &safety)?;
         Self::activate(authority, machine, safety)
     }
     fn activate(authority: Authority<'_>, machine: Machine, safety: S) -> Result<Self> {
@@ -113,11 +132,7 @@ impl<S: Environment> Adapter<S> {
             binding.plan.launch,
         )?;
         let ticket = a.ticket(binding)?;
-        a.verify(&doc, ticket)?;
-        a.rescue()?;
-        a.current(&doc, ticket)?;
-        verified(authority.check())?;
-        a.active = Some(ticket);
+        a.publish(&doc, ticket, authority)?;
         Ok(a)
     }
 
@@ -136,7 +151,7 @@ impl<S: Environment> Adapter<S> {
         })
     }
     fn rescue(&self) -> Result<()> {
-        self.safety.rescue(self.machine.log.state())
+        fenced(&self.machine.log, &self.safety)
     }
     fn current(&mut self, doc: &Document, ticket: Ticket) -> Result<()> {
         require(self.bind(doc)? == ticket.binding)?;
@@ -183,6 +198,8 @@ impl<S: Environment> Adapter<S> {
     }
     fn stage(&mut self, phase: Preparation<'_>) -> Result<Prepared> {
         let old = self.active.take().ok_or_else(invalid)?;
+        verified(phase.check())?;
+        attach(&mut self.machine.log, &self.safety)?;
         self.rescue()?;
         self.verify(phase.confirmed(), old)?;
         verified(phase.check())?;
@@ -245,10 +262,40 @@ impl<S: Environment> Adapter<S> {
                 .complete(&phase, &self.safety, binding.plan.launch)?;
             self.ticket(binding)?
         };
-        self.verify(doc, ticket)?;
+        verified(phase.check())?;
+        self.publish(doc, ticket, phase.authority())
+    }
+    fn publish(&mut self, doc: &Document, ticket: Ticket, authority: Authority<'_>) -> Result<()> {
+        require(self.active.is_none() && self.pending.is_none())?;
+        let mut sample = self.verify(doc, ticket)?;
         self.rescue()?;
         self.current(doc, ticket)?;
-        verified(phase.check())?;
+        verified(authority.check())?;
+        if let Some(held) = self.machine.log.writer.shield.take() {
+            held.release(Replacement {
+                #[cfg(test)]
+                disarmed: !doc.kill_switch,
+                probe: &mut |final_inventory| {
+                    if final_inventory {
+                        sample = self.verify(doc, ticket)?;
+                    }
+                    verified(authority.check())?;
+                    let store = authority.store();
+                    let selected = verified(store.load())?;
+                    require(
+                        self.bind(&selected)? == ticket.binding
+                            && (selected.kill_switch || store.confirmed_disarm(selected.revision)),
+                    )?;
+                    self.safety.custody(self.machine.log.state(), &selected)?;
+                    self.machine.check_engines(&self.safety)?;
+                    self.current(doc, ticket)?;
+                    require(
+                        sample.timely()
+                            && verified(authority.remaining())? > std::time::Duration::from_secs(3),
+                    )
+                },
+            })?;
+        }
         self.active = Some(ticket);
         Ok(())
     }

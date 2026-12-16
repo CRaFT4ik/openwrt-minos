@@ -196,6 +196,16 @@ impl Journal {
         self.combine(&observe()?, evidence)
     }
 
+    // Only the transaction writer may account for a second, currently
+    // held guard. Never accept a caller-supplied inventory as fresh here.
+    pub(crate) fn reinspect_for(
+        &self,
+        writer: &crate::transaction::Writer,
+        evidence: Evidence,
+    ) -> Result<transit::Inventory> {
+        self.combine(&writer.routes()?, evidence)
+    }
+
     fn combine(&self, inv: &Inventory, e: Evidence) -> Result<transit::Inventory> {
         let (report, mut result) = self.compare(inv)?;
         if !e.lifetime_verified

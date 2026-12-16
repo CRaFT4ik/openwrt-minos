@@ -33,7 +33,8 @@ fn kernel() {
             guard.verify(&lab).unwrap();
         }
         "verify" => guard.verify(&lab).unwrap(),
-        "no-gate" | "fixture-admit" | "fixture-withdraw" | "maintain" => {
+        "no-gate" | "fixture-admit" | "fixture-withdraw" | "fixture-release" | "withdrawn"
+        | "maintain" => {
             startup::tests::exercise(&mut guard, &lab.0);
         }
         "invalid" => assert!(guard.verify(&lab).is_err()),

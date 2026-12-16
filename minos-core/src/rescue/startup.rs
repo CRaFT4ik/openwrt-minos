@@ -71,7 +71,7 @@ pub enum Stage {
     Uplink,
     Dispatch,
 }
-fn run(f: fn(&mut Stage) -> Result<()>) -> std::result::Result<(), Stage> {
+fn run(f: impl FnOnce(&mut Stage) -> Result<()>) -> std::result::Result<(), Stage> {
     let mut stage = Stage::Owner;
     f(&mut stage).map_err(|_| stage)
 }
@@ -389,23 +389,54 @@ fn request(
     dispatch()
 }
 
-fn maintain(guard: &mut Guard, lease: &Lease) -> Result<Gate> {
+type Withdrawal = ([u8; 16], u64);
+
+fn maintain(
+    guard: &mut Guard,
+    lease: &Lease,
+    inactive: &mut Option<Withdrawal>,
+) -> Result<Option<Gate>> {
     let owner = guard.record.load::<Owner>()?.ok_or_else(invalid)?;
     guard.check(lease, Some(&owner))?;
-    // A watcher must never mint boot authority or act on a released record.
+    // A watcher never mints boot authority. The old table can outlive
+    // withdrawal if the transaction died before atomic nft deletion.
     let gate = owner.gate.ok_or_else(invalid)?;
+    if owner.released {
+        // Cache only a witnessed publication, never a kernel handle alone.
+        // This cache can only deny work, never grant it.
+        let key = (owner.nonce, guard.record.sequence());
+        if *inactive == Some(key) {
+            return Ok(None);
+        }
+        let live = guard.inspect(lease, Some(&owner))?;
+        require(live.routes == [false; 2])?;
+        if live.handles.is_none() {
+            *inactive = Some(key);
+            return Ok(None);
+        }
+        require(live.handles == owner.handles)?;
+        guard.check(lease, Some(&owner))?;
+        guard.reenter(lease)?;
+        return Ok(Some(gate));
+    }
     if guard.verify(lease).is_err() {
         guard.check(lease, Some(&owner))?;
         guard.install(lease)?;
     }
-    Ok(gate)
+    Ok(Some(gate))
 }
 
-fn tick(stage: &mut Stage) -> Result<()> {
-    let mut guard = Guard::acquire()?;
+fn tick(stage: &mut Stage, inactive: &mut Option<Withdrawal>) -> Result<()> {
+    let mut guard = match Guard::acquire() {
+        // Another holder, including the transaction writer, is responsible.
+        Err(e) if e.kind() == ErrorKind::WouldBlock => return Ok(()),
+        result => result?,
+    };
     let lease = Lease(identity()?);
     *stage = Stage::Guard;
-    let gate = maintain(&mut guard, &lease)?;
+    let Some(gate) = maintain(&mut guard, &lease, inactive)? else {
+        return Ok(());
+    };
     *stage = Stage::Network;
     let before = generation()?;
     if gate.requested == Some(before) {
@@ -460,9 +491,10 @@ fn tick(stage: &mut Stage) -> Result<()> {
 /// Keep the guard independently of the ordinary service. A failed
 /// observation grants nothing. Retry only from fresh evidence.
 pub fn watch(mut report: impl FnMut(Stage)) -> ! {
+    let mut inactive = None;
     let mut last: Option<std::time::Instant> = None;
     loop {
-        if let Err(stage) = run(tick) {
+        if let Err(stage) = run(|stage| tick(stage, &mut inactive)) {
             if last.is_none_or(|t| t.elapsed() >= Duration::from_secs(30)) {
                 report(stage);
                 last = Some(std::time::Instant::now());
@@ -472,21 +504,36 @@ pub fn watch(mut report: impl FnMut(Stage)) -> ! {
     }
 }
 
+#[cfg(test)]
+pub(crate) fn commissioned() -> Result<Guard> {
+    let mut guard = acquire()?;
+    let owner = guard.record.load::<Owner>()?.ok_or_else(invalid)?;
+    let gate = owner.gate.ok_or_else(invalid)?;
+    guard.check(&Lease(identity()?), Some(&owner))?;
+    require(gate.requested == Some(generation()?) && stamp()? == gate.config)?;
+    require(ports(&topology::observe().map_err(|_| invalid())?, false)? == gate.ports)?;
+    Ok(guard)
+}
+
+fn acquire() -> Result<Guard> {
+    let start = std::time::Instant::now();
+    loop {
+        match Guard::acquire() {
+            Err(e)
+                if e.kind() == ErrorKind::WouldBlock
+                    && start.elapsed() < Duration::from_secs(3) =>
+            {
+                thread::sleep(Duration::from_millis(50))
+            }
+            result => return result,
+        }
+    }
+}
+
 /// A point-in-time check only, never permission to start or release.
 pub fn verify() -> std::result::Result<(), Stage> {
     run(|stage| {
-        let start = std::time::Instant::now();
-        let mut guard = loop {
-            match Guard::acquire() {
-                Err(e)
-                    if e.kind() == ErrorKind::WouldBlock
-                        && start.elapsed() < Duration::from_secs(3) =>
-                {
-                    thread::sleep(Duration::from_millis(50))
-                }
-                result => break result?,
-            }
-        };
+        let mut guard = acquire()?;
         *stage = Stage::Guard;
         guard.verify(&Lease(identity()?))
     })

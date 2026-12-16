@@ -56,8 +56,11 @@ fn recovery() {
 }
 
 struct Lab {
+    pause: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    handoff: Option<std::path::PathBuf>,
     restart: Option<String>,
     outage: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    stale: std::cell::Cell<bool>,
     delayed: std::cell::Cell<bool>,
     pids: std::sync::Arc<[std::sync::atomic::AtomicU32; 2]>,
     guest: bool,
@@ -74,8 +77,11 @@ struct Lab {
 }
 fn isolated(guest: bool) -> Lab {
     Lab {
+        pause: Default::default(),
+        handoff: None,
         restart: None,
         outage: Default::default(),
+        stale: Default::default(),
         delayed: Default::default(),
         pids: Default::default(),
         guest,
@@ -91,7 +97,43 @@ fn isolated(guest: bool) -> Lab {
         lose_barrier: std::cell::Cell::new(0),
     }
 }
+impl Lab {
+    fn handoff_path(&mut self, root: &std::path::Path) {
+        if std::env::var("MINOS_HANDOFF").as_deref() == Ok("1") {
+            let path = root.join("rescue");
+            if !self.guest && !path.exists() {
+                use std::os::unix::fs::DirBuilderExt;
+                std::fs::DirBuilder::new()
+                    .mode(0o700)
+                    .create(&path)
+                    .unwrap();
+            }
+            self.handoff = Some(path);
+        }
+    }
+}
 impl Safety for Lab {
+    fn handoff(&self) -> Result<Option<crate::rescue::Held>> {
+        let Some(path) = &self.handoff else {
+            return Ok(None);
+        };
+        let guard = if self.guest {
+            crate::rescue::startup::commissioned()?
+        } else {
+            crate::rescue::Guard::new(Writer::try_lab(path)?)?
+        };
+        struct Isolated;
+        impl crate::rescue::Exclusion for Isolated {
+            fn check(&self) -> Result<()> {
+                Ok(())
+            }
+        }
+        let held = guard.hold(Isolated)?;
+        if self.restart.is_none() && self.pause.swap(false, std::sync::atomic::Ordering::AcqRel) {
+            checkpoint(true, "fenced-again");
+        }
+        Ok(Some(held))
+    }
     fn rescue(&self, state: &State) -> Result<()> {
         if (self.restart.as_deref() == Some("factory-prepare")
             || (self.restart.as_deref() == Some("rearm-prepare")

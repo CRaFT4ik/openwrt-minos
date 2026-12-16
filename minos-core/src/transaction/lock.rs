@@ -16,6 +16,7 @@ pub(super) const RUNTIME: &str = "/tmp/run/minos";
 const NET: &str = "/proc/thread-self/ns/net";
 
 pub(crate) struct Writer {
+    pub(super) shield: Option<Box<crate::rescue::Held>>,
     file: File,
     path: PathBuf,
     net: File,
@@ -99,6 +100,7 @@ impl Writer {
             return Err(io::Error::last_os_error());
         }
         let writer = Self {
+            shield: None,
             file,
             path,
             net,

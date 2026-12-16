@@ -10,6 +10,7 @@ import sys
 import tempfile
 import time
 import unittest
+from unittest import mock
 
 
 def wait_for(predicate):
@@ -71,7 +72,14 @@ class Transaction(unittest.TestCase):
         self.run_stage(["MINOS_ENGINES=1"])
 
     @unittest.skipUnless(os.environ.get("MINOS_TOOLS"), "requires isolated Xray")
+    def test_handoff(self):
+        self.switching(True)
+
+    @unittest.skipUnless(os.environ.get("MINOS_TOOLS"), "requires isolated Xray")
     def test_switching(self):
+        self.switching(False)
+
+    def switching(self, handoff):
         from lab import test_topology
         setup = test_topology.KernelTopology()
         setup.setUp()
@@ -142,6 +150,8 @@ class Transaction(unittest.TestCase):
         # after fixture setup settles, never discard an event once live.
         time.sleep(17)
         probe("before", True)
+        if handoff:
+            self.enterContext(mock.patch.dict(os.environ, MINOS_HANDOFF="1"))
         with subprocess.Popen(["ip", "netns", "exec", names["router"], "env",
                                "MINOS_TRANSACTION_LAB=isolated", os.environ["MINOS_TRANSACTION_LAB"],
                                "--ignored", "--exact", "transaction::apply::tests::switching", "--nocapture"],
@@ -149,14 +159,21 @@ class Transaction(unittest.TestCase):
                               stderr=subprocess.STDOUT) as driver:
             output = b""
             try:
-                for name in ["guarded", "opted-out", "rearmed", "rejected", "launched", "outage", "retired"]:
+                for name in ["guarded", "opted-out", *(["fenced-again"] if handoff else []), "rearmed", "rejected", "launched", "outage", "retired"]:
                     end = time.monotonic() + 50
                     while name.encode() not in output.splitlines():
                         self.assertTrue(select.select([driver.stdout], [], [], max(0, end-time.monotonic()))[0], output)
                         block = os.read(driver.stdout.fileno(), 4096)
                         self.assertTrue(block, output)
                         output += block
-                    probe(name, name in ["opted-out", "retired"])
+                    if handoff:
+                        fenced = name in ("fenced-again", "retired")
+                        tables = setup.net.run("router", ["nft", "list", "tables"]).stdout
+                        self.assertEqual("table inet minos_rescue" in tables, fenced)
+                        for family in ["-4", "-6"]:
+                            rules = setup.net.run("router", ["ip", family, "rule"]).stdout
+                            self.assertEqual(any(line.startswith("1:") for line in rules.splitlines()), fenced)
+                    probe(name, name == "opted-out" or (name == "retired" and not handoff))
                     driver.stdin.write(b"continue\n")
                     driver.stdin.flush()
                 output += driver.communicate(timeout=10)[0]
@@ -166,6 +183,15 @@ class Transaction(unittest.TestCase):
             finally:
                 if driver.poll() is None:
                     driver.kill()
+
+    def test_handoff_refusal(self):
+        for phase in ["stale", "weakened"]:
+            with mock.patch.dict(os.environ, MINOS_HANDOFF="1"):
+                self.crash(phase)
+
+    def test_partial_handoff(self):
+        with mock.patch.dict(os.environ, MINOS_HANDOFF="1"):
+            self.crash("partial")
 
     def test_recovery(self):
         for phase in ["prepare", "before", "after", "release"]:
@@ -192,14 +218,25 @@ class Transaction(unittest.TestCase):
                     p = subprocess.run(command, timeout=100, capture_output=True, text=True)
                     self.assertEqual(p.returncode, -signal.SIGKILL if killed else 0, p.stderr)
                     self.assertIn(marker, p.stderr.splitlines())
+                    if phase in ("stale", "weakened"):
+                        self.assertIn("changed-before-release", p.stderr.splitlines())
                     if not killed:
                         self.assertIn("1 passed", p.stdout)
 
                 def table():
                     return setup.net.run("router", ["nft", "-a", "list", "table", "inet", "minos"]).stdout
 
+                if phase in ("stale", "weakened"):
+                    run("factory-" + phase, "recovery-denied")
+                    self.assertIn("policy drop", setup.net.run("router", ["nft", "list", "table", "inet", "minos_rescue"]).stdout)
+                    for family in ["-4", "-6"]:
+                        rules = setup.net.run("router", ["ip", family, "rule"]).stdout
+                        self.assertTrue(any(line.startswith("1:") for line in rules.splitlines()))
+                    return
                 run("factory-" + phase, "cut-" + phase, True)
                 previous = table()
+                if phase == "partial":
+                    self.assertIn("policy drop", setup.net.run("router", ["nft", "list", "table", "inet", "minos_rescue"]).stdout)
                 for refusal in ["lost-custody", "lost-lifetime"]:
                     run(refusal, "recovery-denied")
                     self.assertEqual(table(), previous)

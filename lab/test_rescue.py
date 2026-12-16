@@ -74,6 +74,22 @@ class Rescue(unittest.TestCase):
         self.guard("no-gate")
         self.assertEqual(self.state(), old)
 
+    def test_withdrawal_survives_watcher_restart(self):
+        self.guard("install")
+        self.guard("fixture-admit")
+        for complete in [False, True]:
+            for family in ["-4", "-6"]:
+                self.command(f"ip {family} rule del {RULE}")
+            self.guard("fixture-release")
+            if complete:
+                self.command("nft delete table inet minos_rescue")
+                old = self.state()
+                self.guard("withdrawn")
+                self.assertEqual(self.state(), old)
+            else:
+                self.guard("maintain")
+                self.guard("verify")
+
     def test_interrupted(self):
         self.guard("cut-nft")
         self.guard("invalid")

@@ -157,6 +157,10 @@ impl Pair {
         self.sequence = seq;
         Ok(Some(value))
     }
+    #[cfg(any(test, feature = "isolated-rescue"))]
+    pub(crate) fn sequence(&self) -> u64 {
+        self.sequence
+    }
     // A live writer must never repair missing or divergent journal bytes.
     pub(crate) fn verify<T: Serialize>(&self, value: &T) -> Result<()> {
         let expected = serde_json::to_vec(value)?;

@@ -21,6 +21,7 @@ use crate::{
     transit,
     xray::runtime::Supervisor,
 };
+pub(crate) use adapter::Replacement;
 use std::io::{Error, ErrorKind, Result};
 use Target::{Candidate, Incumbent};
 
@@ -39,6 +40,11 @@ fn verified<T, E>(v: std::result::Result<T, E>) -> Result<T> {
 /// facts behind intent, including bindings and external mark reservations.
 trait Safety {
     fn rescue(&self, state: &State) -> Result<()>;
+    // None selects an independently fenced fixture. This is decided by
+    // the trusted environment, never as fallback from an acquisition error.
+    fn handoff(&self) -> Result<Option<crate::rescue::Held>> {
+        Ok(None)
+    }
     /// Stop and verify all prior engines, private sockets and proxied sessions
     /// including direct connections. Never flush unrelated conntrack.
     fn quiesce(&self) -> Result<()>;
@@ -61,6 +67,19 @@ trait Safety {
     fn resolve(&self, name: &str) -> Option<std::net::IpAddr>;
     fn accepted_insecure(&self) -> &[&str];
     fn engines(&self) -> Result<(Supervisor, Supervisor)>;
+}
+fn attach(log: &mut Log, s: &impl Safety) -> Result<()> {
+    log.writer.check()?;
+    require(log.writer.shield.is_none())?;
+    log.writer.shield = s.handoff()?.map(Box::new);
+    log.writer.check()
+}
+fn fenced(log: &Log, s: &impl Safety) -> Result<()> {
+    s.rescue(log.state())?;
+    if let Some(held) = &log.writer.shield {
+        held.check()?;
+    }
+    Ok(())
 }
 struct Live {
     e: Evidence,
@@ -95,7 +114,7 @@ impl Machine {
 
     fn stop(&mut self, s: &impl Safety) -> Result<()> {
         self.log.writer.check()?;
-        s.rescue(self.log.state())?;
+        fenced(&self.log, s)?;
         if let Some(r) = &mut self.running {
             for engine in &mut r.engines {
                 verified(engine.stop())?;
@@ -103,7 +122,7 @@ impl Machine {
             self.running = None;
         }
         s.quiesce()?;
-        s.rescue(self.log.state())
+        fenced(&self.log, s)
     }
     // Cold start or reapplication accepts only a durable confirmation.
     fn apply(&mut self, store: &Store, s: &impl Safety, launch: bool) -> Result<()> {
@@ -193,7 +212,7 @@ impl Machine {
     fn stage(&mut self, s: &impl Safety, request: Transition<'_>, stage: Stage) -> Result<()> {
         let doc = request.doc;
         verified(request.authority.check())?;
-        s.rescue(self.log.state())?;
+        fenced(&self.log, s)?;
         s.services(doc, false)?;
         let mut e = match self.live.take() {
             Some(live) => return self.replace(s, request, stage, live, false),
@@ -213,7 +232,7 @@ impl Machine {
         let p = verified(policy::resolve(e.inventory(), doc, i))?
             .policy()
             .clone();
-        let observed = verified(rpdb::observe())?;
+        let observed = verified(self.log.writer.routes())?;
         verified(verified(rpdb::Journal::cold(&p))?.inspect(&observed))?;
         let r = verified(self.pool.reserve(
             &mut e,
@@ -248,7 +267,7 @@ impl Machine {
                         None,
                     ))
                     .map_err(guard)?;
-                s.rescue(self.log.state()).map_err(guard)?;
+                fenced(&self.log, s).map_err(guard)?;
                 groups::consumers(p.mask(), None)?;
                 request.authority.check().map_err(|_| rpdb::Error::Guard)?;
                 self.log.writer.assign(w)?;
@@ -300,7 +319,7 @@ impl Machine {
         } else {
             self.log.change(Change::Begin {
                 policy: p,
-                links: verified(rpdb::observe())?.links,
+                links: verified(self.log.writer.routes())?.links,
                 revision: doc.revision,
                 store: Some(request.authority.store()),
             })?;
@@ -323,7 +342,7 @@ impl Machine {
                     b,
                     || {
                         request.authority.check().is_ok()
-                            && s.rescue(self.log.state()).is_ok()
+                            && fenced(&self.log, s).is_ok()
                             && live.inventory(&self.log, Incumbent).is_ok()
                     },
                     || s.synced(),
@@ -404,7 +423,7 @@ impl Machine {
         // Service probes may take time. Require fresh kernel evidence
         // after their return, even on a replacement with an empty delta.
         live.inventory(&self.log, Candidate)?;
-        s.rescue(self.log.state())?;
+        fenced(&self.log, s)?;
         self.check_engines(s)?;
         verified(live.e.check())?;
         verified(request.authority.check())?;
@@ -414,7 +433,7 @@ impl Machine {
         Ok(())
     }
     fn ready(&mut self, s: &impl Safety, doc: &Document) -> Result<()> {
-        s.rescue(self.log.state())?;
+        fenced(&self.log, s)?;
         self.check_engines(s)?;
         s.services(doc, self.running.is_some())
     }
@@ -451,6 +470,7 @@ impl Machine {
     }
 
     fn retire(&mut self, s: &impl Safety) -> Result<()> {
+        attach(&mut self.log, s)?;
         self.retire_checked(s, |_| Ok(()))
     }
 
@@ -479,9 +499,9 @@ impl Machine {
         verified(firewall::observe_mask(mask, None))?;
         verified(
             verified(rpdb::Journal::cold(&Default::default()))?
-                .inspect(&verified(rpdb::observe())?),
+                .inspect(&verified(self.log.writer.routes())?),
         )?;
-        s.rescue(self.log.state())
+        fenced(&self.log, s)
     }
     // Detect conflicting route and group claims before removing even
     // an authenticated old table. Actual writes still repeat their exact
@@ -503,7 +523,7 @@ impl Machine {
             .ok_or_else(invalid)?;
         verified(
             verified(rpdb::Journal::partial(&g.policy, &g.links, &indices))?
-                .inspect(&verified(rpdb::observe())?),
+                .inspect(&verified(self.log.writer.routes())?),
         )?;
         Ok(())
     }
@@ -522,7 +542,7 @@ impl Machine {
                     }
                     let r = verified(
                         verified(rpdb::Journal::partial(&g.policy, &g.links, &indices))?
-                            .inspect(&verified(rpdb::observe())?),
+                            .inspect(&verified(self.log.writer.routes())?),
                     )?;
                     Some(r.missing().contains(&index) != add)
                 }
@@ -587,7 +607,7 @@ impl Machine {
             let g = self.log.state().get(view)?;
             let report = verified(
                 verified(rpdb::Journal::partial(&g.policy, &g.links, &indices))?
-                    .inspect(&verified(rpdb::observe())?),
+                    .inspect(&verified(self.log.writer.routes())?),
             )?;
             let mut entries = vec![];
             for index in indices.into_iter().rev() {
@@ -619,7 +639,7 @@ impl Machine {
                 if missing {
                     self.log.change(Change::Observed(Outcome::Applied))?;
                 } else {
-                    s.rescue(self.log.state())?;
+                    fenced(&self.log, s)?;
                     s.lifetime(self.log.state().get(t)?)?;
                     verified(groups::consumers(mask, None))?;
                     check(self.log.state())?;
@@ -652,7 +672,7 @@ impl Machine {
                 ))?;
                 let g = self.log.state().get(t)?;
                 if group_present(g, index, group)? {
-                    s.rescue(self.log.state())?;
+                    fenced(&self.log, s)?;
                     s.lifetime(g)?;
                     verified(groups::consumers(mask, None))?;
                     check(self.log.state())?;
@@ -716,7 +736,8 @@ fn observed_group(
 fn complete(log: &Log, t: Target) -> Result<()> {
     let g = log.state().get(t)?;
     let report = verified(
-        verified(rpdb::Journal::full(&g.policy, &g.links))?.inspect(&verified(rpdb::observe())?),
+        verified(rpdb::Journal::full(&g.policy, &g.links))?
+            .inspect(&verified(log.writer.routes())?),
     )?;
     require(report.missing().is_empty())
 }
@@ -741,11 +762,14 @@ impl Live {
             verified(firewall::observe(&g.policy, None))?
         };
         let j = verified(rpdb::Journal::partial(&g.policy, &g.links, &g.owned))?;
-        let inv = verified(j.reinspect_under_lock(rpdb::Evidence {
-            nft,
-            reserved_bits: 0,
-            lifetime_verified: true,
-        }))?;
+        let inv = verified(j.reinspect_for(
+            &log.writer,
+            rpdb::Evidence {
+                nft,
+                reserved_bits: 0,
+                lifetime_verified: true,
+            },
+        ))?;
         require(inv.owned.len() == g.owned.len())?;
         Ok(inv)
     }
@@ -767,9 +791,7 @@ impl<S> Controller for Retirement<'_, S> {
 }
 impl<S: Safety> RetirementController for Retirement<'_, S> {
     fn verify_independent_barrier(&mut self) -> std::result::Result<(), firewall::Error> {
-        self.s
-            .rescue(self.log.state())
-            .map_err(|_| firewall::Error::Conflict)
+        fenced(self.log, self.s).map_err(|_| firewall::Error::Conflict)
     }
 }
 fn verify_table(log: &Log, s: &impl Safety, t: Target, mask: u32) -> Result<()> {

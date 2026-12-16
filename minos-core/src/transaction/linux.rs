@@ -97,7 +97,7 @@ impl Writer {
         let post = Journal::partial(p, links, &next)?;
         let entry = if add { &post } else { &pre };
         let req = Request::routing(entry, index, add)?;
-        let mut before = exact(&pre)?;
+        let mut before = exact(self, &pre)?;
         // The pre-state may not refer to this device yet. Validate the
         // new bindings against the same live inventory before sending.
         if add && post.inspect(&before)?.missing() != [index] {
@@ -105,7 +105,7 @@ impl Writer {
         }
         e.check()?;
         self.send(req)?;
-        let mut after = exact(&post)?;
+        let mut after = exact(self, &post)?;
         e.check()?;
         let larger = if add { &mut after } else { &mut before };
         if let Some(rule) = entry.rule(index) {
@@ -121,8 +121,18 @@ impl Writer {
     }
 }
 
-fn exact(j: &Journal) -> Result<rpdb::Inventory> {
-    let inv = rpdb::observe()?;
+impl Writer {
+    pub(crate) fn routes(&self) -> Result<rpdb::Inventory> {
+        self.check().map_err(|_| Changed)?;
+        let mut inv = rpdb::observe()?;
+        if let Some(held) = &self.shield {
+            held.project(&mut inv).map_err(|_| Error::Guard)?;
+        }
+        Ok(inv)
+    }
+}
+fn exact(writer: &Writer, j: &Journal) -> Result<rpdb::Inventory> {
+    let inv = writer.routes()?;
     let report = j.inspect(&inv)?;
     if !report.missing().is_empty()
         || report.matched()
@@ -209,12 +219,12 @@ impl Request {
 }
 
 impl Writer {
-    pub(crate) fn add_rescue(&self, family: u8) -> Result<()> {
+    pub(crate) fn rescue_rule(&self, family: u8, add: bool) -> Result<()> {
         if !matches!(family, 2 | 10) {
             return Err(Invalid);
         }
         let rule = crate::rescue::barrier(family);
-        let mut req = Request::new(32, true);
+        let mut req = Request::new(if add { 32 } else { 33 }, add);
         req.0
             .extend_from_slice(&[family, 0, 0, 0, 0, 0, 0, rule.action]);
         req.0.extend_from_slice(&rule.flags.to_ne_bytes());
