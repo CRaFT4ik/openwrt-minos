@@ -158,6 +158,9 @@ fn bypass(v: &Value) -> bool {
 }
 fn table(bytes: &[u8], owner: Option<&Owner>) -> Result<Option<[u64; 2]>> {
     let objects = firewall::decode(bytes).map_err(|_| invalid())?;
+    table_objects(&objects, owner)
+}
+fn table_objects(objects: &[Value], owner: Option<&Owner>) -> Result<Option<[u64; 2]>> {
     let mut handles = [0u64; 2];
     require(
         objects

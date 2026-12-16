@@ -71,6 +71,19 @@ impl Held {
         Ok(())
     }
 
+    // The publisher must validate and consume the same nft snapshot.
+    // table_objects rejects every extra chain, rule or other owned object.
+    pub(crate) fn chain<'a>(&self, objects: &'a [Value]) -> Result<&'a Value> {
+        self.guard.check(&self.lease, Some(&self.owner))?;
+        require(
+            self.owner.handles.is_some()
+                && table_objects(objects, Some(&self.owner))? == self.owner.handles,
+        )?;
+        objects
+            .iter()
+            .find(|o| o["chain"]["family"] == "inet" && o["chain"]["table"] == TABLE)
+            .ok_or_else(invalid)
+    }
     pub(crate) fn release(mut self, mut proof: Replacement<'_>) -> Result<()> {
         let result = self.transfer(&mut proof);
         if result.is_err() {
@@ -87,7 +100,7 @@ impl Held {
         let mut present = [true; 2];
         for (i, family) in FAMILIES.into_iter().enumerate() {
             self.expected(present)?;
-            proof.check(false)?;
+            proof.check(None)?;
             self.guard
                 .writer
                 .rescue_rule(family, false)
@@ -111,9 +124,9 @@ impl Held {
         self.expected(present)?;
         self.owner.released = true;
         self.guard.record.save(&self.owner)?;
-        proof.check(true)?;
+        proof.check(Some(self))?;
         self.expected(present)?;
-        proof.check(false)?;
+        proof.check(None)?;
         let handle = self.owner.handles.ok_or_else(invalid)?[0];
         self.guard.nft(
             &["-n", "-f", "-"],
@@ -121,6 +134,6 @@ impl Held {
         )?;
         let live = self.guard.inspect(&self.lease, Some(&self.owner))?;
         require(live.handles.is_none() && live.routes == present)?;
-        proof.check(false)
+        proof.check(None)
     }
 }

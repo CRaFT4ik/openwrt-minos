@@ -10,12 +10,12 @@ use crate::service::{
 
 /// Can only be constructed by this adapter while borrowing its live writer.
 pub(crate) struct Replacement<'a> {
-    probe: &'a mut dyn FnMut(bool) -> Result<()>,
+    probe: &'a mut dyn FnMut(Option<&crate::rescue::Held>) -> Result<()>,
     #[cfg(test)]
     disarmed: bool,
 }
 impl Replacement<'_> {
-    pub(crate) fn check(&mut self, final_inventory: bool) -> Result<()> {
+    pub(crate) fn check(&mut self, final_inventory: Option<&crate::rescue::Held>) -> Result<()> {
         (self.probe)(final_inventory)
     }
     #[cfg(test)]
@@ -172,6 +172,14 @@ impl<S: Environment> Adapter<S> {
         verified(m.live.as_mut().ok_or_else(invalid)?.e.check())
     }
     fn verify(&mut self, doc: &Document, ticket: Ticket) -> Result<Observation> {
+        self.verify_under(doc, ticket, None)
+    }
+    fn verify_under(
+        &mut self,
+        doc: &Document,
+        ticket: Ticket,
+        withdrawing: Option<&crate::rescue::Held>,
+    ) -> Result<Observation> {
         self.current(doc, ticket)?;
         let m = &mut self.machine;
         let s = &self.safety;
@@ -193,7 +201,12 @@ impl<S: Environment> Adapter<S> {
         let live = m.live.as_mut().ok_or_else(invalid)?;
         let inv = live.inventory(&m.log, Incumbent)?;
         let (receipt, scope) = live.receipt.as_ref().ok_or_else(invalid)?;
-        let intent = s.intent(&mut live.e, doc, Some((receipt, *scope)))?;
+        let intent = s.intent(
+            &mut live.e,
+            doc,
+            Some((receipt, *scope)),
+            withdrawing.or(m.log.writer.shield.as_deref()),
+        )?;
         let prepared = verified(live.e.prepare(&live.admission, doc, intent, inv, true))?;
         let g = m.log.state().get(Incumbent)?;
         require(serde_json::to_vec(prepared.policy())? == serde_json::to_vec(&g.policy)?)?;
@@ -286,15 +299,15 @@ impl<S: Environment> Adapter<S> {
                 probe: &mut |final_inventory| {
                     #[cfg(test)]
                     trace(
-                        if final_inventory {
+                        if final_inventory.is_some() {
                             "revalidate"
                         } else {
                             "release"
                         },
                         authority,
                     );
-                    if final_inventory {
-                        sample = self.verify(doc, ticket)?;
+                    if final_inventory.is_some() {
+                        sample = self.verify_under(doc, ticket, final_inventory)?;
                     }
                     verified(authority.check())?;
                     let store = authority.store();

@@ -1,3 +1,4 @@
+import errno
 import fcntl
 import os
 import signal
@@ -188,6 +189,85 @@ class Transaction(unittest.TestCase):
         for phase in ["stale", "weakened"]:
             with mock.patch.dict(os.environ, MINOS_HANDOFF="1"):
                 self.crash(phase)
+
+    @unittest.skipUnless(os.environ.get("MINOS_TOOLS"), "requires isolated service fixture")
+    def test_handoff_exceptions(self):
+        from lab import test_topology
+        from lab.oracle import Capture
+        from lab.services import ECHO, Services
+        from lab.test_publications import Publications
+        setup = test_topology.KernelTopology()
+        setup.setUp()
+        self.addCleanup(setup.doCleanups)
+        setup.setup_policy()
+        Publications.fw(setup)
+        net = setup.net
+        capture = self.enterContext(Capture(net))
+        capture.verify_controls()
+        capture.verify_controls("docker")
+        service = Services(net)
+        self.addCleanup(service.stack.close)
+        for role, port in [("docker", 9443), ("docker", 18120), ("wan", 31111)]:
+            service.ready(service.launch(role, "python3", "-c", ECHO, str(port)), role, port)
+
+        def publications():
+            return [service.connect("wan", address, port, udp)
+                    for address in ("198.51.100.1", "2001:db8:4::1")
+                    for port, udp in [(18443, False), (18120, True)]]
+
+        def echo(sock):
+            token = os.urandom(24)
+            sock.sendall(token)
+            self.assertEqual(sock.recv(24, socket.MSG_WAITALL), token)
+            self.assertGreater(capture.count(token), 0)
+
+        existing = publications()
+        for sock in existing:
+            echo(sock)
+        denied = []
+        root = self.enterContext(tempfile.TemporaryDirectory())
+        cmd = ["ip", "netns", "exec", net.names["router"], "env",
+               "MINOS_TRANSACTION_LAB=isolated", "MINOS_HANDOFF=1", f"MINOS_TEST_DIR={root}",
+               os.environ["MINOS_TRANSACTION_LAB"], "--ignored", "--exact",
+               "transaction::apply::tests::handoff_exceptions", "--nocapture"]
+        with subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                              stderr=subprocess.STDOUT) as driver:
+            try:
+                output = b""
+                for stage in ["protected", "docker-bypass"]:
+                    end = time.monotonic() + 50
+                    while stage.encode() not in output.splitlines():
+                        self.assertTrue(select.select([driver.stdout], [], [], max(0, end-time.monotonic()))[0], output)
+                        block = os.read(driver.stdout.fileno(), 4096)
+                        self.assertTrue(block, output)
+                        output += block
+                    self.assertNotIn("minos_rescue", net.run("router", ["nft", "list", "tables"]).stdout)
+                    for sock in existing + publications():
+                        echo(sock)
+                    for host in ("198.51.100.2", "2001:db8:4::2"):
+                        for role in ("lan", "docker"):
+                            sock = service.connect(role, host, 31111, True)
+                            if role == "docker" and stage == "docker-bypass":
+                                echo(sock)
+                                echo(service.connect(role, host, 31111))
+                            else:
+                                token = os.urandom(24)
+                                denied.append(token)
+                                sock.sendall(token)
+                                with self.assertRaises(OSError) as exc:
+                                    sock.recv(24)
+                                if not isinstance(exc.exception, TimeoutError):
+                                    self.assertIn(exc.exception.errno, (errno.EHOSTUNREACH, errno.EACCES))
+                    for token in denied:
+                        self.assertEqual(capture.count(token), 0)
+                    driver.stdin.write(b"continue\n")
+                    driver.stdin.flush()
+                output += driver.communicate(timeout=10)[0]
+                self.assertEqual(driver.returncode, 0, output)
+                self.assertIn(b"1 passed", output)
+            finally:
+                if driver.poll() is None:
+                    driver.kill()
 
     def test_partial_handoff(self):
         with mock.patch.dict(os.environ, MINOS_HANDOFF="1"):

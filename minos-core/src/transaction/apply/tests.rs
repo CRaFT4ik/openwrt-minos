@@ -46,6 +46,113 @@ fn switching() {
     client::run()
 }
 
+#[test]
+#[ignore = "isolated lab/test_transaction.py only"]
+fn handoff_exceptions() {
+    use crate::{
+        firewall::publications::{Manifest, Producer, Service},
+        model::{Access, Acl, Selector, Transport},
+        service::Runtime,
+    };
+    use adapter::Adapter;
+    assert_eq!(
+        std::env::var("MINOS_TRANSACTION_LAB").as_deref(),
+        Ok("isolated")
+    );
+    assert_eq!(std::env::var("MINOS_HANDOFF").as_deref(), Ok("1"));
+    let root = std::path::PathBuf::from(std::env::var("MINOS_TEST_DIR").unwrap());
+    let mut store = Store::open_for_test(&root).unwrap();
+    let log = |factory| Log::open(Writer::lab(&root), factory).unwrap();
+    let fixture = || {
+        let mut lab = isolated(false);
+        lab.handoff_path(&root);
+        let mut manifest = Manifest {
+            wan: "wan".into(),
+            ..Default::default()
+        };
+        use transit::Transport::{Tcp, Udp};
+        for (external, server) in [
+            ("198.51.100.1", "192.0.2.6"),
+            ("2001:db8:4::1", "2001:db8:2::2"),
+        ] {
+            for (port, server_port, transport) in [(18443, 9443, Tcp), (18120, 18120, Udp)] {
+                manifest.services.push(Service {
+                    producer: Producer::Fw4,
+                    publication: transit::Publication {
+                        wan: "wan".into(),
+                        dev: "containers".into(),
+                        zone: 0,
+                        port,
+                        server_port,
+                        transport,
+                        external: external.parse().unwrap(),
+                        server: server.parse().unwrap(),
+                    },
+                });
+            }
+        }
+        lab.publications = Some(manifest);
+        lab
+    };
+    let check = |store: &Store, mut adapter: Adapter<Lab>, stage: &str, rev: u64| {
+        let doc = store.load().unwrap();
+        assert_eq!(doc.revision, rev);
+        assert!(doc.kill_switch);
+        assert_eq!(doc.acls.len(), rev as usize);
+        assert!(adapter.observe(&doc).is_some());
+        checkpoint(true, stage);
+        assert!(adapter.observe(&doc).is_some());
+    };
+    // Even the exact table is foreign without the locked owner. Alter
+    // this fixture only to exercise the full snapshot comparison.
+    {
+        let lab = fixture();
+        let held = lab.handoff().unwrap().unwrap();
+        let mut e = Watch::subscribe().unwrap().acquire().unwrap();
+        let doc = store.load().unwrap();
+        assert!(lab.intent(&mut e, &doc, None, None).is_err());
+        assert!(lab.intent(&mut e, &doc, None, Some(&held)).is_ok());
+        let nft = |batch: &str| {
+            assert!(std::process::Command::new("nft")
+                .arg(batch)
+                .status()
+                .unwrap()
+                .success())
+        };
+        nft("add chain inet minos_rescue unrelated { type filter hook forward priority -99; policy accept; }");
+        assert!(lab.intent(&mut e, &doc, None, Some(&held)).is_err());
+        nft("delete chain inet minos_rescue unrelated");
+        nft("add table inet unknown");
+        nft("add chain inet unknown forward { type filter hook forward priority -310; policy drop; }");
+        assert!(lab.intent(&mut e, &doc, None, Some(&held)).is_err());
+        nft("delete table inet unknown");
+        assert!(lab.intent(&mut e, &doc, None, Some(&held)).is_ok());
+    }
+    let adapter = Adapter::start(&store, Machine::new(log(true)).unwrap(), fixture()).unwrap();
+    check(&store, adapter, "protected", 0);
+    // Retire under real rescue before seeding the next confirmed document.
+    Machine::new(log(false))
+        .unwrap()
+        .retire(&fixture())
+        .unwrap();
+    let mut doc = store.load().unwrap();
+    doc.acls.push(Acl {
+        id: "docker".into(),
+        enabled: true,
+        selector: Selector {
+            bridge: Some("containers".into()),
+            sources: vec![],
+            ports: vec![],
+            transport: Transport::Both,
+        },
+        action: Access::Bypass,
+    });
+    let rev = store.stage(doc, 0).unwrap();
+    store.confirm(rev).unwrap();
+    let adapter = Adapter::recover(&store, log(false), fixture()).unwrap();
+    check(&store, adapter, "docker-bypass", 1);
+}
+
 #[path = "recovery.rs"]
 mod restart;
 
@@ -56,6 +163,7 @@ fn recovery() {
 }
 
 struct Lab {
+    publications: Option<firewall::publications::Manifest>,
     pause: std::sync::Arc<std::sync::atomic::AtomicBool>,
     handoff: Option<std::path::PathBuf>,
     restart: Option<String>,
@@ -77,6 +185,7 @@ struct Lab {
 }
 fn isolated(guest: bool) -> Lab {
     Lab {
+        publications: None,
         pause: Default::default(),
         handoff: None,
         restart: None,
@@ -208,8 +317,9 @@ impl Safety for Lab {
     fn intent(
         &self,
         evidence: &mut Evidence,
-        _: &Document,
-        _: Option<(&Receipt, Scope)>,
+        doc: &Document,
+        active: Option<(&Receipt, Scope)>,
+        held: Option<&crate::rescue::Held>,
     ) -> Result<Intent> {
         let roles: &[(&str, Role)] = if self.guest {
             &[
@@ -228,7 +338,32 @@ impl Safety for Lab {
                 ("tunnel", Role::Wan),
             ]
         };
-        Ok(intent(evidence.inventory(), roles))
+        let mut i = intent(evidence.inventory(), roles);
+        if let Some(manifest) = &self.publications {
+            // Single-WAN native producer fixture with an isolated spare subnet.
+            i.assignments
+                .iter_mut()
+                .find(|a| a.name == "tunnel")
+                .unwrap()
+                .role = Role::Client { mac_visible: false };
+            i.verified.native_nat = false;
+            return verified(manifest.attest_for(
+                evidence,
+                doc,
+                i,
+                active,
+                &firewall::publications::Checks {
+                    writer_exclusion: true,
+                    native_firewall: true,
+                    origins_and_history: true,
+                    listener_ownership: true,
+                    proxy_listeners: vec![],
+                    wildcard_scope: true,
+                },
+                held,
+            ));
+        }
+        Ok(i)
     }
     fn lifetime(&self, _: &Generation) -> Result<()> {
         require(self.restart.as_deref() != Some("lost-lifetime"))

@@ -76,6 +76,7 @@ trait Safety {
         evidence: &mut Evidence,
         doc: &Document,
         active: Option<(&Receipt, Scope)>,
+        held: Option<&crate::rescue::Held>,
     ) -> Result<Intent>;
     /// Independent proof of original link lifetime for extant effects.
     /// A name, index or group match alone cannot supply it after watch loss.
@@ -240,7 +241,7 @@ impl Machine {
             Some(live) => return self.replace(s, request, stage, live, false),
             None => verified(verified(Watch::subscribe())?.acquire())?,
         };
-        let i = s.intent(&mut e, doc, None)?;
+        let i = s.intent(&mut e, doc, None, self.log.writer.shield.as_deref())?;
         let targets: Vec<_> = i
             .assignments
             .iter()
@@ -328,6 +329,7 @@ impl Machine {
             &mut live.e,
             doc,
             live.receipt.as_ref().map(|(r, s)| (r, *s)),
+            self.log.writer.shield.as_deref(),
         )?;
         if let Stage::Prepare(ref settings) | Stage::Launch(ref settings) = stage {
             require(settings.dual_stack == i.verified.fw4_dual_stack)?;

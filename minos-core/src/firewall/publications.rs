@@ -190,6 +190,16 @@ impl Manifest {
         active: Active<'_>,
         checks: &Checks,
     ) -> Result<()> {
+        self.check_for(d, policy, active, checks, None)
+    }
+    fn check_for(
+        &self,
+        d: &Document,
+        policy: &Policy,
+        active: Active<'_>,
+        checks: &Checks,
+        held: Option<&crate::rescue::Held>,
+    ) -> Result<()> {
         self.validate(d)?;
         require(
             checks.writer_exclusion
@@ -201,7 +211,7 @@ impl Manifest {
         policy.validate_policy().map_err(|_| Error::Invalid)?;
         let inv = super::extensions::observe()?;
         super::foreign::inspect_entries(policy.mask(), active, inv.objects().to_vec())?;
-        self.expected()?.compare(&inv)
+        self.expected()?.compare(&inv, held)
     }
 
     /// For the controller's trusted intent provider only. Pass the result
@@ -212,9 +222,20 @@ impl Manifest {
         &self,
         evidence: &mut Evidence,
         d: &Document,
+        i: Intent,
+        active: Option<(&Receipt, Scope)>,
+        checks: &Checks,
+    ) -> Result<Intent> {
+        self.attest_for(evidence, d, i, active, checks, None)
+    }
+    pub(crate) fn attest_for(
+        &self,
+        evidence: &mut Evidence,
+        d: &Document,
         mut i: Intent,
         active: Option<(&Receipt, Scope)>,
         checks: &Checks,
+        held: Option<&crate::rescue::Held>,
     ) -> Result<Intent> {
         self.validate(d)?;
         let active = match active {
@@ -264,7 +285,7 @@ impl Manifest {
                     .eq([p.external]),
             )?;
         }
-        self.check_kernel(d, policy, active, checks)?;
+        self.check_for(d, policy, active, checks, held)?;
         evidence.reobserve().map_err(|_| Error::Changed)?;
         Ok(i)
     }
@@ -459,13 +480,21 @@ fn hook(table: (&str, &str), chain: &str, v: &Value) -> Result<()> {
     require(v["type"] == kind && v["hook"] == hook && v["prio"] == prio && v["policy"] == "accept")
 }
 impl Expected {
-    fn compare(self, inv: &extensions::Inventory) -> Result<()> {
+    fn compare(
+        self,
+        inv: &extensions::Inventory,
+        held: Option<&crate::rescue::Held>,
+    ) -> Result<()> {
+        let rescue = held
+            .map(|h| h.chain(inv.objects()))
+            .transpose()
+            .map_err(|_| Error::Conflict)?;
         // Keys borrow the listing during this call.
         let mut chains: BTreeMap<(&str, &str, &str), _> = self.chains;
         let mut present = BTreeSet::new();
         for (index, obj) in inv.objects().iter().enumerate().skip(1) {
             let (kind, v) = single(obj)?;
-            if kind == "table" {
+            if kind == "table" || rescue.is_some_and(|chain| std::ptr::eq(obj, chain)) {
                 continue;
             }
             let f = name(&v["family"])?;
