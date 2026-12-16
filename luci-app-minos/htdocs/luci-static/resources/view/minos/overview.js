@@ -150,7 +150,8 @@ function sitePanel() {
 			if (r.state === 'checking') return clear('Сверяем настройки с работающей сетью…');
 			const d = r.docker;
 			if (!['unsupported','observed','unavailable'].includes(r.state) || !Array.isArray(r.blockers) ||
-				r.blockers.length>issues.size || r.blockers.some(key=>!issues.has(key)) ||
+			r.blockers.length>issues.size || new Set(r.blockers).size!==r.blockers.length ||
+			r.blockers.some(key=>!issues.has(key)) ||
 				!acceleration.has(r.offload) || !count(d.bridges,1024) ||
 				!count(d.selectors,65536) || !count(d.matched,d.selectors) ||
 				(r.state==='unsupported' && !r.blockers.length) ||

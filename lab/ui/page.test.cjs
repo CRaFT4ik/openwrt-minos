@@ -179,7 +179,8 @@ test('site preflight rejects stale and untrusted reports',async t=>{
 	const [p,section]=await sitePanel(t);
 	await section.locator('summary').click({timeout:1500});
 	await section.getByText(/Отключите ускорение/).waitFor({timeout:1500});
-	for(const patch of [{revision:'99'},{blockers:['private-url']},{docker:{bridges:0,selectors:1,matched:4}}]){
+	for(const patch of [{revision:'99'},{blockers:['private-url']},{blockers:['wan','wan']},
+		{blockers:Array(15).fill('wan')},{docker:{bridges:0,selectors:1,matched:4}}]){
 		await p.evaluate(patch=>window.siteReply=()=>({result:{...report,...patch}}),patch);
 		await poll(p);
 		assert.match(await section.innerText(),/Нет актуальных данных/);
