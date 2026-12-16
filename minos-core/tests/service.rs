@@ -1423,6 +1423,28 @@ impl Runtime for Outage {
     }
 }
 #[test]
+fn resolver_is_read_only_without_caller_arguments() {
+    let t = Temp::new();
+    let _handle = t.start(Unavailable);
+    assert_eq!(
+        call(
+            &t.0,
+            Method::Resolver,
+            None,
+            None,
+            r#"{"domain":"private.invalid"}"#
+        )
+        .unwrap_err(),
+        Error::Malformed
+    );
+    assert_eq!(
+        call(&t.0, Method::Resolver, Some(A), Some(B), "{}").unwrap_err(),
+        Error::Malformed
+    );
+    assert_eq!(t.status().unwrap()["revision"], "0");
+}
+
+#[test]
 fn site_is_read_only_without_caller_arguments() {
     let t = Temp::new();
     let _handle = t.start(Unavailable);

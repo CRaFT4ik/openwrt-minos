@@ -548,7 +548,10 @@ pub(super) fn installed() -> Check<bool> {
     Ok(executable)
 }
 
-fn uci() -> Check<Vec<u8>> {
+fn uci(live: &impl Fn() -> bool) -> Check<Vec<u8>> {
+    if !live() {
+        return Err(Drift);
+    }
     let present = installed()?;
     let mut child = Command::new("/usr/bin/ucode")
         .env_clear()
@@ -568,7 +571,7 @@ fn uci() -> Check<Vec<u8>> {
         let mut buf = vec![];
         let mut block = [0; 8192];
         let start = Instant::now();
-        while start.elapsed() < Duration::from_secs(5) {
+        while live() && start.elapsed() < Duration::from_secs(5) {
             match pipe.read(&mut block) {
                 Ok(0) => {
                     if let Some(status) = child.try_wait().map_err(|_| Uci)? {
@@ -609,9 +612,16 @@ pub struct Capture {
 }
 
 pub fn capture() -> Check<Capture> {
-    let bytes = uci()?;
+    capture_while(&|| true)
+}
+
+pub(super) fn capture_while(live: &impl Fn() -> bool) -> Check<Capture> {
+    let bytes = uci(live)?;
+    if !live() {
+        return Err(Drift);
+    }
     let snapshot = observe::snapshot().map_err(Failure::Observation)?;
-    if uci()? != bytes {
+    if uci(live)? != bytes || !live() {
         return Err(Drift);
     }
     Ok(Capture { bytes, snapshot })

@@ -151,12 +151,12 @@ fn valid(d: &Exception) -> bool {
         && d.target.as_ref().is_none_or(direct)
 }
 
-fn check_domains(a: &Approval, i: &Inventory) -> Result<(), Error> {
+pub(super) fn check_domains(domains: &[Exception], i: &Inventory) -> Result<(), Error> {
     // Bound comparison work before copying untrusted inventory.
-    if a.domains.len() > 4096
-        || i.active.domains.len() != a.domains.len()
-        || i.persisted.domains.len().checked_add(i.included.len()) != Some(a.domains.len())
-        || a.domains
+    if domains.len() > 4096
+        || i.active.domains.len() != domains.len()
+        || i.persisted.domains.len().checked_add(i.included.len()) != Some(domains.len())
+        || domains
             .iter()
             .chain(&i.active.domains)
             .chain(&i.persisted.domains)
@@ -165,7 +165,7 @@ fn check_domains(a: &Approval, i: &Inventory) -> Result<(), Error> {
     {
         return Err(Error::InvalidException);
     }
-    let mut approved = a.domains.clone();
+    let mut approved = domains.to_vec();
     let mut effective = i.active.domains.clone();
     let mut expected = i.persisted.domains.clone();
     expected.extend_from_slice(&i.included);
@@ -196,6 +196,10 @@ fn check_system(a: &Approval, i: &Inventory) -> Result<(), Error> {
     if !a.system_confirmed {
         return Err(Error::ConfirmSystem);
     }
+    system_inventory(i)
+}
+
+pub(super) fn system_inventory(i: &Inventory) -> Result<(), Error> {
     let c = &i.active;
     if i.automatic
         || i.force_dns
@@ -215,7 +219,7 @@ fn check_system(a: &Approval, i: &Inventory) -> Result<(), Error> {
     Ok(())
 }
 
-fn check_proxy(servers: &[SocketAddr], i: &Inventory) -> Result<(), Error> {
+pub(super) fn check_proxy(servers: &[SocketAddr], i: &Inventory) -> Result<(), Error> {
     if !(1..=16).contains(&servers.len())
         || servers.iter().enumerate().any(|(n, s)| {
             !canonical(s)
@@ -280,7 +284,7 @@ pub fn preflight(resolver: &Resolver, a: &Approval, i: &Inventory) -> Result<Pla
     if !canonical(&i.primary) || !i.primary.ip().is_loopback() || i.primary.port() != 53 {
         return Err(Error::InvalidListener);
     }
-    check_domains(a, i)?;
+    check_domains(&a.domains, i)?;
     let mut required = vec![i.primary];
     let changes = match resolver {
         Resolver::System => {

@@ -37,6 +37,7 @@ pub enum Method {
     Status,
     Events,
     Site,
+    Resolver,
     Jobs,
     Catalog,
     Review,
@@ -239,6 +240,7 @@ pub enum Reply {
         events: Vec<Event>,
     },
     Site(crate::topology::site::Report),
+    Resolver(crate::dns::path::Report),
     Jobs(runner::Page),
     Catalog(crate::draft::Catalog),
     Review(Review),
@@ -262,6 +264,7 @@ struct Controller {
     // Drop and join the cancellable worker before surrendering either owner.
     runner: runner::Runner,
     site: crate::topology::site::Cache,
+    resolver: crate::dns::path::Cache,
     store: Store,
     runtime: Box<dyn Runtime>,
     edits: HashMap<Scope, Entry>,
@@ -295,6 +298,7 @@ impl Controller {
             history: events::Journal::new(),
             runner: runner::Runner::default(),
             site: Default::default(),
+            resolver: Default::default(),
         })
     }
     fn prune(&mut self, at: Duration) {
@@ -466,6 +470,10 @@ impl Controller {
         self.store.check_confirmed().map_err(|_| Uncertain)?;
         let d = self.store.load().map_err(|_| Uncertain)?;
         match method {
+            Method::Resolver => {
+                let _: Empty = decode(payload)?;
+                Ok(Reply::Resolver(self.resolver.read(&d)))
+            }
             Method::Site => {
                 let _: Empty = decode(payload)?;
                 Ok(Reply::Site(self.site.read(&d)))
