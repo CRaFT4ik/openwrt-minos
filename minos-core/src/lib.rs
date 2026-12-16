@@ -12,6 +12,7 @@ pub mod relay;
 pub mod rpdb;
 #[cfg(target_os = "linux")]
 pub mod store;
+pub mod subscription;
 #[cfg(target_os = "linux")]
 pub mod topology;
 #[cfg(target_os = "linux")]

@@ -351,7 +351,32 @@ fn updates(s: &mut Section, d: &mut Document, p: &mut Preview) -> Parsed<()> {
     }
     s.finish(p, "v2ray_location_asset", "")
 }
-fn subscription(s: &mut Section, d: &mut Document, p: &mut Preview) -> Parsed<(Secret, String)> {
+#[derive(Clone)]
+struct Keywords {
+    mode: u8,
+    include: Vec<Secret>,
+    exclude: Vec<Secret>,
+}
+fn keywords(s: &mut Section, global: bool) -> Parsed<Keywords> {
+    let mode = match s.optional("filter_keyword_mode")?.as_deref() {
+        None if global => 0,
+        None => 5,
+        Some(v) if matches!(v, "0" | "1" | "2" | "3" | "4") => v.as_bytes()[0] - b'0',
+        Some("5") if !global => 5,
+        _ => return Err(Unsupported),
+    };
+    Ok(Keywords {
+        mode,
+        include: s.keywords("filter_keep_list")?,
+        exclude: s.keywords("filter_discard_list")?,
+    })
+}
+fn subscription(
+    s: &mut Section,
+    d: &mut Document,
+    p: &mut Preview,
+    defaults: Option<&Keywords>,
+) -> Parsed<(Secret, String)> {
     let group = s.get("remark")?;
     if group.trim().is_empty() {
         return Err(Malformed);
@@ -361,15 +386,32 @@ fn subscription(s: &mut Section, d: &mut Document, p: &mut Preview) -> Parsed<(S
     if insecure {
         p.unsupported(Some(s.index), "insecure_subscription", false)
     }
+    let local = keywords(s, false)?;
+    // Flatten explicit inherited settings before storing. Old snapshots
+    // without a global section retain unresolved mode 5, blocking refresh.
+    let effective = if local.mode == 5 {
+        match defaults {
+            Some(global) => {
+                if !local.include.is_empty() || !local.exclude.is_empty() {
+                    p.ignore(s, "inactive_local_keywords");
+                }
+                global.clone()
+            }
+            None if local.include.is_empty() && local.exclude.is_empty() => local,
+            None => return Err(Unsupported),
+        }
+    } else {
+        local
+    };
     d.subscriptions.push(Subscription {
         id: s.id.clone(),
         url: s.get("url")?.into(),
         hwid: s.optional("hwid")?.map(Secret::from),
         user_agent: s.optional("user_agent")?.map(Secret::from),
         schedule: schedule(s, !insecure, false)?,
-        filter_mode: s.number("filter_keyword_mode")?,
-        include: vec![],
-        exclude: vec![],
+        filter_mode: effective.mode,
+        include: effective.include,
+        exclude: effective.exclude,
     });
     s.finish(p,"expired_date hysteria_down_mbps hysteria_up_mbps md5 rem_traffic","boot_update=0 hysteria2_type=global ss_type=global trojan_type=global vless_type=global vmess_type=global")?;
     Ok((group.into(), s.id.clone()))
@@ -558,6 +600,15 @@ pub(super) fn convert(
     delay.finish(p, "", "start_daemon=1")?;
     let x = xray(global(rows, "global_xray")?, p)?;
     updates(global(rows, "global_rules")?, &mut d, p)?;
+    // Bound replication before expanding any global keyword lists.
+    if rows.iter().filter(|s| s.kind == "subscribe_list").count() > 128 {
+        return Err(Limit);
+    }
+    let defaults = rows
+        .iter_mut()
+        .find(|s| s.kind == "global_subscribe")
+        .map(|s| keywords(s, true))
+        .transpose()?;
     let mut groups = vec![];
     let mut aliases = vec![];
     for s in rows.iter_mut() {
@@ -570,13 +621,13 @@ pub(super) fn convert(
             "global_app" => {
                 s.finish(p, "geoview_file hysteria_file sing_box_file xray_file", "")?
             }
-            "global_subscribe" => s.finish(p, "", "filter_keyword_mode=1")?,
+            "global_subscribe" => s.finish(p, "", "")?,
             "global_singbox" => s.finish(p, "", "")?,
             "global_forwarding" => {
                 p.difference("dual_stack_guard");
                 s.finish(p,"","accept_icmp=0 accept_icmpv6=0 ipv6_tproxy=0 prefer_nft=1 tcp_proxy_way=tproxy tcp_redir_ports=1:65535 udp_redir_ports=1:65535")?
             }
-            "subscribe_list" => groups.push(subscription(s, &mut d, p)?),
+            "subscribe_list" => groups.push(subscription(s, &mut d, p, defaults.as_ref())?),
             "shunt_rules" => d.rules.push(rule(s, p)?),
             "acl_rule" => d.acls.push(acl(s, acl_enable, runtime, p)?),
             "socks" => {

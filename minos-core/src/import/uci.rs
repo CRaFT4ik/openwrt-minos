@@ -104,6 +104,19 @@ impl Section {
     pub fn get(&mut self, k: &str) -> Parsed<String> {
         self.optional(k)?.ok_or(Malformed)
     }
+    // A keyword scalar is exactly one row. Do not silently consume
+    // embedded controls by splitting it on line boundaries.
+    pub fn keywords(&mut self, k: &str) -> Parsed<Vec<Secret>> {
+        let rows = match self.options.remove(k) {
+            None => vec![],
+            Some(Value::Scalar(s)) => vec![s.into()],
+            Some(Value::List(list)) => list.into_iter().map(Secret::from).collect(),
+        };
+        if !bounded_keywords(&rows) {
+            return Err(Malformed);
+        }
+        Ok(rows)
+    }
     pub fn list(&mut self, k: &str) -> Vec<String> {
         match self.options.remove(k) {
             None => vec![],

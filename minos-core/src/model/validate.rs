@@ -12,6 +12,25 @@ pub struct Issue {
 fn text(s: &str, n: usize) -> bool {
     !s.trim().is_empty() && s.len() <= n && !s.chars().any(char::is_control)
 }
+// Empty pieces are inert and whitespace in a PassWall keyword is literal.
+fn keyword_rows(rows: &[Secret]) -> bool {
+    rows.len() <= 256
+        && rows
+            .iter()
+            .all(|s| s.0.len() <= 256 && !s.0.chars().any(char::is_control))
+}
+// Legacy stores used only the row limits above. Apply the expansion
+// budget to new imports and refreshes without invalidating old stores.
+pub(crate) fn bounded_keywords(rows: &[Secret]) -> bool {
+    keyword_rows(rows)
+        && rows
+            .iter()
+            .flat_map(|s| s.0.split('|'))
+            .filter(|w| !w.is_empty())
+            .take(1025)
+            .count()
+            <= 1024
+}
 fn token(s: &str, n: usize) -> bool {
     !s.is_empty()
         && s.len() <= n
@@ -146,7 +165,7 @@ fn auth(a: &Option<Auth>) -> bool {
     a.as_ref()
         .is_none_or(|a| text(&a.username.0, 255) && text(&a.password.0, 255))
 }
-fn vision(v: &Vision) -> bool {
+pub(crate) fn vision(v: &Vision) -> bool {
     let uuid = &v.uuid.0;
     let key = &v.public_key.0;
     let sid = &v.short_id.0;
@@ -423,9 +442,8 @@ impl Document {
                         .all(|value| text(&value.0, 1024))
                     && schedule(&s.schedule)
                     && s.filter_mode <= 5
-                    && s.include.len() <= 256
-                    && s.exclude.len() <= 256
-                    && s.include.iter().chain(&s.exclude).all(|s| text(&s.0, 256)),
+                    && keyword_rows(&s.include)
+                    && keyword_rows(&s.exclude),
                 "subscriptions",
                 "invalid",
                 i
