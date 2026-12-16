@@ -16,5 +16,5 @@
 
 **Files:** minos-core/src/service*, minos-cli/src/rpc.rs, openwrt/usr/share/rpcd/acl.d/minos.json, luci-app-minos, lab/ui, service tests and docs/luci.md.
 
-- [ ] Verify first read, chronology, wrap, overflow, service restart, failure, stale results, permissions, denied writes, cancellation, controller transition evidence, repeated idle reads, no raw data disclosure. Exercise Rust RPC and Chromium timer behavior.
-- [ ] Add bounded journal of service startup, apply outcome and distinct runtime transitions. Typed snapshot method events under read ACL. Wire into LuCI with clear translation, pause, recovery on reconnection, bounded refresh, and actual scenarios. Run cross-build, independent QA and review.
+- [x] Verify first read, chronology, wrap, overflow, service restart, failure, stale results, permissions, denied writes, cancellation, controller transition evidence, repeated idle reads, no raw data disclosure. Exercise Rust RPC and Chromium timer behavior.
+- [x] Add bounded journal of service startup, apply outcome and distinct runtime transitions. Typed snapshot method events under read ACL. Wire into LuCI with clear translation, pause, recovery on reconnection, bounded refresh, and actual scenarios. Run cross-build, independent QA and review.
