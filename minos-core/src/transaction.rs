@@ -2,6 +2,8 @@
 // Private adapters are wired into the controller in the following tasks.
 #![allow(dead_code)]
 mod apply;
+#[cfg(feature = "isolated-rescue")]
+pub(crate) use apply::guest;
 pub(crate) use apply::Replacement;
 mod journal;
 mod linux;

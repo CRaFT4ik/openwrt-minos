@@ -20,7 +20,7 @@ extern "C" fn stop(_: libc::c_int) {
     STOP.store(true, Ordering::Release)
 }
 
-fn supervise(runtime: impl Runtime) -> Result<(), Error> {
+fn supervise(open: impl FnOnce() -> Result<Server, Error>) -> Result<(), Error> {
     // SAFETY: stop only stores a lock-free atomic flag. No handler touches
     // the Store, launches further work or attempts a runtime transition.
     unsafe {
@@ -34,25 +34,51 @@ fn supervise(runtime: impl Runtime) -> Result<(), Error> {
             return Err(Error::Unavailable);
         }
     }
-    let store = Store::open(Path::new("/etc/minos")).map_err(|_| Error::Unavailable)?;
-    bind(Path::new(RUNTIME), store, runtime)?.run(&STOP)
+    open()?.run(&STOP)
 }
 
-fn bind(dir: &Path, store: Store, runtime: impl Runtime) -> Result<Server, Error> {
+fn ensure_dir(dir: &Path) -> Result<(), Error> {
     match fs::DirBuilder::new().mode(0o700).create(dir) {
         Ok(()) => {}
         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
         Err(_) => return Err(Error::Unavailable),
     }
+    Ok(())
+}
+fn bind(dir: &Path, store: Store, runtime: impl Runtime) -> Result<Server, Error> {
+    ensure_dir(dir)?;
     Server::bind(dir, store, runtime)
 }
 
 /// The adapter is fixed by the binary at build time. SIGTERM drains the
 /// current transaction. Stopping this process never changes routing policy.
 pub fn daemon(runtime: impl Runtime) -> ExitCode {
-    if std::env::args_os().nth(1).is_none() && supervise(runtime).is_ok() {
+    if std::env::args_os().nth(1).is_none()
+        && supervise(|| {
+            let store = Store::open(Path::new("/etc/minos")).map_err(|_| Error::Unavailable)?;
+            bind(Path::new(RUNTIME), store, runtime)
+        })
+        .is_ok()
+    {
         ExitCode::SUCCESS
     } else {
+        ExitCode::FAILURE
+    }
+}
+
+#[cfg(feature = "isolated-rescue")]
+pub fn guest_daemon() -> ExitCode {
+    std::panic::set_hook(Box::new(|_| eprintln!("minos: isolated controller halted")));
+    if std::env::args_os().nth(1).is_none()
+        && supervise(|| {
+            ensure_dir(Path::new(RUNTIME))?;
+            minos_core::service::isolated_guest()
+        })
+        .is_ok()
+    {
+        ExitCode::SUCCESS
+    } else {
+        eprintln!("minos: isolated controller unavailable");
         ExitCode::FAILURE
     }
 }

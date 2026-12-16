@@ -301,7 +301,13 @@ impl Server {
     /// Supply a dedicated, precreated 0700 runtime directory. A directory
     /// lock distinguishes a socket left by a crashed instance from a live one.
     pub fn bind(dir: &Path, store: Store, runtime: impl Runtime) -> Result<Self, Error> {
-        let controller = Controller::new(store, runtime)?;
+        Self::bind_with(dir, || Controller::new(store, runtime))
+    }
+
+    pub(super) fn bind_with(
+        dir: &Path,
+        open: impl FnOnce() -> Result<Controller, Error>,
+    ) -> Result<Self, Error> {
         let path = endpoint(dir)?;
         let lock = File::open(dir)?;
         lock.try_lock().map_err(|_| Busy)?;
@@ -320,14 +326,18 @@ impl Server {
         listener.bind(&SockAddr::unix(&path)?)?;
         fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
         let inode = identity(&path)?;
-        listener.listen(CLIENTS as i32)?;
-        Ok(Self {
+        // Reserve the endpoint before a guest factory can change the
+        // network. Do not start accepting until the controller is ready.
+        let mut server = Self {
             _lock: lock,
             path,
             inode,
             listener,
-            controller: Some(controller),
-        })
+            controller: None,
+        };
+        server.controller = Some(open()?);
+        server.listener.listen(CLIENTS as i32)?;
+        Ok(server)
     }
     /// Stop accepting work when stop becomes true, then finish the sole
     /// in-flight transaction and release the Store. Runtime calls must be bounded.

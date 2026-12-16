@@ -1341,3 +1341,42 @@ fn feed_url_replacement_preserves_every_other_setting() {
     let sub = &t.store().load().unwrap().subscriptions[0];
     assert!(sub.filter_mode == 3 && sub.schedule.automatic);
 }
+
+#[test]
+fn unsupported_policy_is_rejected_before_any_store_or_runtime_transition() {
+    struct Restricted;
+    impl Runtime for Restricted {
+        fn ready(&mut self, _: &Document) -> bool {
+            true
+        }
+        fn supports(&self, _: &Document, candidate: &Document) -> bool {
+            candidate.client_vpn
+        }
+        fn prepare(&mut self, _: Preparation<'_>) -> Prepared {
+            panic!("unsupported transition reached writer")
+        }
+    }
+    let t = Temp::new();
+    let g = t.start(Restricted);
+    let edit = t
+        .invoke(
+            Method::Review,
+            A,
+            A,
+            json!({"version":1,"base_revision":"0","patch":{"client_vpn":false}}),
+        )
+        .unwrap();
+    assert_eq!(
+        t.invoke(
+            Method::Submit,
+            A,
+            A,
+            json!({"version":1,"base_revision":"0","edit_id":edit["edit_id"]})
+        ),
+        Err(Error::Rejected)
+    );
+    assert_eq!(t.status().unwrap()["revision"], "0");
+    drop(g);
+    let mut store = t.store();
+    assert_eq!(store.stage(Document::default(), 0).unwrap(), 1);
+}

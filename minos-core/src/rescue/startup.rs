@@ -287,6 +287,9 @@ fn generation() -> Result<Generation> {
             && item["command"][0] == "/sbin/netifd",
     )?;
     let pid = u32::try_from(item["pid"].as_u64().ok_or_else(invalid)?).map_err(|_| invalid())?;
+    process_generation(pid)
+}
+fn process_generation(pid: u32) -> Result<Generation> {
     require(pid > 1 && fs::read_link(format!("/proc/{pid}/exe"))? == Path::new("/sbin/netifd"))?;
     let stat = fs::read_to_string(format!("/proc/{pid}/stat"))?;
     let (_, fields) = stat.rsplit_once(") ").ok_or_else(invalid)?;
@@ -506,15 +509,42 @@ pub fn watch(mut report: impl FnMut(Stage)) -> ! {
 
 #[cfg(test)]
 pub(crate) fn commissioned() -> Result<Guard> {
+    commissioning().map(|(guard, _)| guard)
+}
+fn commissioning() -> Result<(Guard, Gate)> {
     let mut guard = acquire()?;
     let owner = guard.record.load::<Owner>()?.ok_or_else(invalid)?;
     let gate = owner.gate.ok_or_else(invalid)?;
     guard.check(&Lease(identity()?), Some(&owner))?;
     require(gate.requested == Some(generation()?) && stamp()? == gate.config)?;
     require(ports(&topology::observe().map_err(|_| invalid())?, false)? == gate.ports)?;
-    Ok(guard)
+    Ok((guard, gate))
 }
 
+/// Borrow the boot owner's verified incarnation. Config drift or a new
+/// netifd process invalidates this generation, even on identical indices.
+#[cfg(feature = "isolated-rescue")]
+#[derive(Clone, Copy)]
+pub(crate) struct Commission(Gate);
+#[cfg(feature = "isolated-rescue")]
+impl Commission {
+    pub(crate) fn read() -> Result<Self> {
+        commissioning().map(|(_, gate)| Self(gate))
+    }
+    pub(crate) fn check(&self) -> Result<()> {
+        let expected = self.0.requested.ok_or_else(invalid)?;
+        require(process_generation(expected.pid)? == expected && stamp()? == self.0.config)
+    }
+    pub(crate) fn links(&self, inventory: &topology::Inventory) -> Result<[u32; 2]> {
+        require(ports(inventory, false)? == self.0.ports)?;
+        Ok(self.0.ports)
+    }
+    pub(crate) fn hold(&self, lease: impl Exclusion + Send + 'static) -> Result<super::Held> {
+        let (guard, gate) = commissioning()?;
+        require(gate == self.0)?;
+        guard.hold(lease)
+    }
+}
 fn acquire() -> Result<Guard> {
     let start = std::time::Instant::now();
     loop {

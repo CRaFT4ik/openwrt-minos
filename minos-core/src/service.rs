@@ -15,6 +15,16 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{collections::HashMap, time::Duration};
 pub use transport::{call, Server};
+
+/// Fixed guest-only provider. Never returns an adapter that can be rebound
+/// to another store or selected by RPC.
+#[cfg(feature = "isolated-rescue")]
+pub fn isolated_guest() -> Result<Server, Error> {
+    Server::bind_with(std::path::Path::new("/tmp/minos-control"), || {
+        let (store, runtime) = crate::transaction::guest().map_err(|_| Error::Unavailable)?;
+        Controller::new(store, runtime)
+    })
+}
 use Error::*;
 
 const REVIEW: Duration = Duration::from_secs(120);
@@ -158,6 +168,11 @@ pub trait Runtime: Send + 'static {
     /// runtime actions need independent operation tracking at the adapter.
     fn ready(&mut self, _confirmed: &Document) -> bool {
         false
+    }
+    /// Reject unsupported candidates before reserving a revision. This
+    /// does not grant readiness or waive any preparation checks.
+    fn supports(&self, _confirmed: &Document, _candidate: &Document) -> bool {
+        true
     }
     /// Request autonomous full observations on the same single writer.
     /// The periodic check cannot extend a lost lease or grant authority
@@ -466,6 +481,9 @@ impl Controller {
                     .map_err(|_| Uncertain)?
                     .ok_or(Rejected)?;
                 candidate.revision = expected;
+                if !self.runtime.supports(&d, &candidate) {
+                    return Err(Rejected);
+                }
                 let digest = source(&candidate)?;
                 let deadline = edit.expires.min(end);
                 let revision = self

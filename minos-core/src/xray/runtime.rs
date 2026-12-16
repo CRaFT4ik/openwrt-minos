@@ -453,6 +453,52 @@ pub(super) fn engine_command(binary: &File, assets: &Path, test: bool) -> Comman
     cmd
 }
 
+#[cfg(feature = "isolated-rescue")]
+fn bind_lifetime(cmd: Command) -> Command {
+    use std::os::unix::process::CommandExt;
+    let parent = std::process::id();
+    let mut cmd = cmd;
+    // SAFETY: only async-signal-safe Linux syscalls after fork.
+    // Check PPID after arming to close the parent-exit race.
+    unsafe {
+        cmd.pre_exec(move || {
+            if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL, 0, 0, 0) != 0 {
+                return Err(io::Error::last_os_error());
+            }
+            if libc::getppid() as u32 != parent {
+                return Err(io::Error::from_raw_os_error(libc::ESRCH));
+            }
+            Ok(())
+        });
+    }
+    cmd
+}
+#[cfg(all(test, feature = "isolated-rescue"))]
+#[test]
+fn isolated_child_dies_with_launching_thread() {
+    use std::os::unix::process::ExitStatusExt;
+    let mut child = std::thread::spawn(|| {
+        let mut command = Command::new("/bin/sleep");
+        command.arg("10");
+        bind_lifetime(command).spawn().unwrap()
+    })
+    .join()
+    .unwrap();
+    let until = Instant::now() + Duration::from_secs(2);
+    loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            assert_eq!(status.signal(), Some(libc::SIGKILL));
+            return;
+        }
+        if Instant::now() >= until {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("child outlived its controller")
+        }
+        sleep(Duration::from_millis(10));
+    }
+}
+
 pub struct Supervisor {
     assets: PathBuf,
     files: Vec<(PathBuf, Option<Stamp>)>,
@@ -460,6 +506,8 @@ pub struct Supervisor {
     binary_path: PathBuf,
     identity: Stamp,
     certified_udp: bool,
+    #[cfg(feature = "isolated-rescue")]
+    parent_bound: bool,
     ca: Option<PathBuf>,
     running: Option<Running>,
 }
@@ -495,6 +543,8 @@ impl Supervisor {
             binary_path,
             identity,
             certified_udp: false,
+            #[cfg(feature = "isolated-rescue")]
+            parent_bound: false,
             assets,
             files,
             binary,
@@ -552,12 +602,23 @@ impl Supervisor {
         }
         Ok(())
     }
+    #[cfg(feature = "isolated-rescue")]
+    pub(crate) fn parent_bound(mut self) -> Self {
+        self.parent_bound = true;
+        self
+    }
     fn launch(&self, c: &Candidate, test: bool, end: Instant) -> Result<Process, Fault> {
         self.unchanged()?;
         if !self.certified_udp && c.sockets.iter().any(|socket| socket.udp) {
             return Err(Fault::Uncertified);
         }
         let cmd = engine_command(&self.binary, &self.assets, test);
+        #[cfg(feature = "isolated-rescue")]
+        let cmd = if self.parent_bound {
+            bind_lifetime(cmd)
+        } else {
+            cmd
+        };
         Process::launch(cmd, &c.input, end, false)
     }
     fn start(&mut self, mut c: Candidate, end: Instant) -> Result<(), Fault> {

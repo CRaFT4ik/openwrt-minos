@@ -43,6 +43,9 @@ pub(super) trait Environment: Safety + Send + 'static {
     /// a journal, matching PID, group number or a saved firewall receipt.
     fn custody(&self, state: &State, selected: &Document) -> Result<()>;
     fn plan(&self, doc: &Document) -> Result<Plan>;
+    fn preflight(&self, _: &Document, _: &Document) -> Result<()> {
+        Ok(())
+    }
     /// Check actual route health and required service bindings against the
     /// exact document and the supervisor's live pair. Unknown facts are None.
     fn measure(&self, doc: &Document, pids: [Option<u32>; 2]) -> Result<[Option<Route>; 2]>;
@@ -344,6 +347,9 @@ impl<S: Environment> Adapter<S> {
 impl<S: Environment> Runtime for Adapter<S> {
     fn activation_budget(&self) -> ActivationBudget {
         ActivationBudget::ENGINE
+    }
+    fn supports(&self, confirmed: &Document, candidate: &Document) -> bool {
+        self.safety.plan(candidate).is_ok() && self.safety.preflight(confirmed, candidate).is_ok()
     }
     fn periodic_observation(&self) -> bool {
         self.active.is_some()
