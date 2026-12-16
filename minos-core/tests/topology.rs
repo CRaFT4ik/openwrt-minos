@@ -203,6 +203,16 @@ fn policy_test(inv: &Inventory, stage: &str) {
         resolve(inv, &d, r).unwrap();
         return;
     }
+    let mut switches = document();
+    for enabled in [false, true] {
+        let mut r = request();
+        r.policy.kill_switch = !enabled;
+        switches.kill_switch = enabled;
+        switches.client_vpn = !enabled;
+        switches.router_vpn = enabled;
+        let a = resolve(inv, &switches, r).unwrap();
+        assert_eq!(a.policy().kill_switch, enabled);
+    }
     assert!(cold_isolated(inv).is_err());
     let a = resolve(inv, &d, request()).unwrap();
     assert_eq!(a.policy().internal.len(), 5);

@@ -221,6 +221,7 @@ pub fn resolve<'a>(
             && v.source_validation,
     )?;
     controls(snapshot, true)?;
+    policy.kill_switch = document.kill_switch;
     require(
         policy.internal.is_empty()
             && policy.wan.is_empty()
