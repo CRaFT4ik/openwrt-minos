@@ -1,0 +1,595 @@
+//! Read-only OpenWrt resolver inventory. Sensitive fields intentionally lack Debug.
+//! Assumes trusted root-owned package files, UCI libraries and a controller
+//! holding the writer lock. A double read detects drift across observation,
+//! but cannot exclude transient changes or prove loaded daemon state.
+use super::{
+    observe::{self, ProxyProcess},
+    syntax, Config, Exception, Inventory, Proxy,
+};
+use std::net::SocketAddr;
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum Failure {
+    Uci,
+    Pending,
+    Ownership,
+    Endpoint,
+    Drift,
+    Observation(observe::ObserveError),
+}
+
+#[derive(Default, Clone, Copy, PartialEq, Eq)]
+pub enum Firewall {
+    #[default]
+    Unknown,
+    Clear,
+    Package,
+    Foreign,
+}
+
+/// Supplied under the controller lock. Use a fresh generation for each
+/// observation. Verify guarded restart and firewall independently.
+#[derive(Default, Clone, Copy)]
+pub struct Attestation {
+    pub generation: u64,
+    pub guarded_restart: bool,
+    pub firewall: Firewall,
+    pub exclusive: bool,
+}
+
+pub struct Endpoint {
+    pub listener: SocketAddr,
+    pub resolver_url: String,
+    pub bootstrap: Vec<SocketAddr>,
+    /// Explicit ECS query parameter. Says nothing about provider policy.
+    pub ecs: bool,
+}
+pub struct Report {
+    pub inventory: Inventory,
+    /// Configured in package order. Only inventory.proxy.listeners records
+    /// confirmed running bindings.
+    pub endpoints: Vec<Endpoint>,
+}
+
+pub(super) struct Live<'a> {
+    pub instance: &'a str,
+    pub primary: SocketAddr,
+    pub generated: &'a Config,
+    pub included: &'a [Exception],
+    pub proxies: &'a [ProxyProcess],
+    pub resolv_servers: &'a [SocketAddr],
+}
+use serde::Deserialize;
+use serde_json::Value;
+use Failure::{Drift, Ownership, Uci};
+type Check<T> = Result<T, Failure>;
+
+#[derive(Deserialize)]
+struct Packages {
+    dns: Vec<Dns>,
+    proxy: Vec<Value>,
+}
+#[derive(Deserialize)]
+struct Dns {
+    #[serde(rename = ".name")]
+    name: String,
+    #[serde(default)]
+    server: Vec<String>,
+    local: Option<String>,
+    resolvfile: Option<String>,
+    noresolv: Option<String>,
+    doh_backup_server: Option<Value>,
+    doh_backup_noresolv: Option<String>,
+    doh_server: Option<Vec<String>>,
+    #[serde(flatten)]
+    extra: std::collections::BTreeMap<String, Value>,
+}
+#[derive(Deserialize)]
+struct Main {
+    dnsmasq_config_update: String,
+    force_dns: String,
+    listen_addr: Option<String>,
+    user: Option<String>,
+    group: Option<String>,
+}
+#[derive(Deserialize)]
+struct Instance {
+    listen_port: String,
+    listen_addr: Option<String>,
+    resolver_url: String,
+    bootstrap_dns: String,
+    user: Option<String>,
+    group: Option<String>,
+}
+
+fn flag(s: &str) -> Check<bool> {
+    match s {
+        "1" => Ok(true),
+        "0" => Ok(false),
+        _ => Err(Uci),
+    }
+}
+
+fn bootstrap(s: &str) -> Check<Vec<SocketAddr>> {
+    let mut out = vec![];
+    for item in s.split(',') {
+        let addr = item
+            .parse()
+            .map(|ip| SocketAddr::new(ip, 53))
+            .or_else(|_| item.parse())
+            .map_err(|_| Failure::Endpoint)?;
+        let ip = addr.ip();
+        if ip != ip.to_canonical()
+            || ip.is_loopback()
+            || ip.is_unspecified()
+            || ip.is_multicast()
+            || addr.port() == 0
+            || addr != SocketAddr::new(ip, addr.port())
+            || out.len() >= 32
+            || out.contains(&addr)
+            || matches!(ip,std::net::IpAddr::V4(v) if v.octets()[0]==0 || v.is_broadcast())
+        {
+            return Err(Failure::Endpoint);
+        }
+        out.push(addr);
+    }
+    Ok(out)
+}
+
+fn ecs(url: &str) -> Check<bool> {
+    let invalid = Failure::Endpoint;
+    let (path, query) = url
+        .split_once('?')
+        .map_or((url, None), |(p, q)| (p, Some(q)));
+    let host = path
+        .strip_prefix("https://")
+        .and_then(|v| v.split_once('/'))
+        .map(|(h, _)| h)
+        .ok_or(invalid)?;
+    if host.is_empty()
+        || !host
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'.'))
+        || url.contains(['#', '\\'])
+        || !url.bytes().all(|c| c.is_ascii_graphic())
+    {
+        return Err(Failure::Endpoint);
+    }
+    match query {
+        None => Ok(false),
+        Some(q)
+            if !q.contains(['&', ';'])
+                && matches!(q.split_once('='),Some(("edns_client_subnet"|"ecs",v)) if !v.is_empty()) =>
+        {
+            Ok(true)
+        }
+        _ => Err(Failure::Endpoint),
+    }
+}
+
+fn endpoint(main: &Main, i: Instance, running: &[ProxyProcess]) -> Check<Endpoint> {
+    let err = || Failure::Endpoint;
+    let addr = i
+        .listen_addr
+        .as_deref()
+        .or(main.listen_addr.as_deref())
+        .unwrap_or("127.0.0.1");
+    let listener = SocketAddr::new(
+        addr.parse().map_err(|_| err())?,
+        i.listen_port.parse().map_err(|_| err())?,
+    );
+    if !listener.ip().is_loopback()
+        || matches!(listener.port(), 0 | 53)
+        || listener.port().to_string() != i.listen_port
+    {
+        return Err(err());
+    }
+    if !running.is_empty() {
+        let p = running
+            .iter()
+            .find(|p| p.listener == listener)
+            .ok_or_else(err)?;
+        let mut expected = vec![
+            "/usr/sbin/https-dns-proxy",
+            "-r",
+            &i.resolver_url,
+            "-p",
+            &i.listen_port,
+            "-b",
+            &i.bootstrap_dns,
+        ];
+        let user = i
+            .user
+            .as_deref()
+            .or(main.user.as_deref())
+            .unwrap_or("nobody");
+        let group = i
+            .group
+            .as_deref()
+            .or(main.group.as_deref())
+            .unwrap_or("nogroup");
+        expected.extend(["-u", user, "-g", group]);
+        if p.argv != expected || addr != "127.0.0.1" {
+            return Err(err());
+        }
+    }
+    Ok(Endpoint {
+        listener,
+        ecs: ecs(&i.resolver_url)?,
+        resolver_url: i.resolver_url,
+        bootstrap: bootstrap(&i.bootstrap_dns)?,
+    })
+}
+
+struct Package {
+    automatic: bool,
+    force: bool,
+    endpoints: Vec<Endpoint>,
+}
+
+fn package(rows: Vec<Value>, running: &[ProxyProcess]) -> Check<Package> {
+    if rows.is_empty() {
+        if !running.is_empty() {
+            return Err(Ownership);
+        }
+        return Ok(Package {
+            automatic: false,
+            force: false,
+            endpoints: vec![],
+        });
+    }
+    if !(2..=17).contains(&rows.len()) || rows[0][".type"] != "main" || rows[0][".name"] != "config"
+    {
+        return Err(Ownership);
+    }
+    // The audited init script has no other supported endpoint overrides.
+    for (index, row) in rows.iter().enumerate() {
+        for key in row.as_object().ok_or(Uci)?.keys() {
+            let allowed = match key.as_str() {
+                ".name" | ".type" | ".anonymous" | ".index" | "user" | "group" | "listen_addr" => {
+                    true
+                }
+                "dnsmasq_config_update"
+                | "force_dns"
+                | "canary_domains_icloud"
+                | "canary_domains_mozilla"
+                | "notrack_dns"
+                | "force_dns_port"
+                | "force_dns_src_interface"
+                | "procd_trigger_wan6"
+                | "heartbeat_domain"
+                | "heartbeat_sleep_timeout"
+                | "heartbeat_wait_timeout"
+                | "force_ip_family" => index == 0,
+                "listen_port" | "resolver_url" | "bootstrap_dns" => index != 0,
+                _ => false,
+            };
+            if !allowed {
+                return Err(Ownership);
+            }
+        }
+    }
+    let mut rows = rows.into_iter();
+    let main: Main = serde_json::from_value(rows.next().ok_or(Uci)?).map_err(|_| Uci)?;
+    let automatic = match main.dnsmasq_config_update.as_str() {
+        "*" => true,
+        "-" => false,
+        _ => return Err(Ownership),
+    };
+    let mut endpoints = vec![];
+    for row in rows {
+        if row[".type"] != "https-dns-proxy" {
+            return Err(Ownership);
+        }
+        let ep = endpoint(
+            &main,
+            serde_json::from_value(row).map_err(|_| Uci)?,
+            running,
+        )?;
+        if endpoints
+            .iter()
+            .any(|e: &Endpoint| e.listener == ep.listener)
+        {
+            return Err(Failure::Endpoint);
+        }
+        endpoints.push(ep);
+    }
+    if !running.is_empty() && running.len() != endpoints.len() {
+        return Err(Failure::Endpoint);
+    }
+    Ok(Package {
+        automatic,
+        force: flag(&main.force_dns)?,
+        endpoints,
+    })
+}
+
+pub(super) fn assemble(bytes: &[u8], live: Live<'_>, a: Attestation) -> Check<Report> {
+    let data: Packages = serde_json::from_slice(bytes).map_err(|_| Uci)?;
+    let [dns] = data.dns.as_slice() else {
+        return Err(Ownership);
+    };
+    if dns.name != live.instance
+        || dns.extra.keys().any(|k| {
+            !matches!(
+                k.as_str(),
+                ".type"
+                    | ".index"
+                    | ".anonymous"
+                    | "domainneeded"
+                    | "boguspriv"
+                    | "filterwin2k"
+                    | "localise_queries"
+                    | "rebind_protection"
+                    | "rebind_localhost"
+                    | "domain"
+                    | "expandhosts"
+                    | "nonegcache"
+                    | "cachesize"
+                    | "authoritative"
+                    | "readethers"
+                    | "leasefile"
+                    | "nonwildcard"
+                    | "localservice"
+                    | "ednspacket_max"
+                    | "filter_aaaa"
+                    | "filter_a"
+                    | "dnssec"
+                    | "dnsseccheckunsigned"
+                    | "logqueries"
+                    | "logdhcp"
+                    | "dnsforwardmax"
+                    | "addnhosts"
+            )
+        })
+    {
+        return Err(Ownership);
+    }
+    let persisted = syntax::parse_uci(
+        flag(dns.noresolv.as_deref().unwrap_or("0"))?,
+        dns.local.as_deref(),
+        &dns.server,
+    )
+    .map_err(|_| Uci)?;
+    if &persisted != live.generated
+        || dns
+            .resolvfile
+            .as_deref()
+            .is_some_and(|s| s != "/tmp/resolv.conf.d/resolv.conf.auto")
+    {
+        return Err(Drift);
+    }
+    let Package {
+        automatic,
+        force,
+        endpoints,
+    } = package(data.proxy, live.proxies)?;
+    let listeners: Vec<_> = endpoints.iter().map(|e| e.listener).collect();
+    let running = !live.proxies.is_empty();
+    let backup_present = dns.doh_backup_noresolv.is_some() || dns.doh_backup_server.is_some();
+    if (automatic && running) != backup_present
+        || backup_present != dns.doh_server.is_some()
+        || dns.doh_backup_noresolv.is_some() != dns.doh_backup_server.is_some()
+    {
+        return Err(Ownership);
+    }
+    if let Some(b) = &dns.doh_backup_server {
+        if b != "" {
+            let entries: Vec<String> = serde_json::from_value(b.clone()).map_err(|_| Uci)?;
+            if entries.is_empty() {
+                return Err(Uci);
+            }
+            // Repeated package updates can append entries after the initial
+            // empty sentinel. Validate the tail without activating backups.
+            let start = usize::from(entries[0].is_empty());
+            syntax::parse_uci(false, None, &entries[start..]).map_err(|_| Uci)?;
+        }
+    }
+    if !matches!(
+        dns.doh_backup_noresolv.as_deref(),
+        None | Some("0" | "1" | "-1")
+    ) {
+        return Err(Uci);
+    }
+    if let Some(s) = &dns.doh_server {
+        let claimed = syntax::parse_uci(true, None, s).map_err(|_| Uci)?;
+        if claimed.servers != listeners || !claimed.domains.is_empty() {
+            return Err(Ownership);
+        }
+    }
+    if automatic
+        && running
+        && (!persisted.no_resolv || listeners.iter().any(|s| !persisted.servers.contains(s)))
+    {
+        return Err(Ownership);
+    }
+    let mut active = live.generated.clone();
+    active.domains.extend_from_slice(live.included);
+    let local_routes_verified = active
+        .servers
+        .iter()
+        .chain(live.resolv_servers)
+        .all(|server| !server.ip().is_loopback() || (running && listeners.contains(server)));
+    let inventory = Inventory {
+        generation: a.generation,
+        primary: live.primary,
+        persisted,
+        active,
+        included: live.included.to_vec(),
+        complete: local_routes_verified && a.guarded_restart && a.firewall != Firewall::Unknown,
+        other_owner: !a.exclusive
+            || a.firewall == Firewall::Foreign
+            || (endpoints.is_empty() && a.firewall == Firewall::Package),
+        automatic,
+        backup_present,
+        force_dns: force || a.firewall == Firewall::Package,
+        proxy: (!endpoints.is_empty()).then_some(Proxy {
+            running,
+            listeners: if running { listeners } else { vec![] },
+        }),
+        resolv_servers: live.resolv_servers.to_vec(),
+    };
+    Ok(Report {
+        inventory,
+        endpoints,
+    })
+}
+
+// The script never writes and never interpolates configuration into code.
+// Each foreach traverses real UCI section order. Use fresh cursors for
+// changes checks because a loaded cursor can cache stale deltas.
+const READ: &str = r#"
+import { cursor } from 'uci';
+let proxy = 'https-dns-proxy';
+let packages = getenv('MINOS_PROXY') == '1' ? ['dhcp', proxy] : ['dhcp'];
+function clean(c, name) {
+ let changes = c.changes(name);
+ if (type(changes) != 'object') exit(2);
+ if (length(keys(changes))) exit(3);
+}
+let out = { dns: [], proxy: [] };
+for (let name in packages) {
+ clean(cursor(), name);
+ let c = cursor();
+ if (!c.load(name)) exit(2);
+ clean(c, name);
+ c.foreach(name, null, function(s) {
+  if (name == proxy) push(out.proxy, s);
+  else if (s['.type'] == 'dnsmasq') push(out.dns, s);
+ });
+ clean(cursor(), name);
+}
+if (length(packages) == 2 && !length(out.proxy)) exit(2);
+printf('%J', out);
+"#;
+use std::{
+    fs,
+    io::{ErrorKind, Read},
+    os::fd::AsRawFd,
+    process::{Command, Stdio},
+    time::{Duration, Instant},
+};
+
+fn regular(path: &str, max: u64) -> Check<bool> {
+    match fs::symlink_metadata(path) {
+        Ok(m) if m.is_file() && m.len() <= max => Ok(true),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(false),
+        _ => Err(Uci),
+    }
+}
+
+fn installed() -> Check<bool> {
+    let executable = regular("/usr/sbin/https-dns-proxy", u64::MAX)?;
+    if !regular("/etc/config/dhcp", syntax::MAX_BYTES as u64)?
+        || executable != regular("/etc/config/https-dns-proxy", syntax::MAX_BYTES as u64)?
+        || executable != regular("/etc/init.d/https-dns-proxy", u64::MAX)?
+    {
+        return Err(Ownership);
+    }
+    for name in ["dhcp", "https-dns-proxy"] {
+        let path = format!("/tmp/.uci/{name}");
+        if regular(&path, syntax::MAX_BYTES as u64)?
+            && fs::metadata(path).map_err(|_| Uci)?.len() != 0
+        {
+            return Err(Failure::Pending);
+        }
+    }
+    Ok(executable)
+}
+
+fn uci() -> Check<Vec<u8>> {
+    let present = installed()?;
+    let mut child = Command::new("/usr/bin/ucode")
+        .env_clear()
+        .env("MINOS_PROXY", if present { "1" } else { "0" })
+        .args(["-e", READ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|_| Uci)?;
+    let mut read = || {
+        let mut pipe = child.stdout.take().ok_or(Uci)?;
+        // SAFETY: the owned pipe remains open throughout this call.
+        if unsafe { libc::fcntl(pipe.as_raw_fd(), libc::F_SETFL, libc::O_NONBLOCK) } < 0 {
+            return Err(Uci);
+        }
+        let mut buf = vec![];
+        let mut block = [0; 8192];
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_secs(5) {
+            match pipe.read(&mut block) {
+                Ok(0) => {
+                    if let Some(status) = child.try_wait().map_err(|_| Uci)? {
+                        return match status.code() {
+                            Some(0) => Ok(buf),
+                            Some(3) => Err(Failure::Pending),
+                            _ => Err(Uci),
+                        };
+                    }
+                }
+                Ok(n) if buf.len() + n <= syntax::MAX_BYTES => {
+                    buf.extend_from_slice(&block[..n]);
+                    continue;
+                }
+                Err(e) if e.kind() == ErrorKind::WouldBlock => {}
+                _ => return Err(Uci),
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        Err(Uci)
+    };
+
+    let result = read();
+    if result.is_err() {
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+    if installed()? != present {
+        return Err(Drift);
+    }
+    result
+}
+
+#[derive(PartialEq, Eq)]
+pub struct Capture {
+    bytes: Vec<u8>,
+    snapshot: observe::Snapshot,
+}
+
+pub fn capture() -> Check<Capture> {
+    let bytes = uci()?;
+    let snapshot = observe::snapshot().map_err(Failure::Observation)?;
+    if uci()? != bytes {
+        return Err(Drift);
+    }
+    Ok(Capture { bytes, snapshot })
+}
+
+impl Capture {
+    /// Revalidate after external verification and again after packet probes.
+    pub fn unchanged(&self) -> Check<()> {
+        if self != &capture()? {
+            return Err(Drift);
+        }
+        Ok(())
+    }
+
+    /// Combine this snapshot with evidence for the same service generation.
+    /// Always follow with ownership preflight and its required packet probes.
+    pub fn report(&self, external: Attestation) -> Check<Report> {
+        let s = &self.snapshot;
+        assemble(
+            &self.bytes,
+            Live {
+                instance: &s.instance,
+                primary: s.primary,
+                generated: &s.generated,
+                included: &s.included,
+                proxies: &s.proxies,
+                resolv_servers: &s.resolv_servers,
+            },
+            external,
+        )
+    }
+}

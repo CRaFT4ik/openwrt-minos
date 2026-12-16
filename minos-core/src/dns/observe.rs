@@ -25,6 +25,7 @@ pub struct ProxyProcess {
 
 #[derive(PartialEq, Eq)]
 pub struct Snapshot {
+    pub instance: String,
     pub primary: SocketAddr,
     pub generated: Config,
     pub included: Vec<Exception>,
@@ -573,6 +574,7 @@ fn collect(root: &Path) -> Check<Snapshot> {
         return Err(Listener);
     }
     Ok(Snapshot {
+        instance: instance(&dns.argv)?.to_owned(),
         primary,
         generated: config.generated,
         included: config.included,
