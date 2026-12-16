@@ -48,7 +48,10 @@ fn candidate() -> Document {
         settings: NodeSettings::Socks {
             host: "s.example.test".into(),
             port: 80,
-            auth: d.listeners[0].auth.clone(),
+            auth: Some(Auth {
+                username: "socks-user".into(),
+                password: "marker-socks".into(),
+            }),
         },
     });
     d.nodes.push(Node {
@@ -75,6 +78,14 @@ fn candidate() -> Document {
         endpoint: "https://example.test/dns".into(),
         route: Route::Direct,
     };
+    d.dns.push(DnsProfile {
+        id: "legacy".into(),
+        resolver: Resolver::Doh {
+            endpoint: "https://legacy.test/marker".into(),
+            route: Route::Direct,
+        },
+        ..d.dns[0].clone()
+    });
     d.subscriptions.push(Subscription {
         id: "feed".into(),
         url: "https://example.test/sub".into(),
@@ -145,7 +156,7 @@ fn recovery_and_rollback_retire_revisions() {
 }
 
 #[test]
-fn test_mode_0600() {
+fn test_mode_0600_and_private_round_trip() {
     let tmp = Temp::new();
     let root = tmp.0.join("new");
     let mut s = Store::open_for_test(&root).unwrap();
@@ -176,7 +187,19 @@ fn test_mode_0600() {
             serde_json::from_slice(&fs::read(entry.path()).unwrap()).unwrap();
         if v["revision"] == 8 {
             found = true;
-            assert!(v["nodes"][0]["settings"]["socks"]["auth"]["password"] == "marker-one");
+            let socks = &v["nodes"][0]["settings"]["socks"];
+            assert!(socks["host"] == "s.example.test");
+            assert!(socks["auth"]["username"] == "socks-user");
+            assert!(socks["auth"]["password"] == "marker-socks");
+            let vision = &v["nodes"][1]["settings"]["vless_reality_vision"];
+            assert!(vision["host"] == "v.example.test");
+            assert!(vision["uuid"] == "00000000-0000-0000-0000-000000000001");
+            assert!(vision["sni"] == "example.test");
+            assert!(vision["public_key"] == "a".repeat(43));
+            assert!(vision["short_id"] == "01");
+            assert!(v["listeners"][0]["auth"]["username"] == "synthetic");
+            assert!(v["subscriptions"][0]["url"] == "https://example.test/sub");
+            assert!(v["dns"][1]["resolver"]["doh"]["endpoint"] == "https://legacy.test/marker");
             assert!(v["nodes"][1]["settings"]["vless_reality_vision"]["spider_x"] == "/marker");
             assert!(v["subscriptions"][0]["include"][0] == "one");
             assert!(v["subscriptions"][0]["exclude"][0] == "two");
@@ -227,4 +250,36 @@ fn reject_future_schema_and_insecure_files() {
         .set_len(64 * 1024 * 1024)
         .unwrap();
     assert!(Store::open_for_test(&tmp.0).is_err());
+}
+
+#[test]
+fn cleanup_failure_preserves_durable_selection() {
+    for confirm in [true, false] {
+        let tmp = Temp::new();
+        let mut s = tmp.open();
+        let previous = s.stage(candidate(), 0).unwrap();
+        s.confirm(previous).unwrap();
+        let pending = s.stage(Document::default(), previous).unwrap();
+        let obsolete = tmp.0.join(if confirm {
+            "generation-b"
+        } else {
+            "generation-a"
+        });
+        fs::set_permissions(&obsolete, fs::Permissions::from_mode(0o640)).unwrap();
+        let result = if confirm {
+            s.confirm(pending)
+        } else {
+            s.rollback(pending)
+        };
+        assert_eq!(result, Err(StoreError::CleanupAfterCommit));
+        let expected = if confirm { pending } else { previous };
+        assert_eq!(s.load().unwrap().revision, expected);
+        assert_eq!(s.confirm(pending), Err(StoreError::Conflict));
+        drop(s);
+        fs::set_permissions(&obsolete, fs::Permissions::from_mode(0o600)).unwrap();
+        let s = tmp.open();
+        assert_eq!(s.load().unwrap().revision, expected);
+        assert_eq!(s.load().unwrap().kill_switch, confirm);
+        assert!(!obsolete.exists());
+    }
 }

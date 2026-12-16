@@ -14,6 +14,9 @@ use std::{
 pub enum StoreError {
     Conflict,
     Busy,
+    /// Confirmation or rollback is durable, but obsolete files may remain.
+    /// Keep the published runtime selection and reread it before retrying.
+    CleanupAfterCommit,
     Unsafe,
     Invalid,
     TooLarge,
@@ -275,10 +278,17 @@ impl Store {
         Ok(high)
     }
 
+    /// Persist the pending selection. On [StoreError::CleanupAfterCommit]
+    /// keep the confirmed policy active. For uncertain I/O failures reopen
+    /// and inspect the active revision before retrying. Keep protection
+    /// active if recovery fails.
     pub fn confirm(&mut self, revision: u64) -> Result<()> {
         self.finish(revision, true)
     }
 
+    /// Restore the previous confirmation. On [StoreError::CleanupAfterCommit]
+    /// keep the restored policy active. Reconcile uncertain I/O failures
+    /// as for [Self::confirm].
     pub fn rollback(&mut self, revision: u64) -> Result<()> {
         self.finish(revision, false)
     }
@@ -298,7 +308,7 @@ impl Store {
         state.pending = false;
         self.document(state.confirmed, state.slot)?;
         self.publish(state)?;
-        self.cleanup()
+        self.cleanup().map_err(|_| StoreError::CleanupAfterCommit)
     }
 }
 
