@@ -8,6 +8,12 @@ mod lock;
 mod recover;
 mod run;
 
+// The independent startup guard shares lock, journal and bounded netlink/nft
+// primitives, but has its own directory, writer and ownership record.
+pub(crate) use journal::{identity, Identity, Pair};
+pub(crate) use lock::Writer;
+pub(crate) use run::exchange;
+
 #[cfg(test)]
 mod tests {
     use super::{lock::Writer, run::Nft};

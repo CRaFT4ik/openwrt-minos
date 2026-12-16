@@ -209,6 +209,20 @@ impl Request {
 }
 
 impl Writer {
+    pub(crate) fn add_rescue(&self, family: u8) -> Result<()> {
+        if !matches!(family, 2 | 10) {
+            return Err(Invalid);
+        }
+        let rule = crate::rescue::barrier(family);
+        let mut req = Request::new(32, true);
+        req.0
+            .extend_from_slice(&[family, 0, 0, 0, 0, 0, 0, rule.action]);
+        req.0.extend_from_slice(&rule.flags.to_ne_bytes());
+        req.number(6, rule.priority);
+        req.attr(21, &[rule.protocol]);
+        req.attr(3, b"lo\0");
+        self.send(req)
+    }
     fn send(&self, mut req: Request) -> Result<()> {
         let len = req.0.len();
         req.0[..4].copy_from_slice(&(len as u32).to_ne_bytes());

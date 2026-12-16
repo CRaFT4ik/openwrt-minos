@@ -24,12 +24,12 @@ pub(super) fn require(ok: bool) -> Result<()> {
 
 #[derive(Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
-struct Identity {
+pub(crate) struct Identity {
     boot: [u8; 16],
     dev: u64,
     ino: u64,
 }
-fn identity() -> Result<Identity> {
+pub(crate) fn identity() -> Result<Identity> {
     let ns = fs::metadata("/proc/thread-self/ns/net")?;
     let mut bytes = [0; 37];
     File::open("/proc/sys/kernel/random/boot_id")?.read_exact(&mut bytes)?;
@@ -55,7 +55,7 @@ fn identity() -> Result<Identity> {
 
 // The primary is authoritative. The witness may lag by ONE publication
 // during a crash. Never fall back to a witness on a corrupt primary.
-struct Pair {
+pub(crate) struct Pair {
     dir: PathBuf,
     name: &'static str,
     uid: u32,
@@ -63,7 +63,7 @@ struct Pair {
     max: usize,
 }
 impl Pair {
-    fn new(dir: &Path, name: &'static str, uid: u32, max: usize) -> Result<Self> {
+    pub(crate) fn new(dir: &Path, name: &'static str, uid: u32, max: usize) -> Result<Self> {
         let m = fs::symlink_metadata(dir)?;
         require(m.is_dir() && m.uid() == uid && m.mode() & 0o7777 == 0o700)?;
         File::open(dir.parent().ok_or_else(invalid)?)?.sync_all()?;
@@ -133,7 +133,13 @@ impl Pair {
         cut();
         Ok(())
     }
-    fn load<T: DeserializeOwned + Serialize>(&mut self) -> Result<Option<T>> {
+    pub(crate) fn load<T: DeserializeOwned + Serialize>(&mut self) -> Result<Option<T>> {
+        self.load_inner(true)
+    }
+    pub(crate) fn load_inner<T: DeserializeOwned + Serialize>(
+        &mut self,
+        repair: bool,
+    ) -> Result<Option<T>> {
         let witness = self.read(".witness")?;
         let Some((seq, data)) = self.read("")? else {
             require(witness.is_none())?;
@@ -144,7 +150,7 @@ impl Pair {
         match witness {
             Some((n, other)) if n == seq => require(data == other)?,
             prior => {
-                require(prior.map_or(0, |(n, _)| n) == seq - 1)?;
+                require(repair && prior.map_or(0, |(n, _)| n) == seq - 1)?;
                 self.replace(".witness", &data)?;
             }
         }
@@ -152,7 +158,7 @@ impl Pair {
         Ok(Some(value))
     }
     // A live writer must never repair missing or divergent journal bytes.
-    fn verify<T: Serialize>(&self, value: &T) -> Result<()> {
+    pub(crate) fn verify<T: Serialize>(&self, value: &T) -> Result<()> {
         let expected = serde_json::to_vec(value)?;
         for suffix in ["", ".witness"] {
             let (seq, bytes) = self.read(suffix)?.ok_or_else(invalid)?;
@@ -160,7 +166,7 @@ impl Pair {
         }
         Ok(())
     }
-    fn save<T: Serialize>(&mut self, value: &T) -> Result<()> {
+    pub(crate) fn save<T: Serialize>(&mut self, value: &T) -> Result<()> {
         let seq = self.sequence.checked_add(1).ok_or_else(invalid)?;
         let mut bytes = vec![0; 32];
         bytes.extend(seq.to_be_bytes());

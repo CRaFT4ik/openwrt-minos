@@ -33,7 +33,7 @@ type Result<T> = std::result::Result<T, Error>;
 
 // Reject duplicate keys before serde_json can overwrite earlier values.
 // Keep serde_json's recursion limit and cap total nodes before allocation.
-fn decode(bytes: &[u8]) -> Result<Vec<Value>> {
+pub(crate) fn decode(bytes: &[u8]) -> Result<Vec<Value>> {
     if bytes.len() > MAX_BYTES
         || bytes
             .iter()

@@ -68,7 +68,7 @@ fn nonblock(pipe: &impl AsRawFd) -> Result<()> {
     Ok(())
 }
 
-fn exchange(mut cmd: Command, input: &[u8], limit: Duration) -> Result<Vec<u8>> {
+pub(crate) fn exchange(mut cmd: Command, input: &[u8], limit: Duration) -> Result<Vec<u8>> {
     if input.len() > MAX {
         return Err(Limit);
     }

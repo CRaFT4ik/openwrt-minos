@@ -15,7 +15,7 @@ use std::{
 pub(super) const RUNTIME: &str = "/tmp/run/minos";
 const NET: &str = "/proc/thread-self/ns/net";
 
-pub(super) struct Writer {
+pub(crate) struct Writer {
     file: File,
     path: PathBuf,
     net: File,
@@ -59,6 +59,20 @@ impl Writer {
         Self::open(Path::new(RUNTIME), Path::new("/proc/1/ns/net"))
     }
 
+    pub(crate) fn rescue() -> io::Result<Self> {
+        let tmp = fs::symlink_metadata("/tmp")?;
+        require(tmp.is_dir() && tmp.uid() == 0 && tmp.mode() & 0o1000 != 0)?;
+        let dir = Path::new("/tmp/minos-rescue");
+        if let Err(e) = DirBuilder::new().mode(0o700).create(dir) {
+            if e.kind() != io::ErrorKind::AlreadyExists {
+                return Err(e);
+            }
+        }
+        let m = fs::symlink_metadata(dir)?;
+        require(m.is_dir() && m.uid() == 0 && m.mode() & 0o7777 == 0o700)?;
+        Self::open(dir, Path::new("/proc/1/ns/net"))
+    }
+
     fn open(dir: &Path, namespace: &Path) -> io::Result<Self> {
         let net = File::open(namespace)?;
         same(&net, Path::new(NET))?;
@@ -94,10 +108,10 @@ impl Writer {
         Ok(writer)
     }
 
-    pub(super) fn directory(&self) -> &Path {
+    pub(crate) fn directory(&self) -> &Path {
         self.path.parent().unwrap()
     }
-    pub(super) fn check(&self) -> io::Result<()> {
+    pub(crate) fn check(&self) -> io::Result<()> {
         require(self.pid == std::process::id())?;
         same(&self.net, Path::new(NET))?;
         same(&self.file, &self.path)
@@ -105,7 +119,7 @@ impl Writer {
 
     // Only called on the fixed nft commit command. Hold a private clone in
     // the closure until spawn completes, even if the caller drops Writer.
-    pub(super) fn inherit(&self, cmd: &mut Command) -> io::Result<()> {
+    pub(crate) fn inherit(&self, cmd: &mut Command) -> io::Result<()> {
         let fd = self.file.try_clone()?;
         require(fd.as_raw_fd() > 2)?;
         // SAFETY: after fork only async-signal-safe operations. The lock
@@ -122,10 +136,15 @@ impl Writer {
     }
 
     #[cfg(test)]
-    pub(super) fn lab(dir: &Path) -> Self {
+    pub(crate) fn try_lab(dir: &Path) -> io::Result<Self> {
+        Self::open(dir, Path::new(NET))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn lab(dir: &Path) -> Self {
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(1);
         loop {
-            match Self::open(dir, Path::new(NET)) {
+            match Self::try_lab(dir) {
                 Err(e)
                     if e.kind() == io::ErrorKind::WouldBlock
                         && std::time::Instant::now() < deadline =>

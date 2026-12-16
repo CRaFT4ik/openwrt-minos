@@ -3,6 +3,7 @@
 use std::{collections::BTreeMap, net::IpAddr};
 mod classify;
 pub(crate) mod netlink;
+pub(crate) use classify::safe_local_route;
 pub use classify::{Evidence, Journal, Report};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

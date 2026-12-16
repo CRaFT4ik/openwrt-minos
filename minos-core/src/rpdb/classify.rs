@@ -294,7 +294,7 @@ impl Journal {
 
 // Priority zero consults RT_TABLE_LOCAL before any Minos rule. A successful
 // unicast lookup there would bypass even an intact prohibit barrier.
-fn safe_local_route(r: &Route) -> bool {
+pub(crate) fn safe_local_route(r: &Route) -> bool {
     if r.unsupported || r.flags != 0 {
         return false;
     }

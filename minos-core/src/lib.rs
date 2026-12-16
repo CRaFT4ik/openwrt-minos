@@ -12,6 +12,8 @@ pub mod model;
 mod private;
 pub mod relay;
 #[cfg(target_os = "linux")]
+mod rescue;
+#[cfg(target_os = "linux")]
 pub mod rpdb;
 pub mod schedule;
 #[cfg(target_os = "linux")]
