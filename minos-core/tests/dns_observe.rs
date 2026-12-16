@@ -229,3 +229,45 @@ fn rejects_another_network_namespace_or_executable() {
     s.link("../../other/dnsmasq", "proc/1/exe");
     assert_eq!(s.read().err(), Some(ObserveError::Executable));
 }
+
+#[test]
+fn rejects_shared_listener_inodes_but_allows_dup_in_same_process() {
+    for (pid, inode) in [(1, 20), (2, 11), (3, 21), (4, 10)] {
+        let s = Lab::new();
+        s.put("usr/sbin/unrelated", "");
+        s.daemon(4, "unrelated", "");
+        s.link(&format!("socket:[{inode}]"), &format!("proc/{pid}/fd/2"));
+        assert_eq!(s.read().err(), Some(ObserveError::Listener), "pid {pid}");
+    }
+    let s = Lab::new();
+    s.link("socket:[20]", "proc/2/fd/2");
+    s.read().unwrap();
+}
+
+#[test]
+fn rejects_inode_reuse_across_protocols() {
+    let s = Lab::new();
+    let rows = fs::read_to_string(s.0.join("proc/net/tcp")).unwrap();
+    s.put("proc/net/tcp", &rows.replace(" 21\n", " 20\n"));
+    assert_eq!(s.read().err(), Some(ObserveError::Listener));
+}
+
+#[test]
+fn var_alias_must_be_exact() {
+    let s = Lab::new();
+    fs::remove_file(s.0.join("var")).unwrap();
+    s.link("tmp/.", "var");
+    assert_eq!(s.read().err(), Some(ObserveError::Path));
+}
+
+#[test]
+fn detects_replacement_between_passes() {
+    let s = Lab::new();
+    let result = observe::stable(|| {
+        let snapshot = s.read()?;
+        s.put("etc/new", "local=/lan/");
+        fs::rename(s.0.join("etc/new"), s.0.join("etc/dnsmasq.conf")).unwrap();
+        Ok(snapshot)
+    });
+    assert_eq!(result.err(), Some(ObserveError::Stale));
+}

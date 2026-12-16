@@ -112,7 +112,7 @@ fn descend(root: &File, name: &str) -> Check<File> {
         }
         f = OpenOptions::new()
             .read(true)
-            .custom_flags(libc::O_PATH | libc::O_NOFOLLOW)
+            .custom_flags(libc::O_PATH | libc::O_NOFOLLOW | libc::O_NONBLOCK)
             .open(pinned(&f).join(part))?;
     }
     Ok(f)
@@ -131,15 +131,13 @@ impl Sources<'_> {
         for root in [&self.host, &self.jail] {
             // OpenWrt /var -> tmp on the host. ujail mounts /var/etc directly.
             let name = if let Some(rest) = path.strip_prefix("/var/") {
-                let var = descend(root, "/var")?;
-                if var.metadata()?.is_symlink() {
-                    let dest = fs::read_link(pinned(root).join("var"))?;
-                    if dest != Path::new("tmp") && dest != Path::new("/tmp") {
-                        return Err(UnsafePath);
+                match fs::read_link(pinned(root).join("var")) {
+                    Ok(dest) if dest.as_os_str() == "tmp" || dest.as_os_str() == "/tmp" => {
+                        format!("/tmp/{rest}")
                     }
-                    format!("/tmp/{rest}")
-                } else {
-                    path.to_owned()
+                    Ok(_) => return Err(UnsafePath),
+                    Err(e) if e.raw_os_error() == Some(libc::EINVAL) => path.to_owned(),
+                    Err(e) => return Err(e.into()),
                 }
             } else {
                 path.to_owned()
@@ -298,9 +296,14 @@ struct Daemon {
     fds: BTreeSet<u64>,
 }
 
-fn descriptors(dir: &Path) -> Check<BTreeSet<u64>> {
+fn descriptors(dir: &Path, budget: &mut usize) -> Check<BTreeSet<u64>> {
     let mut fds = BTreeSet::new();
-    for (i, entry) in fs::read_dir(dir.join("fd"))?.enumerate() {
+    let entries = match fs::read_dir(dir.join("fd")) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(fds),
+        result => result?,
+    };
+    for (i, entry) in entries.enumerate() {
+        *budget = budget.checked_sub(1).ok_or(Limit)?;
         if i >= 4096 {
             return Err(Limit);
         }
@@ -319,7 +322,13 @@ fn descriptors(dir: &Path) -> Check<BTreeSet<u64>> {
     Ok(fds)
 }
 
-fn processes(root: &Path, g: &mut Generation) -> Check<(Daemon, Vec<Daemon>)> {
+struct Services {
+    primary: Daemon,
+    proxies: Vec<Daemon>,
+    shared: BTreeSet<u64>,
+}
+
+fn processes(root: &Path, g: &mut Generation) -> Check<Services> {
     let proc = root.join("proc");
     // nsfs may recreate the inode with a fresh ctime on each lookup.
     let ns = fs::metadata(proc.join("self/ns/net"))?;
@@ -334,8 +343,19 @@ fn processes(root: &Path, g: &mut Generation) -> Check<(Daemon, Vec<Daemon>)> {
     }
     let mut primary = None;
     let mut proxies = vec![];
+    let mut budget = 65536;
+    let mut seen = BTreeSet::new();
+    let mut shared = BTreeSet::new();
     for pid in pids {
         let dir = proc.join(pid.to_string());
+        // Even a wrapper or unrelated process can inherit a socket. Count
+        // distinct PID holders, ignoring dup() within one descriptor table.
+        let fds = descriptors(&dir, &mut budget)?;
+        for &inode in &fds {
+            if !seen.insert(inode) {
+                shared.insert(inode);
+            }
+        }
         let exe = dir.join("exe");
         let link = match fs::read_link(&exe) {
             Err(e) if e.kind() == io::ErrorKind::NotFound => continue, // kernel thread or exited
@@ -372,11 +392,7 @@ fn processes(root: &Path, g: &mut Generation) -> Check<(Daemon, Vec<Daemon>)> {
         }
         g.processes
             .push((pid, start, binary, stamp(fs::metadata(dir.join("root"))?)));
-        let daemon = Daemon {
-            argv,
-            fds: descriptors(&dir)?,
-            dir,
-        };
+        let daemon = Daemon { argv, fds, dir };
         if name == "dnsmasq" {
             if primary.replace(daemon).is_some() {
                 return Err(ObserveError::MultiplePrimaries);
@@ -388,7 +404,11 @@ fn processes(root: &Path, g: &mut Generation) -> Check<(Daemon, Vec<Daemon>)> {
             proxies.push(daemon);
         }
     }
-    Ok((primary.ok_or(Process)?, proxies))
+    Ok(Services {
+        primary: primary.ok_or(Process)?,
+        proxies,
+        shared,
+    })
 }
 
 // As in xray::runtime, /proc uses native-endian u32 words.
@@ -482,7 +502,11 @@ fn verify(
 
 fn collect(root: &Path) -> Check<Snapshot> {
     let mut generation = Generation::default();
-    let (dns, daemons) = processes(root, &mut generation)?;
+    let Services {
+        primary: dns,
+        proxies: daemons,
+        shared,
+    } = processes(root, &mut generation)?;
     let config = Sources {
         host: File::open(root)?,
         jail: File::open(dns.dir.join("root"))?,
@@ -491,6 +515,12 @@ fn collect(root: &Path) -> Check<Snapshot> {
     }
     .configuration(instance(&dns.argv)?)?;
     let rows = sockets(&root.join("proc"))?;
+    let mut inodes = BTreeSet::new();
+    for row in &rows {
+        if row.listening && !inodes.insert(row.inode) {
+            return Err(Listener);
+        }
+    }
     let primary = SocketAddr::from(([127, 0, 0, 1], 53));
     verify(&rows, &dns, primary, true, &mut generation)?;
     let mut proxies = vec![];
@@ -517,6 +547,13 @@ fn collect(root: &Path) -> Check<Snapshot> {
             argv: daemon.argv,
         });
     }
+    if generation
+        .listeners
+        .iter()
+        .any(|(_, _, inode)| shared.contains(inode))
+    {
+        return Err(Listener);
+    }
     Ok(Snapshot {
         primary,
         generated: config.generated,
@@ -528,8 +565,12 @@ fn collect(root: &Path) -> Check<Snapshot> {
 }
 
 pub(super) fn snapshot_at(root: &Path) -> Check<Snapshot> {
-    let first = collect(root)?;
-    if collect(root)? != first {
+    stable(|| collect(root))
+}
+
+pub(super) fn stable(mut read: impl FnMut() -> Check<Snapshot>) -> Check<Snapshot> {
+    let first = read()?;
+    if read()? != first {
         return Err(Stale);
     }
     Ok(first)
