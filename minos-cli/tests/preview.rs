@@ -65,6 +65,32 @@ fn blocked_preview() {
 }
 
 #[test]
+fn check_requires_unique_host_names_within_each_dns_profile() {
+    let mut doc = serde_json::to_value(Document::default()).unwrap();
+    doc["dns"][0]["hosts"] = serde_json::json!([
+        {"domain": "one.invalid", "addresses": ["192.0.2.1", "2001:db8::1"]}
+    ]);
+    let mut other = doc["dns"][0].clone();
+    other["id"] = "other".into();
+    other["hosts"] = serde_json::json!([
+        {"domain": "ONE.invalid", "addresses": ["192.0.2.99"]}
+    ]);
+    doc["dns"].as_array_mut().unwrap().push(other);
+    run("check --json", &doc.to_string(), true);
+
+    let duplicate = doc["dns"][0]["hosts"][0].clone();
+    doc["dns"][1]["hosts"]
+        .as_array_mut()
+        .unwrap()
+        .push(duplicate);
+    let data: Value = serde_json::from_str(&run("check --json", &doc.to_string(), false)).unwrap();
+    assert!(data["policy"].is_null());
+    assert_eq!(data["issues"][0]["field"], "dns.hosts");
+    assert_eq!(data["issues"][0]["index"], 1);
+    assert_eq!(data["issues"][0]["code"], "duplicate");
+}
+
+#[test]
 fn test_invalid_exit() {
     let mut doc = Document {
         kill_switch: false,

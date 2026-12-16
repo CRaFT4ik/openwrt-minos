@@ -383,6 +383,15 @@ impl Document {
                 "invalid",
                 i
             );
+            let mut names = HashSet::new();
+            check!(
+                d.hosts
+                    .iter()
+                    .all(|m| names.insert(m.domain.to_ascii_lowercase())),
+                "dns.hosts",
+                "duplicate",
+                i
+            );
             check!(
                 match &d.resolver {
                     Resolver::System => true,
