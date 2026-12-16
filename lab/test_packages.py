@@ -6,7 +6,7 @@ import tempfile
 import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
-APK = os.environ["APK"]
+APK = os.environ.get("APK")
 ARCH = "aarch64_generic"
 
 
@@ -17,6 +17,7 @@ def run(*args, fail=False):
     return p.stdout
 
 
+@unittest.skipUnless(APK, "set APK to the OpenWrt ImageBuilder apk executable and configure musl cross compilation")
 class Feed(unittest.TestCase):
     def test_signed_upgrade(self):
         with tempfile.TemporaryDirectory() as tmp:
