@@ -1,6 +1,7 @@
 'use strict';
 'require baseclass';
 'require minos.routes as routing';
+'require minos.profiles as profiles';
 
 function text(value) {
 	return document.createTextNode(String(value));
@@ -27,6 +28,7 @@ function portList(selector) {
 	return selector.ports.map(r => r.start === r.end ? r.start : r.start + '-' + r.end).join(', ');
 }
 function describe(item) {
+	if (item.resolver || item.schedule) return profiles.describe(item,routeName);
 	if (item.alternatives || item.bindings) return routing.describe(item,{sourceList,portList,routeName});
 	const enabled = item.enabled ? 'Включено' : 'Выключено';
 	if (item.selector) {
@@ -96,6 +98,8 @@ function selectorFields(node, s = {sources:[],ports:[],transport:'both'}) {
 function fields(section, current, refs) {
 	const form = E('div', { 'class':'minos-fields' });
 	const {field,input,select} = controls(form);
+	if (profiles.tabs.some(([key])=>key===section))
+		return [form,profiles.fields(section,current,refs,{form,field,input,select,routeName,canonicalBind})];
 	const id = input('Идентификатор', current?.id ?? '', 'Латинские буквы, цифры, дефис, точка или подчёркивание.');
 	id.disabled = !!current;
 	if (section === 'rules' || section === 'route_profiles') {
@@ -157,7 +161,7 @@ return baseclass.extend({
 		const node = E('section',{id:'minos-access'},[tools,message,body]);
 		let epoch = 0, section, base, state, pending = false, approval, expiry, fresh = 0, reconciliation;
 		const tabs = [['acls','Правила доступа'],['listeners','Локальные прокси'],
-			['rules','Правила маршрутизации'],['route_profiles','Профили маршрутизации']];
+			['rules','Правила маршрутизации'],['route_profiles','Профили маршрутизации'],...profiles.tabs];
 		const freshForApply = () => state?.canApply && state.revision === base && Date.now() < fresh && !document.hidden;
 		function invalidate() {
 			epoch++;
@@ -233,22 +237,27 @@ return baseclass.extend({
 			try {
 				const rows = await read(key,ticket);
 				if (ticket !== epoch) return;
-				message.textContent = notice || (key === 'rules' ? 'После создания правила укажите его маршрут в профиле.' :
+				message.textContent = notice || (key === 'dns_profiles' ? 'Проверьте доступность выбранного источника и привяжите профиль в правилах доступа.' :
+					key === 'subscription_schedules' ? 'Расписания существующих подписок. Адреса и фильтры сохранятся без изменений.' :
+					key === 'updates' ? 'Сохранённое расписание не подтверждает запуск обновлений.' :
+					key === 'rules' ? 'После создания правила укажите его маршрут в профиле.' :
 					key === 'route_profiles' ? 'Порядок привязок определяет, куда отправится трафик.' :
 					key === 'acls' ?
 					'Сначала проверяются верхние правила. Прямые исключения обходят VPN и Kill Switch.' :
 					'Для подключения укажите адрес и порт прокси на устройстве. Входящий доступ задаётся в firewall4.');
-				if (api.edit) body.append(button('Добавить',()=>edit(null,rows.length),true));
+				if (api.edit && key !== 'subscription_schedules' && !(key==='updates' && rows.length===5))
+					body.append(button('Добавить',()=>edit(null,rows.length,rows),true));
 				if (!rows.length) body.append(E('p',{},'Записей пока нет.'));
 				rows.forEach((item,index)=>{
 					const actions = E('div',{'class':'minos-tools'});
 					const row = E('article',{},[E('strong',{},text(item.id)),E('p',{},text(describe(item))),actions]);
 					if (api.edit) {
 						const op = (op,index) => review({section,op,id:item.id,...(index == null ? {} : {index})}, item);
-						actions.append(button('Изменить',()=>edit(item,index)));
+						actions.append(button('Изменить',()=>edit(item,index,rows)));
 						if (key === 'acls' && index) actions.append(button('Выше',()=>op('move',index-1)));
 						if (key === 'acls' && index < rows.length-1) actions.append(button('Ниже',()=>op('move',index+1)));
-						actions.append(button('Удалить',()=>op('remove')));
+						if (key !== 'subscription_schedules' && !item.resolver?.doh)
+							actions.append(button('Удалить',()=>op('remove')));
 					}
 					body.append(row);
 				});
@@ -256,14 +265,15 @@ return baseclass.extend({
 				if (epoch === ticket) { body.replaceChildren(); fail(error); }
 			}
 		}
-		async function edit(item,index) {
+		async function edit(item,index,rows) {
 			invalidate();
 			const ticket = epoch;
 			message.textContent = 'Загрузка…';
 			try {
-				const refs = {};
+				const refs = {existing:rows.map(r=>r.id)};
 				const needs = {acls:['profiles','dns'],listeners:['profiles','nodes'],rules:[],
-					route_profiles:['profiles','nodes','rule_ids']};
+					route_profiles:['profiles','nodes','rule_ids'],dns_profiles:['nodes','profiles'],
+					subscription_schedules:['nodes'],updates:['nodes']};
 				for (const key of needs[section])
 					refs[key] = await read(key,ticket);
 				if (ticket !== epoch) return;
@@ -304,7 +314,9 @@ return baseclass.extend({
 				body.replaceChildren();
 				if (old) body.append(E('p',{},text('Сейчас · ' + describe(old))));
 				if (row.value) body.append(E('p',{},text('После применения · ' + describe(row.value))));
-				body.append(E('p',{},section === 'rules' || section === 'route_profiles' ?
+				body.append(E('p',{},section === 'dns_profiles' ? 'Проверьте маршрут DNS и доступность серверов. Ошибка может нарушить разрешение имён.' :
+					section === 'updates' || section === 'subscription_schedules' ? 'Проверьте время, маршрут и разрешение автоматического применения.' :
+					section === 'rules' || section === 'route_profiles' ?
 					'Изменение затронет все связанные профили. Прямой маршрут выводит трафик без VPN.' :
 					section === 'listeners' ?
 					'Прямой прокси работает вне Kill Switch. Проверьте, кому разрешён доступ в firewall4.' :

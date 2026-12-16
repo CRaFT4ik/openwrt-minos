@@ -36,6 +36,7 @@ async function open(t, { width = 1100, missing = '', mode = '' } = {}) {
 		'minos/overview.js': fs.readFileSync(app + 'minos/overview.js', 'utf8'),
 		'minos/access.js': fs.existsSync(app+'minos/access.js') ? fs.readFileSync(app+'minos/access.js','utf8') : '',
 		'minos/routes.js': fs.existsSync(app+'minos/routes.js') ? fs.readFileSync(app+'minos/routes.js','utf8') : '',
+		'minos/profiles.js': fs.existsSync(app+'minos/profiles.js') ? fs.readFileSync(app+'minos/profiles.js','utf8') : '',
 		'rpc.js': "'use strict';'require baseclass';return baseclass.extend({declare(options){return (...args)=>window.rpcCall(options,args)}});"
 	};
 	await p.evaluate(async ({ sources, revision, missing, mode }) => {
@@ -98,6 +99,10 @@ async function accessPanel(t, options) {
 	const p = await open(t,options);
 	await p.evaluate(() => {
 		window.data = {
+			dns_profiles:[{id:'local',resolver:'system',intercept_53:true,block_853:true,
+				fake_dns:false,bootstrap:[],hosts:[],edns_subnet:null}],
+			subscription_schedules:[{id:'eVPN',schedule:{automatic:true,check:true,weekday:'friday',
+				hour:4,minute:0,route:'direct'}}],updates:[],
 			rules:[],rule_ids:[{id:'local'},{id:'media'}],
 			route_profiles:[{id:'main',strategy:'ip_if_non_match',sniffing:'route_only',geoview_ip:true,
 				fake_dns:false,matcher:'hybrid',fallback:{node:'exit'},bindings:[
@@ -128,6 +133,65 @@ async function accessPanel(t, options) {
 	});
 	return [p,p.locator('#minos-access')];
 }
+
+test('profiles-panel DNS selects the three loopback proxies and preserves host records',async t=>{
+	const [p,area] = await accessPanel(t,{width:320});
+	await area.getByText('Профили DNS',{exact:true}).click();
+	await area.getByRole('button',{name:'Изменить'}).click();
+	await area.getByLabel('Источник DNS').selectOption('dnsmasq');
+	await area.getByLabel('Локальные серверы DoH').fill('127.0.0.1:5053, 127.0.0.1:5054, 127.0.0.1:5055');
+	await area.getByLabel('Локальные записи').fill('lab.example 192.0.2.1 2001:db8::1');
+	await area.getByRole('button',{name:'Проверить'}).click();
+	await area.getByRole('checkbox',{name:/Подтверждаю/}).waitFor();
+	assert.deepEqual(await p.evaluate(()=>change.value),{id:'local',
+		resolver:{dnsmasq:{local_doh:['127.0.0.1:5053','127.0.0.1:5054','127.0.0.1:5055']}},
+		intercept_53:true,block_853:true,fake_dns:false,bootstrap:[],edns_subnet:null,
+		hosts:[{domain:'lab.example',addresses:['192.0.2.1','2001:db8::1']}]});
+	assert.match(await area.innerText(),/5055/);
+	assert.ok(await p.evaluate(()=>document.documentElement.scrollWidth<=innerWidth));
+});
+
+test('profiles-panel DoH endpoint cannot be exposed or lost',async t=>{
+	const [p,area] = await accessPanel(t);
+	await p.evaluate(()=>data.dns_profiles[0].resolver={doh:{route:'direct'}});
+	await area.getByText('Профили DNS',{exact:true}).click();
+	await area.getByRole('button',{name:'Изменить'}).click();
+	assert.ok(await area.getByLabel('Источник DNS').isDisabled());
+	assert.equal(await area.locator('input[type=url]').count(),0);
+	await area.getByLabel('FakeDNS',{exact:true}).check();
+	await area.getByRole('button',{name:'Проверить'}).click();
+	await area.getByRole('checkbox',{name:/Подтверждаю/}).waitFor();
+	assert.deepEqual(await p.evaluate(()=>change.value.resolver),{doh:{route:'direct'}});
+});
+
+test('profiles-panel edits a subscription schedule with node download and no URL',async t=>{
+	const [p,area] = await accessPanel(t);
+	await area.getByText('Подписки',{exact:true}).click();
+	assert.equal(await area.getByRole('button',{name:'Добавить'}).count(),0);
+	await area.getByRole('button',{name:'Изменить'}).click();
+	assert.equal(await area.getByLabel('Время на роутере').inputValue(),'04:00');
+	await area.getByLabel('Маршрут загрузки').selectOption({label:'Узел · exit'});
+	await area.getByLabel('Время на роутере').fill('05:30');
+	await area.getByRole('button',{name:'Проверить'}).click();
+	await area.getByRole('checkbox',{name:/Подтверждаю/}).waitFor();
+	assert.deepEqual(await p.evaluate(()=>change.value),{id:'eVPN',schedule:{check:true,automatic:true,
+		weekday:'friday',hour:5,minute:30,route:{node:'exit'}}});
+});
+
+test('profiles-panel can schedule checks without automatic installation',async t=>{
+	const [p,area] = await accessPanel(t);
+	await area.getByText('Обновления',{exact:true}).click();
+	await area.getByRole('button',{name:'Добавить'}).click();
+	await area.getByLabel('Компонент').selectOption('xray');
+	await area.getByLabel('Проверять обновления').check();
+	await area.getByLabel('День недели').selectOption('saturday');
+	await area.getByLabel('Время на роутере').fill('06:00');
+	await area.getByLabel('Маршрут загрузки').selectOption({label:'Напрямую'});
+	await area.getByRole('button',{name:'Проверить',exact:true}).click();
+	await area.getByRole('checkbox',{name:/Подтверждаю/}).waitFor();
+	assert.deepEqual(await p.evaluate(()=>change.value),{id:'xray',schedule:{check:true,automatic:false,
+		weekday:'saturday',hour:6,minute:0,route:'direct'}});
+});
 
 test('routing-panel builds OR alternatives with GeoSite, GeoIP and explicit source constraints',async t=>{
 	const [p,area] = await accessPanel(t,{width:350});
