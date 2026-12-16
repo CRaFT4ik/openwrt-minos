@@ -19,6 +19,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 use std::net::IpAddr;
 
+pub mod acl;
 pub mod dns;
 
 const LOCAL: u32 = 21001;
@@ -202,6 +203,7 @@ fn validate_name(s: &str) -> Result<(), Error> {
 
 #[derive(Debug)]
 pub enum Error {
+    Acl,
     MissingGuard,
     Publication,
     Listener,
@@ -282,7 +284,7 @@ pub struct Plan {
 }
 
 pub fn compile(p: &Policy, observed: &Inventory) -> Result<Plan, Error> {
-    compile_inner(p, observed, None)
+    compile_inner(p, observed, None, None)
 }
 
 pub fn compile_with_capture(
@@ -290,15 +292,31 @@ pub fn compile_with_capture(
     observed: &Inventory,
     capture: &dns::Capture,
 ) -> Result<Plan, Error> {
-    compile_inner(p, observed, Some(capture))
+    compile_inner(p, observed, Some(capture), None)
+}
+
+/// Guard preparation or a single default listener with bypass-only ACLs.
+/// The caller must attest active internal links and L2 visibility under lock.
+pub fn compile_with_acl(
+    p: &Policy,
+    observed: &Inventory,
+    capture: Option<&dns::Capture>,
+    ordered: &acl::Ordered,
+) -> Result<Plan, Error> {
+    compile_inner(p, observed, capture, Some(ordered))
 }
 
 fn compile_inner(
     p: &Policy,
     observed: &Inventory,
     capture: Option<&dns::Capture>,
+    ordered: Option<&acl::Ordered>,
 ) -> Result<Plan, Error> {
     p.validate()?;
+    let rules = match ordered {
+        Some(a) => a.normalize(p)?,
+        None => vec![],
+    };
     if let Some(c) = capture {
         c.validate(p)?;
     }
@@ -344,8 +362,12 @@ fn compile_inner(
     if !existing.is_empty() {
         return Err(Error::Ownership);
     }
+    let nft_batch = batch(p, &observed.nft, capture, &rules);
+    if ordered.is_some() && nft_batch.len() > 1024 * 1024 {
+        return Err(Error::Acl);
+    }
     Ok(Plan {
-        nft_batch: batch(p, &observed.nft, capture),
+        nft_batch,
         undo: rpdb.iter().map(|cmd| inverse(cmd)).collect(),
         rpdb,
     })
@@ -418,7 +440,7 @@ fn commands(p: &Policy) -> Vec<Vec<String>> {
     out
 }
 
-fn batch(p: &Policy, state: &Nft, capture: Option<&dns::Capture>) -> String {
+fn batch(p: &Policy, state: &Nft, capture: Option<&dns::Capture>, rules: &[acl::Match]) -> String {
     let mut s = String::new();
     if matches!(state, Nft::Owned | Nft::OwnedGuarded) {
         s.push_str("delete table inet minos\n");
@@ -491,6 +513,7 @@ fn batch(p: &Policy, state: &Nft, capture: Option<&dns::Capture>) -> String {
             p.trusted
         ));
     }
+    acl::classify(&mut s, p, rules);
     if let Some(c) = capture {
         c.render(&mut s, p);
     }
