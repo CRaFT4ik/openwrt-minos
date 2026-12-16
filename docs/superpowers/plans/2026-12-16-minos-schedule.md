@@ -20,19 +20,19 @@
 
 **Files:** minos-core/src/schedule.rs, minos-core/src/schedule/calendar.rs, minos-core/src/lib.rs, minos-core/tests/schedule.rs, Cargo.lock, minos-core/Cargo.toml.
 
-- [ ] TDD exact daily and weekly boundaries, router MSK-3 Friday 04 and Saturday 06, UTC offsets with fractional hours, DST gap/fold, missing time evidence, invalid calendar input and numeric boundaries.
-- [ ] Implement bounded trusted conversion, latest and next occurrence, stable day identity. Prove using independent reference including ARM64. Commit.
+- [x] TDD exact daily and weekly boundaries, router MSK-3 Friday 04 and Saturday 06, UTC offsets with fractional hours, DST gap/fold, missing time evidence, invalid calendar input and numeric boundaries.
+- [x] Implement bounded trusted conversion, latest and next occurrence, stable day identity. Prove using independent reference including ARM64. Commit.
 
 ### Task 2. Job selection and recovery decisions
 
 **Files:** minos-core/src/schedule/{jobs,state}.rs, minos-core/src/schedule.rs, minos-core/tests/schedule.rs.
 
-- [ ] TDD enablement, disable, changes to private source and revision, selected route, time rollback, late startup, repeated polling, retry budget, stale outcomes and interruption. Test max jobs and multiple matching occurrences. Preserve check-only behavior.
-- [ ] Implement deterministic typed decisions, bounded sanitized status and exact lease. Avoid starvation, automatic retry on uncertain activation or duplicating a job across reboots. Commit.
+- [x] TDD enablement, disable, changes to private source and revision, selected route, time rollback, late startup, repeated polling, retry budget, stale outcomes and interruption. Test max jobs and multiple matching occurrences. Preserve check-only behavior.
+- [x] Implement deterministic typed decisions, bounded sanitized status and exact lease. Avoid starvation, automatic retry on uncertain activation or duplicating a job across reboots. Commit.
 
 ### Task 3. Durable claim and completion
 
 **Files:** README.md, minos-core/src/schedule/storage.rs, minos-core/src/schedule.rs, minos-core/src/store.rs, minos-core/tests/schedule.rs.
 
-- [ ] TDD single writer, crashes before and after each persistence boundary, dangerous files, full disk, stale state, safe interruption and refusal before verified storage. Demonstrate unchanged polls produce no writes.
-- [ ] Implement durable admission integrated with Store and prove staged recovery in isolated ARM OpenWrt. Verify compatibility, bounds, diagnostics and QA. Clarify library versus service status and loopback address in download documentation per prior branch review. Commit. Request whole-branch review.
+- [x] TDD single writer, crashes before and after each persistence boundary, dangerous files, full disk, stale state, safe interruption and refusal before verified storage. Demonstrate unchanged polls produce no writes.
+- [x] Implement durable admission integrated with Store and prove staged recovery in isolated ARM OpenWrt. Verify compatibility, bounds, diagnostics and QA. Clarify library versus service status and loopback address in download documentation per prior branch review. Commit. Request whole-branch review.
