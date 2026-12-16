@@ -482,7 +482,11 @@ impl Supervisor {
     fn launch(&self, c: &Candidate, test: bool, end: Instant) -> Result<Process, Fault> {
         self.unchanged()?;
         let mut cmd = Command::new(format!("/proc/self/fd/{}", self.binary.as_raw_fd()));
-        cmd.env_clear().env("XRAY_LOCATION_ASSET", &self.assets);
+        // A transparent UDP client can alternate direct and protected destinations
+        // on one source socket. Xray 26.11.9 otherwise reuses its first route.
+        cmd.env_clear()
+            .env("XRAY_LOCATION_ASSET", &self.assets)
+            .env("XRAY_CONE_DISABLED", "true");
         cmd.arg("run");
         if test {
             cmd.arg("-test");

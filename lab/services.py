@@ -105,7 +105,9 @@ class Services:
         config = self.tmp / (role + ".json")
         config.write_text(json.dumps(dict(log=dict(loglevel="none"), inbounds=inbounds,
                                           outbounds=outbounds, routing=dict(rules=rules))))
-        return self.launch(role, TOOLS / "xray-dist/xray", "run", "-c", config, stdout=subprocess.DEVNULL)
+        return self.launch(role, "env", "-i", "XRAY_CONE_DISABLED=true",
+                           TOOLS / "xray-dist/xray", "run", "-c", config,
+                           stdout=subprocess.DEVNULL)
 
     def start(self, *, direct_dns=False):
         self.tmp = Path(self.stack.enter_context(tempfile.TemporaryDirectory()))
@@ -136,7 +138,8 @@ class Services:
             protocol = "http" if port in [10802, 17809] else "socks"
             inbound.append(dict(protocol=protocol, listen=LAN, port=port, tag=str(port)))
         stream = dict(sockopt=dict(mark=1 << 26))
-        rules = [dict(type="field", inboundTag=["10801", "10802", "17808", "17809"],
+        rules = [dict(type="field", network="udp", port="18212", outboundTag="deny"),
+                 dict(type="field", inboundTag=["10801", "10802", "17808", "17809"],
                       outboundTag="direct")]
         if allow_direct:
             ports = "18211,53,853" if direct_dns else "18211"
@@ -146,7 +149,8 @@ class Services:
                 vnext=[dict(address="10.9.9.2", port=17400,
                             users=[dict(id=key, encryption="none")])])),
             dict(protocol="freedom", tag="direct", streamSettings=stream,
-                 settings=dict(finalRules=[dict(action="allow")]))
+                 settings=dict(finalRules=[dict(action="allow")])),
+            dict(protocol="blackhole", tag="deny")
         ], rules)
         self.ready(self.core, "router", ACTIVE["transparent_port"])
 

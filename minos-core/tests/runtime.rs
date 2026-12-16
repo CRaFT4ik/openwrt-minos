@@ -185,6 +185,10 @@ fn supervised() {
     drop(udp);
     apply(&mut s, 22101, "ok").unwrap();
     let before = s.ready(true).unwrap();
+    let launch = std::fs::read(format!("/proc/{before}/environ")).unwrap();
+    let mut vars = launch.split(|b| *b == 0).filter(|v| !v.is_empty());
+    assert!(vars.clone().any(|v| v == b"XRAY_CONE_DISABLED=true"));
+    assert!(vars.all(|v| v.starts_with(b"XRAY_LOCATION_ASSET=") || v == b"XRAY_CONE_DISABLED=true"));
     assert!(apply(&mut s, 22103, "ok").is_err());
     assert_eq!(s.ready(true).unwrap(), before);
     assert!(control(10802));

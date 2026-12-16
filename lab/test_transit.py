@@ -119,6 +119,45 @@ class Transit(unittest.TestCase):
         self.assertEqual(len(self.capture.syns), start)
         self.capture.verify_controls("bypass")
 
+    def test_udp_destination_isolation(self):
+        self.capture.verify_controls("bypass")
+        for host, alias in [(WAN, "198.51.100.10"), (WAN6, "2001:db8:4::10")]:
+            prefix = alias + ("/128" if ":" in alias else "/32")
+            self.s.net.run("wan", ["ip", "addr", "add", prefix, "dev", "lo"])
+            self.s.net.run("router", ["ip", "route", "add", prefix, "via", host])
+            direct = (host, 18211)
+            for other in (host, alias):
+                for port in (18210, 18212):  # tunnel echo, explicit deny
+                    target = (other, port)
+                    # Check that a leak to this exact address and port is observable.
+                    with self.s.socket("bypass", other, udp=True) as control:
+                        marker = secrets.token_hex(16).encode()
+                        control.sendto(marker, target)
+                        time.sleep(.05)
+                        self.assertGreater(self.capture.count(marker), 0)
+                    for pair in ((direct, target), (target, direct)):
+                        with self.subTest(pair=pair):
+                            self.check_udp_pair(host, pair, direct)
+        self.capture.verify_controls("bypass")
+
+    def check_udp_pair(self, host, pair, direct):
+        observations = []
+        # Services holds each socket open, so every order starts on a fresh port.
+        sock = self.s.socket("lan", host, udp=True)
+        for destination in pair * 2:
+            token = secrets.token_hex(16).encode()
+            sock.sendto(token, destination)
+            sock.settimeout(.25 if destination[1] == 18212 else 1)
+            try:
+                reply, peer = sock.recvfrom(128)
+                echoed = reply == token and peer[:2] == destination
+            except TimeoutError:
+                echoed = None
+            observations.append((token, echoed))
+        self.assertEqual(
+            [(self.capture.count(token) > 0, echoed) for token, echoed in observations],
+            [(dest == direct, None if dest[1] == 18212 else True) for dest in pair * 2])
+
     def test_dnat_reply(self):
         nft(self.s.net, PUBLISHED)
 
