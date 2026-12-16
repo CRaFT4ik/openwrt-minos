@@ -13,7 +13,7 @@
 - Reuse evidence from this preflight in later commissioning. Keep IO bounded and avoid blocking watchdog or activation.
 
 ### Task 1. Observe the actual OpenWrt network
-- [ ] Verify missing, inconsistent, reordered and stale network observations with focused tests. Cover DSA, dynamic WAN, Docker and bridge semantics without weakening the existing safety checks.
-- [ ] Implement production observer, bounded read RPC, ACL and dashboard including actionable blockers.
-- [ ] Exercise targeted Rust tests and browser and ARM guest. Check permissions and disclosure.
-- [ ] Obtain independent QA and architecture and quality review before merge.
+- [x] Verify missing, inconsistent, reordered and stale network observations with focused tests. Cover DSA, dynamic WAN, Docker and bridge semantics without weakening the existing safety checks.
+- [x] Implement production observer, bounded read RPC, ACL and dashboard including actionable blockers.
+- [x] Exercise targeted Rust tests and browser and ARM guest. Check permissions and disclosure.
+- [x] Obtain independent QA and architecture and quality review before merge.
