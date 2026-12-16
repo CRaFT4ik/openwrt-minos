@@ -1,4 +1,5 @@
 pub mod api;
+pub mod dns;
 pub mod draft;
 pub mod import;
 pub mod model;
