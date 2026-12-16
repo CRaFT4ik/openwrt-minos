@@ -169,6 +169,22 @@ for (const add of [true,false]) test('routing-panel preserves duplicate protocol
 	assert.deepEqual(await p.evaluate(()=>change.value.alternatives[0].protocols),['http',add?'tls':'http']);
 });
 
+test('routing-panel clearly distinguishes IP source from destination in before and after rows',async t=>{
+	const [p,area] = await accessPanel(t);
+	await p.evaluate(()=>data.rules.push({id:'local',alternatives:[{
+		selector:{sources:[{ip:'192.0.2.1'}],ports:[],transport:'both',bridge:null},
+		domains:[],exclude_domains:[],ips:[],protocols:[]
+	}]}));
+	await area.getByText('Правила маршрутизации',{exact:true}).click();
+	await area.getByRole('button',{name:'Изменить'}).click();
+	await area.getByLabel('Источники').fill('');
+	await area.getByLabel('IP назначения').fill('192.0.2.1');
+	await area.getByRole('button',{name:'Проверить'}).click();
+	await area.getByRole('checkbox',{name:/Подтверждаю/}).waitFor();
+	assert.match(await area.getByText(/^Сейчас ·/).innerText(),/Источники — 192\.0\.2\.1/);
+	assert.match(await area.getByText(/^После применения ·/).innerText(),/IP назначения — 192\.0\.2\.1/);
+});
+
 test('routing-panel refuses oversized drafts before RPC and keeps all text',async t=>{
 	const [p,area] = await accessPanel(t);
 	await area.getByText('Правила маршрутизации',{exact:true}).click();
