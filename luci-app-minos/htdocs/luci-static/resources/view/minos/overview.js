@@ -142,6 +142,7 @@ function recoveryPanel() {
 				!Number.isInteger(r.seconds) || r.seconds<0 || r.seconds>60 ||
 				!Number.isInteger(r.attempt) || r.attempt<1 || r.attempt>5 ||
 				(r.state!=='waiting' && r.attempt!==5) ||
+				(r.state==='queued' && r.seconds!==0) ||
 				(r.ticket!==null && (r.state!=='exhausted' || r.seconds!==0 ||
 					typeof r.ticket!=='string' || !/^[0-9a-f]{32}$/.test(r.ticket)))) return reset();
 			const canRetry=r.ticket!==null && await permitted();

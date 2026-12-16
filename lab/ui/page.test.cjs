@@ -207,6 +207,14 @@ test('recovery action rechecks permission and ignores delayed authorization afte
 	assert.equal(await section.isVisible(),false);
 });
 
+test('recovery action rejects an impossible cooldown on a queued attempt',async t=>{
+	const [p,section]=await recoveryPanel(t);
+	await section.locator('button').waitFor();
+	await p.evaluate(()=>Object.assign(outage,{state:'queued',seconds:1,ticket:null}));
+	await poll(p);
+	assert.equal(await section.isVisible(),false);
+});
+
 test('recovery action separates acknowledgement from successful recovery',async t=>{
 	const [p,section]=await recoveryPanel(t);
 	const retry=section.getByRole('button',{name:'Повторить подключение'});
