@@ -49,6 +49,7 @@ def main():
                     self.send_response(503)
                 else:
                     self.send_response(204)
+                self.send_header("Content-Length", "0")
                 self.end_headers()
 
         for port in (22080, 22443):

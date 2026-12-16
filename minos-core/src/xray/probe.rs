@@ -25,16 +25,15 @@ pub(super) struct Probe {
     interval: Duration,
     last: Option<Instant>,
     failures: u8,
+    outcome: HealthState,
 }
 impl Probe {
     pub fn state(&self, now: Instant) -> HealthState {
-        if self.failures > 0 {
-            HealthState::Failed
-        } else if self
+        if self
             .last
             .is_some_and(|t| now.duration_since(t) < self.interval)
         {
-            HealthState::Healthy
+            self.outcome
         } else {
             HealthState::Unknown
         }
@@ -42,6 +41,7 @@ impl Probe {
     pub fn reset(&mut self) {
         self.last = None;
         self.failures = 0;
+        self.outcome = HealthState::Unknown;
     }
     pub fn check(&mut self, url: &str, ca: Option<&Path>, deadline: Instant) -> Result<(), Fault> {
         let retry = self.interval * (1 << self.failures.saturating_sub(1).min(4));
@@ -49,19 +49,32 @@ impl Probe {
             return Err(Fault::Backoff);
         }
         let end = deadline.min(Instant::now() + self.timeout);
-        let result = payload(url, self.port, ca, end);
+        let result = payload(Command::new("/usr/bin/curl"), url, self.port, ca, end);
+        self.record(result);
+        result
+    }
+    fn record(&mut self, result: Result<(), Fault>) {
+        self.outcome = match result {
+            Ok(()) => HealthState::Healthy,
+            Err(Fault::Payload) => HealthState::Failed,
+            Err(_) => HealthState::Unknown,
+        };
         self.last = Some(Instant::now());
         self.failures = if result.is_ok() {
             0
         } else {
             self.failures.saturating_add(1)
         };
-        result
     }
 }
 
-fn payload(url: &str, port: u16, ca: Option<&Path>, end: Instant) -> Result<(), Fault> {
-    let mut cmd = Command::new("/usr/bin/curl");
+fn payload(
+    mut cmd: Command,
+    url: &str,
+    port: u16,
+    ca: Option<&Path>,
+    end: Instant,
+) -> Result<(), Fault> {
     cmd.env_clear();
     cmd.args([
         "-q",
@@ -87,11 +100,13 @@ fn payload(url: &str, port: u16, ca: Option<&Path>, end: Instant) -> Result<(), 
         cmd.arg("--cacert").arg(path);
     }
     let input = format!("url = \"{url}\"\n");
-    let mut proc = Process::launch(cmd, input.as_bytes(), end, true).map_err(|_| Fault::Payload)?;
-    if proc.finish(end).map_err(|_| Fault::Payload)? == b"204" {
-        Ok(())
-    } else {
-        Err(Fault::Payload)
+    // A nonzero exit may be local. Only a completed authenticated HTTP
+    // exchange can provide negative evidence for native eligibility.
+    let mut proc = Process::launch(cmd, input.as_bytes(), end, true).map_err(|_| Fault::Helper)?;
+    match proc.finish(end).map_err(|_| Fault::Helper)?.as_slice() {
+        b"204" => Ok(()),
+        [b'2'..=b'5', b'0'..=b'9', b'0'..=b'9'] => Err(Fault::Payload),
+        _ => Err(Fault::Helper),
     }
 }
 
@@ -143,6 +158,7 @@ impl Plan {
                     interval: Duration::from_secs(h.interval_secs.into()),
                     last: None,
                     failures: 0,
+                    outcome: HealthState::Unknown,
                 },
             );
         }
@@ -196,5 +212,37 @@ impl Plan {
                 .push(json!({"inboundTag":[tag],"outboundTag":out}));
         }
         Ok(Self { probes, url })
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn spawn_error_is_unknown_even_after_failure() {
+        let interval = Duration::from_secs(5);
+        let mut p = Probe {
+            port: 1,
+            timeout: interval,
+            interval,
+            last: None,
+            failures: 0,
+            outcome: HealthState::Unknown,
+        };
+        p.record(Err(Fault::Payload));
+        let t = p.last.unwrap();
+        assert_eq!(p.state(t), HealthState::Failed);
+        assert_eq!(p.state(t + interval), HealthState::Unknown);
+        let result = payload(
+            Command::new("/nonexistent/minos/helper"),
+            "https://origin.test/",
+            1,
+            None,
+            t + interval,
+        );
+        assert_eq!(result, Err(Fault::Helper));
+        p.record(result);
+        assert_eq!(p.state(Instant::now()), HealthState::Unknown);
+        assert_eq!(p.failures, 2);
+        assert_eq!(p.check("", None, t + interval), Err(Fault::Backoff));
     }
 }

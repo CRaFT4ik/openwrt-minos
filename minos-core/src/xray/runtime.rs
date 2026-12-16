@@ -34,6 +34,7 @@ pub enum Fault {
     Engine,
     Timeout,
     Payload,
+    Helper,
     Backoff,
     Rollback,
 }
@@ -277,7 +278,9 @@ fn owns(pid: u32, candidate: &Candidate, end: Instant) -> Result<bool, Fault> {
             remaining(end)?;
             let mut f = line.split_ascii_whitespace();
             let local = f.nth(1).ok_or(Fault::Engine)?;
-            if f.nth(1) != Some(if udp { "07" } else { "0A" }) {
+            let listening = f.nth(1) == Some(if udp { "07" } else { "0A" });
+            // A connected UDP socket still reserves its local address.
+            if !udp && !listening {
                 continue;
             }
             let inode = f.nth(5).ok_or(Fault::Engine)?;
@@ -286,7 +289,7 @@ fn owns(pid: u32, candidate: &Candidate, end: Instant) -> Result<bool, Fault> {
             let owned = fds.contains(Path::new(&format!("socket:[{inode}]")));
             // Socket tables and fd links are not an atomic snapshot. During
             // startup a new listener can appear between the two reads.
-            if expected.contains(&socket) {
+            if listening && expected.contains(&socket) {
                 if !owned || !found.insert(socket) {
                     return Ok(false);
                 }
@@ -445,17 +448,13 @@ impl Supervisor {
         if !guarded() {
             return Err(Fault::Guard);
         }
-        if !synced() {
-            return Err(Fault::Clock);
-        }
+        self.clock(synced())?;
         let test_end = Instant::now() + LOAD;
         self.launch(&c, true, test_end)?.finish(test_end)?;
         if !guarded() {
             return Err(Fault::Guard);
         }
-        if !synced() {
-            return Err(Fault::Clock);
-        }
+        self.clock(synced())?;
         self.unchanged()?;
         if let Some(r) = &mut self.running {
             r.process.terminate()?
@@ -486,25 +485,46 @@ impl Supervisor {
         Ok(())
     }
     fn validate(&mut self, end: Instant, synced: &mut impl FnMut() -> bool) -> Result<(), Fault> {
-        let plan = &mut self.running.as_mut().ok_or(Fault::Engine)?.candidate.plan;
-        for probe in plan.probes.values_mut() {
-            if !synced() {
-                return Err(Fault::Clock);
-            }
-            probe.check(&plan.url, self.ca.as_deref(), end)?;
+        let ids: Vec<_> = self
+            .running
+            .as_ref()
+            .ok_or(Fault::Engine)?
+            .candidate
+            .plan
+            .probes
+            .keys()
+            .cloned()
+            .collect();
+        for id in ids {
+            self.clock(synced())?;
+            let result = self.poll(&id, end);
+            self.clock(synced())?;
+            result?;
         }
         self.ready(synced())?;
         remaining(end)
     }
-    fn live(&mut self, synced: bool) -> Result<&mut Running, Fault> {
-        self.unchanged()?;
-        let r = self.running.as_mut().ok_or(Fault::Engine)?;
-        let status = r.verify(&self.binary, Instant::now() + Duration::from_secs(1));
-        if !synced || !matches!(status, Ok(true)) {
+    fn clock(&mut self, synced: bool) -> Result<(), Fault> {
+        if synced {
+            return Ok(());
+        }
+        if let Some(r) = &mut self.running {
             for p in r.candidate.plan.probes.values_mut() {
                 p.reset()
             }
-            return Err(if !synced { Fault::Clock } else { Fault::Engine });
+        }
+        Err(Fault::Clock)
+    }
+    fn live(&mut self, synced: bool) -> Result<&mut Running, Fault> {
+        self.clock(synced)?;
+        self.unchanged()?;
+        let r = self.running.as_mut().ok_or(Fault::Engine)?;
+        let status = r.verify(&self.binary, Instant::now() + Duration::from_secs(1));
+        if !matches!(status, Ok(true)) {
+            for p in r.candidate.plan.probes.values_mut() {
+                p.reset()
+            }
+            return Err(Fault::Engine);
         }
         Ok(r)
     }
@@ -532,15 +552,17 @@ impl Supervisor {
             .ok_or(Fault::Config)?
             .state(Instant::now()))
     }
-    pub fn check(&mut self, id: &str, synced: bool) -> Result<(), Fault> {
-        let ca = self.ca.clone();
-        let plan = &mut self.live(synced)?.candidate.plan;
-        let result = plan.probes.get_mut(id).ok_or(Fault::Config)?.check(
-            &plan.url,
-            ca.as_deref(),
-            Instant::now() + LIMIT,
-        );
-        self.live(synced)?;
+    fn poll(&mut self, id: &str, end: Instant) -> Result<(), Fault> {
+        let plan = &mut self.running.as_mut().ok_or(Fault::Engine)?.candidate.plan;
+        plan.probes
+            .get_mut(id)
+            .ok_or(Fault::Config)?
+            .check(&plan.url, self.ca.as_deref(), end)
+    }
+    pub fn check(&mut self, id: &str, mut synced: impl FnMut() -> bool) -> Result<(), Fault> {
+        self.live(synced())?;
+        let result = self.poll(id, Instant::now() + LIMIT);
+        self.live(synced())?;
         result
     }
     pub fn stop(&mut self) -> Result<(), Fault> {

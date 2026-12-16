@@ -112,6 +112,10 @@ fn rejects_config_injection_and_overlapping_ports() {
 #[test]
 fn classification() {
     for kill in [true, false] {
+        assert_eq!(
+            select(Class::ClientNode(HealthState::Unknown), kill),
+            Decision::Block
+        );
         assert_eq!(select(Class::Block, kill), Decision::Block);
         assert_eq!(select(Class::Direct, kill), Decision::Direct);
         assert_eq!(
@@ -169,8 +173,10 @@ fn supervised() {
     let busy = TcpListener::bind("127.0.0.1:10800").unwrap();
     assert!(apply(&mut s, 22101, "ok").is_err());
     drop(busy);
-    assert_eq!(apply(&mut untrusted, 22101, "ok"), Err(Fault::Payload));
+    assert_eq!(apply(&mut untrusted, 22101, "ok"), Err(Fault::Helper));
     let udp = UdpSocket::bind("127.0.0.1:10802").unwrap();
+    assert!(apply(&mut s, 22101, "ok").is_err());
+    udp.connect("127.0.0.1:24999").unwrap();
     assert!(apply(&mut s, 22101, "ok").is_err());
     drop(udp);
     let udp = UdpSocket::bind("127.0.0.1:22599").unwrap();
@@ -184,21 +190,40 @@ fn supervised() {
     assert!(!control(10800));
     for (p, path) in [(22102, "ok"), (22101, "redirect"), (22101, "hang")] {
         let start = Instant::now();
-        assert_eq!(apply(&mut s, p, path), Err(Fault::Payload));
+        let expected = if path == "redirect" {
+            Fault::Payload
+        } else {
+            Fault::Helper
+        };
+        assert_eq!(apply(&mut s, p, path), Err(expected));
         assert!(start.elapsed() < Duration::from_secs(6));
         assert!(s.ready(true).is_ok());
         assert!(control(10802));
         assert!(!control(10800));
     }
     let pid = s.ready(true).unwrap();
+    assert_eq!(
+        s.replace(candidate(22101, "ok").unwrap(), || true, || false),
+        Err(Fault::Clock)
+    );
+    assert_eq!(s.state("peer0", true), Ok(HealthState::Unknown));
+    s.check("peer0", || true).unwrap();
     std::thread::sleep(Duration::from_millis(2100));
     assert!(s.ready(true).is_err());
     std::fs::write(std::env::var_os("LAB_FAIL").unwrap(), []).unwrap();
-    assert_eq!(s.check("peer1", true), Err(Fault::Payload));
-    assert_eq!(s.check("peer1", true), Err(Fault::Backoff));
-    s.check("peer0", true).unwrap();
+    assert_eq!(s.check("peer1", || true), Err(Fault::Payload));
+    assert_eq!(s.check("peer1", || true), Err(Fault::Backoff));
+    s.check("peer0", || true).unwrap();
     assert_eq!(s.state("peer0", true), Ok(HealthState::Healthy));
     assert_eq!(s.state("peer1", true), Ok(HealthState::Failed));
+    std::thread::sleep(Duration::from_millis(2100));
+    assert_eq!(s.state("peer1", true), Ok(HealthState::Unknown));
+    let mut clock = [true, false].into_iter();
+    assert_eq!(
+        s.check("peer0", || clock.next().unwrap()),
+        Err(Fault::Clock)
+    );
+    assert_eq!(s.state("peer0", true), Ok(HealthState::Unknown));
     assert!(control(10802));
     assert!(!control(10800));
     assert_eq!(s.state("peer0", false), Err(Fault::Clock));
