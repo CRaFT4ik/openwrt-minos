@@ -13,6 +13,7 @@ const events = rpc.declare({ object: 'minos', method: 'events', reject: true });
 const recovery = rpc.declare({ object:'minos',method:'recovery',reject:true });
 const reconnect = rpc.declare({ object:'minos',method:'reconnect',params:['tab','payload'],reject:true });
 const resolver = rpc.declare({ object:'minos', method:'resolver', reject:true });
+const migration = rpc.declare({ object:'minos', method:'migration', reject:true });
 const site = rpc.declare({ object: 'minos', method: 'site', reject: true });
 const jobs = rpc.declare({ object:'minos', method:'jobs', params:['payload'], reject:true });
 const catalog = rpc.declare({ object:'minos', method:'catalog', params:['payload'], reject:true });
@@ -62,7 +63,7 @@ async function request(method, ...args) {
 	try {
 		// Health checks briefly occupy the controller. Retry only explicit
 		// busy replies on reads, within the original freshness window.
-		const delays = [catalog,status,jobs,site,resolver].includes(method) ? [100, 250, 500] : [];
+		const delays = [catalog,status,jobs,site,resolver,migration].includes(method) ? [100, 250, 500] : [];
 		const end = Date.now() + 5000;
 		for (let i = 0; ; i++) {
 			const remaining = end - Date.now();
@@ -260,6 +261,40 @@ function observation(node,message,list,method,render) {
 		if (!revision) return clear('Нет актуальных данных.');
 		refresh();
 	}};
+}
+
+function migrationPanel() {
+	const message=E('p',{role:'status'}), list=E('ul');
+	const node=E('details',{id:'minos-migration'},[
+		E('summary',{},'Проверка настроек PassWall2'),
+		E('p',{},'Перед переносом сверьте количество записей. Minos только читает сохранённые настройки. Работающие правила Xray ещё не сверены.'),
+		message,list
+	]);
+	const states=new Map([
+		['missing','Конфигурация PassWall2 не найдена.'],
+		['pending','В PassWall2 есть несохранённые изменения. Примените или отмените их в LuCI.'],
+		['invalid','Проверьте формат настроек PassWall2.'],
+		['unavailable','Настройки пока недоступны. Повторим автоматически.'],
+		['unsupported','Часть настроек требует ручной проверки.'],
+		['observed','Сохранённые настройки прочитаны.']
+	]);
+	const fields=[['nodes','Узлы'],['profiles','Профили маршрутизации'],['rules','Правила'],
+		['acls','Правила доступа'],['listeners','Секции локальных прокси (socks)'],['subscriptions','Подписки']];
+	return observation(node,message,list,migration,(r,clear)=>{
+		if (!states.has(r.state) || !['none','source','stale','limit','duplicate','syntax','policy','unknown'].includes(r.reason))
+			throw 'malformed';
+		if (!['observed','unsupported'].includes(r.state))
+			return clear(r.reason==='limit' ? 'Превышен допустимый размер конфигурации.' :
+				r.reason==='duplicate' ? 'Проверьте повторяющиеся записи PassWall2.' : states.get(r.state));
+		if (!Number.isInteger(r.sections) || r.sections<1 || r.sections>4096 ||
+			['mapped','unknown',...fields.map(([key])=>key)].some(k=>!Number.isInteger(r[k]) || r[k]<0 || r[k]>r.sections) ||
+			fields.reduce((n,[k])=>n+r[k],0)>r.sections ||
+			(r.state==='observed' && (r.unknown || r.reason!=='none'))) throw 'malformed';
+		message.textContent=states.get(r.state);
+		list.replaceChildren(E('li',{},'Распознано секций · '+r.mapped+' из '+r.sections),
+			...fields.map(([k,label])=>E('li',{},label+' · '+r[k])),
+			...(r.unknown ? [E('li',{},'Требуют проверки · '+r.unknown)] : []));
+	});
 }
 
 function resolverPanel() {
@@ -497,7 +532,7 @@ return view.extend({
 		const log = journal();
 		const schedules = scheduledFeeds();
 		const outage = recoveryPanel();
-		const network = sitePanel(), dns = resolverPanel();
+		const network = sitePanel(), dns = resolverPanel(), inventory = migrationPanel();
 		const rowTab = tab && Array.from(window.crypto.getRandomValues(new Uint8Array(16)),
 			n => n.toString(16).padStart(2,'0')).join('');
 		const rows = accessPanel.create({
@@ -542,7 +577,7 @@ return view.extend({
 			try {
 				rows.suspend();
 				outage.update(null);
-				schedules.update(null); network.update(null); dns.update(null);
+				schedules.update(null); network.update(null); dns.update(null); inventory.update(null);
 				if (scope === rowTab)
 					panel.update(null,'pending');
 				return await request(submit,scope,JSON.stringify(body));
@@ -560,14 +595,14 @@ return view.extend({
 				panel.update(data);
 				outage.update(data,expires);
 				rows.update(data,expires);
-				schedules.update(data); network.update(data); dns.update(data);
-				expiry = window.setTimeout(() => {panel.update(null); outage.update(null); rows.update(null,0); schedules.update(null); network.update(null); dns.update(null);}, remaining);
+				schedules.update(data); network.update(data); dns.update(data); inventory.update(data);
+				expiry = window.setTimeout(() => {panel.update(null); outage.update(null); rows.update(null,0); schedules.update(null); network.update(null); dns.update(null); inventory.update(null);}, remaining);
 			}
 			else {
 				panel.update(null, error);
 				outage.update(null);
 				rows.update(null,0);
-				schedules.update(null); network.update(null); dns.update(null);
+				schedules.update(null); network.update(null); dns.update(null); inventory.update(null);
 			}
 		}
 		async function refresh() {
@@ -588,6 +623,6 @@ return view.extend({
 		display(initial);
 		poll.add(log.refresh, 3);
 		poll.add(refresh, 3);
-		return [E('link', { rel: 'stylesheet', href: L.resource('minos/overview.css') }), panel.node, outage.node, network.node, dns.node, rows.node, schedules.node, log.node];
+		return [E('link', { rel: 'stylesheet', href: L.resource('minos/overview.css') }), panel.node, outage.node, network.node, dns.node, inventory.node, rows.node, schedules.node, log.node];
 	}
 });

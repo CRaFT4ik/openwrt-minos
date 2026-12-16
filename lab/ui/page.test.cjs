@@ -67,6 +67,7 @@ async function open(t, { width = 1100, missing = '', mode = '', secure = false }
 			if (method === 'jobs') return window.jobsReply(JSON.parse(args[0]));
 			if (method === 'site') return window.siteReply();
 			if (method === 'resolver') return window.resolverReply();
+			if (method === 'migration') return {result:window.inventory};
 			if (method === 'recovery') return window.retryReport?.() || {error:'unavailable'};
 			if (method === 'reconnect') return window.retryWrite(JSON.parse(args[1]));
 			if (window.accessReply && ['catalog','review','submit','cancel'].includes(method))
@@ -250,6 +251,29 @@ test('recovery action separates acknowledgement from successful recovery',async 
 	await p.evaluate(()=>{snapshot.runtime={client_vpn:'vpn',router_vpn:'direct',kill_switch:'active'};});
 	await poll(p);
 	assert.equal(await section.isVisible(),false);
+});
+
+test('migration inventory reads only on demand and drops stale or malformed counts',async t=>{
+	const p=await open(t,{width:320});
+	const section=p.locator('#minos-migration');
+	assert.equal(await p.evaluate(()=>calls.some(c=>c.method==='migration')),false);
+	await p.evaluate(()=>window.inventory={revision:snapshot.revision,state:'observed',reason:'none',
+		sections:7,nodes:1,profiles:1,rules:1,acls:0,listeners:0,subscriptions:0,mapped:7,unknown:0});
+	await section.locator('summary').click({timeout:1500});
+	await section.getByText(/Узлы · 1/).waitFor({timeout:1500});
+	assert.match(await section.innerText(),/Работающие правила Xray ещё не сверены/);
+	assert.ok(await section.evaluate(s=>s.scrollWidth<=s.clientWidth+1));
+	for (const patch of [{nodes:8},{mapped:-1},{revision:'stale'},{reason:'private.invalid'},{unknown:1}]) {
+		await p.evaluate(patch=>{window.good=inventory;window.inventory={...inventory,...patch};},patch);
+		await poll(p);
+		assert.match(await section.innerText(),/Нет актуальных данных/);
+		assert.doesNotMatch(await section.innerText(),/Узлы ·|private.invalid/);
+		await p.evaluate(()=>window.inventory=good);
+	}
+	await p.evaluate(()=>Object.assign(inventory,{state:'pending',reason:'stale'}));
+	await poll(p);
+	assert.match(await section.innerText(),/несохранённые изменения/);
+	assert.doesNotMatch(await section.innerText(),/Узлы ·/);
 });
 
 async function resolverPanel(t) {
