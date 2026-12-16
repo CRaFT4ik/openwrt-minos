@@ -102,7 +102,7 @@ function scheduledFeeds() {
 		['checking','Идёт проверка'],['changed','Есть изменения'],['unchanged','Без изменений'],
 		['activated','Обновление применено'],['review_required','Требуется подтверждение'],
 		['failed','Проверка не удалась'],['backoff','Ожидает повтора'],
-		['abandoned','Проверка прервана'],['conflict','Настройки изменились']
+		['abandoned','Проверка прервана'],['conflict','Конфликт с настройками']
 	]);
 	const message = E('p',{role:'status'});
 	const list = E('ul');

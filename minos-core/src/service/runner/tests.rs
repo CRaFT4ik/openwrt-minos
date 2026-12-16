@@ -49,6 +49,54 @@ impl Provider for Feed {
 }
 const DUE: i64 = 1_800_000_000;
 #[test]
+fn simultaneous_feeds_report_the_queued_slot() {
+    let dir = std::env::temp_dir().join(format!("minos-queued-{}", std::process::id()));
+    let mut store = Store::open_for_test(&dir).unwrap();
+    let mut doc = Document::default();
+    doc.subscriptions.push(Subscription {
+        id: "feed".into(),
+        url: "https://site.invalid/private".into(),
+        hwid: None,
+        user_agent: None,
+        filter_mode: 0,
+        include: vec![],
+        exclude: vec![],
+        schedule: crate::model::Schedule {
+            check: true,
+            automatic: false,
+            weekday: crate::model::Weekday::Daily,
+            hour: 8,
+            minute: 0,
+            route: crate::model::Route::Direct,
+        },
+    });
+    let mut second = doc.subscriptions[0].clone();
+    second.id = "second".into();
+    second.url = "https://other.invalid/private".into();
+    doc.subscriptions.push(second);
+    let rev = store.stage(doc, 0).unwrap();
+    store.confirm(rev).unwrap();
+    let doc = store.load().unwrap();
+    let mut runner = Runner::default();
+    for time in [DUE - 1, DUE, DUE + 1] {
+        let checks = Checks(Box::new(Feed {
+            time,
+            allowed: true,
+            starts: Arc::new(AtomicUsize::new(0)),
+            result: None,
+        }));
+        runner.update(&mut store, &doc, checks).unwrap();
+    }
+    let page = runner.page(&doc, br#"{"offset":0}"#).unwrap();
+    assert_eq!(page.jobs.len(), 2);
+    let queued = page.jobs.iter().find(|r| r.state == State::Idle).unwrap();
+    assert_eq!(queued.next, Some(DUE));
+    assert!(page.jobs.iter().any(|r| r.state == State::Checking));
+    drop(runner);
+    drop(store);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+#[test]
 fn issued_once_and_only_settled_against_the_current_job() {
     let dir = std::env::temp_dir().join(format!("minos-run-{}", std::process::id()));
     let mut store = Store::open_for_test(&dir).unwrap();

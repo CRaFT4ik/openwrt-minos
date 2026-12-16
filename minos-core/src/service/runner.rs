@@ -281,8 +281,8 @@ impl Runner {
             };
             let next = if state == State::Blocked {
                 None
-            } else if status.ready {
-                status.latest.map(|o| o.unix)
+            } else if status.due {
+                status.retry_at.or(status.latest.map(|o| o.unix))
             } else {
                 status.retry_at.or(status.next.map(|o| o.unix))
             };
