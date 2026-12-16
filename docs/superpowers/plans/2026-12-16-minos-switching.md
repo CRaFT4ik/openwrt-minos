@@ -21,19 +21,19 @@
 
 **Files:** minos-core/src/{service,store,transaction}.rs, minos-core/src/{service,transaction}/* and focused tests.
 
-- [ ] Red tests for exact staged vs confirmed authority, evidence invalidation across rollback and commit, pre-commit disarm refusal, rejected activation, uncertain postcommit, crash boundaries and stale drafts. Preserve existing approval checks, private bytes guards and cold recovery.
-- [ ] Refactor Machine to borrow the sole controller Store at each transition. Introduce a bounded activation contract with a pre-confirm preparation step and a post-confirm completion step, disarm only in the latter. Keep explicit rejection, verified result and uncertainty. Use typed lifetime-scoped evidence rather than duplicate Store copies. Commit.
+- [x] Red tests for exact staged vs confirmed authority, evidence invalidation across rollback and commit, pre-commit disarm refusal, rejected activation, uncertain postcommit, crash boundaries and stale drafts. Preserve existing approval checks, private bytes guards and cold recovery.
+- [x] Refactor Machine to borrow the sole controller Store at each transition. Introduce a bounded activation contract with a pre-confirm preparation step and a post-confirm completion step, disarm only in the latter. Keep explicit rejection, verified result and uncertainty. Use typed lifetime-scoped evidence rather than duplicate Store copies. Commit.
 
 ### Task 2. Real machine behind the controller
 
 **Files:** minos-core/src/{transaction,service}/*, minos-core/tests/*, lab/test_transaction.py and lab-only controller harness.
 
-- [ ] Test reviewed changes through the private transport into real kernel rules, both IP families, engine launch, explicit opt-out, opt-in and service rejection including runtime outage. Use real positive and negative traffic controls, not just command exit codes.
-- [ ] Implement the internal production-capable adapter with explicit safety, network observation, policy and readiness inputs. Bound long actions, avoid stale state reports, test resource cleanup, reconcile client timeout without replay. Exercise actual guest. Commit.
+- [x] Test reviewed changes through the private transport into real kernel rules, both IP families, engine launch, explicit opt-out, opt-in and service rejection including runtime outage. Use real positive and negative traffic controls, not just command exit codes.
+- [x] Implement the internal production-capable adapter with explicit safety, network observation, policy and readiness inputs. Bound long actions, avoid stale state reports, test resource cleanup, reconcile client timeout without replay. Exercise actual guest. Commit.
 
 ### Task 3. Recovery integration and evidence
 
 **Files:** minos-core/src/{transaction,service}/*, lab/*, README.md, docs/luci.md.
 
-- [ ] Interrupt at preparation, before and after confirmation, before release and during reconciliation. Verify prior and current selections against actual surviving effects. Require independent rescue until recovery, protect foreign resources, demonstrate status after reboot.
-- [ ] Wire recovery and fresh facts to the guarded adapter. Document prerequisites remaining for deployment. Verify on ARM64 and request independent whole-branch review.
+- [x] Interrupt at preparation, before and after confirmation, before release and during reconciliation. Verify prior and current selections against actual surviving effects. Require independent rescue until recovery, protect foreign resources, demonstrate status after reboot.
+- [x] Wire recovery and fresh facts to the guarded adapter. Document prerequisites remaining for deployment. Verify on ARM64 and request independent whole-branch review.
