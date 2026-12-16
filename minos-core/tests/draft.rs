@@ -218,3 +218,131 @@ fn approval_cannot_supply_a_new_patch_or_rebind_to_a_new_revision() {
         ExpiredEdit
     );
 }
+
+fn approved(active: &Document, row: Value) -> Document {
+    let mut draft = Draft::default();
+    let review = to_value(draft.review(active, &request(json!({"row":row}))).unwrap()).unwrap();
+    assert_eq!(review["changes"], json!({"row":row}));
+    assert_eq!(review["warnings"], json!(["access_change"]));
+    let ack = json!({"version":1,"base_revision":"0","edit_id":review["edit_id"],"acknowledge_access":true});
+    draft.prepare(active, ack.to_string().as_bytes()).unwrap()
+}
+
+#[test]
+fn ordered_access_edits_validate_every_candidate() {
+    let mut active = Document::default();
+    for (id, bind, port) in [("local", "127.0.0.1", 10801), ("wan", "::", 10802)] {
+        let value = json!({"id":id,"enabled":true,"bind":bind,"port":port,"kind":"mixed","route":"direct","authenticated":false});
+        active = approved(
+            &active,
+            json!({"section":"listeners","id":id,"op":"insert","index":1,"value":value}),
+        );
+    }
+    active = approved(
+        &active,
+        json!({"section":"listeners","id":"local","op":"move","index":0}),
+    );
+    assert_eq!(active.listeners[0].port, 10801);
+    assert_eq!(active.listeners[1].port, 10800);
+    assert_eq!(active.listeners[2].port, 10802);
+    active = approved(
+        &active,
+        json!({"section":"listeners","id":"local","op":"remove"}),
+    );
+    assert_eq!(active.listeners[0].port, 10800);
+    let mut acl = json!({"id":"docker","enabled":true,"selector":{"sources":[],"bridge":"br-dkr-lan","ports":[],"transport":"both"},"action":"bypass"});
+    active = approved(
+        &active,
+        json!({"section":"acls","id":"docker","op":"insert","index":0,"value":acl}),
+    );
+    acl["action"] = json!({"protect":{"profile":"main","dns":"local"}});
+    acl["selector"] = json!({"sources":[{"ip":"198.51.100.0/24"},{"ip":"2001:db8::/64"},{"mac":"02:00:00:00:00:01"}],"bridge":null,"ports":[{"start":443,"end":445}],"transport":"udp"});
+    active = approved(
+        &active,
+        json!({"section":"acls","id":"docker","op":"replace","value":acl}),
+    );
+    assert_eq!(to_value(&active.acls[0]).unwrap(), acl);
+    acl["action"]["protect"]["dns"] = json!("missing");
+    let listener = json!({"id":"other","enabled":true,"bind":"0.0.0.0","port":10800,"kind":"mixed","route":"direct","authenticated":false});
+    for row in [
+        json!({"section":"listeners","id":"other","op":"insert","index":0,"value":listener}),
+        json!({"section":"listeners","id":"proxy","op":"replace","value":listener}),
+        json!({"section":"listeners","id":"proxy","op":"remove","index":null}),
+        json!({"section":"listeners","id":"proxy","op":"move","index":2}),
+        json!({"section":"listeners","id":"proxy","op":"remove","value":listener}),
+        json!({"section":"acls","id":"docker","op":"replace","value":acl}),
+        json!({"section":"acls","id":"docker","op":"remove","index":0}),
+        json!({"section":"profiles","id":"main","op":"remove"}),
+    ] {
+        assert!(
+            Draft::default()
+                .review(&active, &request(json!({"row":row})))
+                .is_err(),
+            "{row}"
+        );
+    }
+    let row = json!({"section":"listeners","id":"proxy","op":"remove"});
+    for flag in ["kill_switch", "client_vpn", "router_vpn"] {
+        assert!(Draft::default()
+            .review(&active, &request(json!({"row":row,(flag):true})))
+            .is_err());
+    }
+}
+
+#[test]
+fn row_wire_requires_named_fields_even_for_nested_structures() {
+    let valid = json!({"id":"docker","enabled":true,"selector":{"sources":[],"bridge":"br-dkr-lan","ports":[{"start":443,"end":445}],"transport":"tcp"},"action":"bypass"});
+    for (path, alias) in [
+        ("/selector", json!([[], "br-dkr-lan", [], "tcp"])),
+        ("/selector/ports/0", json!([443, 445])),
+        ("/action", json!({"protect":["main","local"]})),
+        ("/action", json!({"bypass":null})),
+    ] {
+        let mut value = valid.clone();
+        *value.pointer_mut(path).unwrap() = alias;
+        let row = json!({"section":"acls","op":"insert","index":0,"id":"docker","value":value});
+        assert!(
+            matches!(
+                Draft::default().review(&Document::default(), &request(json!({"row":row}))),
+                Err(Malformed)
+            ),
+            "{path}"
+        );
+    }
+}
+
+#[test]
+fn access_limits_and_consent_do_not_expand_boolean_contract() {
+    let d = Document::default();
+    let mut draft = Draft::default();
+    let mut large = request(json!({"kill_switch":false}));
+    large.resize(1025, b' ');
+    let newer = Document {
+        revision: 1,
+        ..Document::default()
+    };
+    assert!(matches!(draft.review(&newer, &large), Err(Malformed)));
+    let row = json!({"section":"listeners","id":"proxy","op":"remove"});
+    let mut padded = request(json!({"row":row}));
+    padded.resize(4096, b' ');
+    let review = to_value(draft.review(&d, &padded).unwrap()).unwrap();
+    let a = json!({"version":1,"edit_id":review["edit_id"],"base_revision":"0","acknowledge_access":false});
+    assert!(matches!(
+        draft.prepare(&d, a.to_string().as_bytes()),
+        Err(AccessRequired)
+    ));
+    padded.push(b' ');
+    assert!(matches!(draft.review(&d, &padded), Err(Malformed)));
+    let review = to_value(
+        draft
+            .review(&d, &request(json!({"kill_switch":false})))
+            .unwrap(),
+    )
+    .unwrap();
+    let mut a = approval(&review);
+    a["acknowledge_access"] = json!(true);
+    assert!(matches!(
+        draft.prepare(&d, a.to_string().as_bytes()),
+        Err(Malformed)
+    ));
+}

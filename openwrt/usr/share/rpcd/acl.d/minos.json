@@ -1,17 +1,18 @@
 {
 	"minos-read": {
-		"description": "Read Minos overview and events",
+		"description": "Read Minos overview, events and access catalog",
 		"read": {
 			"ubus": {
 				"minos": [
 					"status",
-					"events"
+					"events",
+					"catalog"
 				]
 			}
 		}
 	},
 	"minos-edit": {
-		"description": "Review or cancel a Minos overview edit",
+		"description": "Review or cancel a Minos policy edit",
 		"write": {
 			"ubus": {
 				"minos": [
@@ -22,7 +23,7 @@
 		}
 	},
 	"minos-apply": {
-		"description": "Submit an approved Minos overview edit",
+		"description": "Submit an approved Minos policy edit",
 		"write": {
 			"ubus": {
 				"minos": [

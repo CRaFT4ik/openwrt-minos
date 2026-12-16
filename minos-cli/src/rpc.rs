@@ -13,7 +13,7 @@ const MAX_INPUT: usize = 8192;
 
 fn methods() -> Value {
     let edit = json!({"tab":"String","payload":"String"});
-    json!({"status":{},"events":{},"review":edit,"cancel":edit,"submit":edit})
+    json!({"status":{},"events":{},"catalog":{"payload":"String"},"review":edit,"cancel":edit,"submit":edit})
 }
 
 // rpcd supplies the session as reserved metadata. It is never in the
@@ -41,6 +41,18 @@ fn forward(dir: &Path, method: Method, input: &[u8]) -> Result<Reply, Error> {
             return Err(Error::Malformed);
         }
         return service::call(dir, method, None, None, "{}");
+    }
+    if method == Method::Catalog {
+        if request.tab.is_some() {
+            return Err(Error::Malformed);
+        }
+        return service::call(
+            dir,
+            method,
+            None,
+            None,
+            request.payload.as_deref().ok_or(Error::Malformed)?,
+        );
     }
     let editor = request.ubus_rpc_session.as_deref().ok_or(Error::Denied)?;
     let tab = request.tab.as_deref().ok_or(Error::Denied)?;
@@ -91,6 +103,7 @@ pub fn rpcd() -> ExitCode {
             let method = match name.to_str() {
                 Some("status") => Method::Status,
                 Some("events") => Method::Events,
+                Some("catalog") => Method::Catalog,
                 Some("review") => Method::Review,
                 Some("cancel") => Method::Cancel,
                 Some("submit") => Method::Submit,
@@ -159,6 +172,16 @@ mod tests {
             );
             response["result"]["events"].clone()
         };
+        let payload = json!({"section":"listeners","offset":0}).to_string();
+        let reply = forward(
+            &dir,
+            Method::Catalog,
+            json!({"payload":payload,"ubus_rpc_session":editor})
+                .to_string()
+                .as_bytes(),
+        )
+        .unwrap();
+        assert_eq!(json!(reply)["items"][0]["port"], 10800);
         let startup = events();
         assert_eq!(startup.as_array().unwrap().len(), 1);
         assert_eq!(startup[0]["code"], "started");

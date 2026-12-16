@@ -25,6 +25,7 @@ const CAPACITY: usize = 32;
 pub enum Method {
     Status,
     Events,
+    Catalog,
     Review,
     Cancel,
     Submit,
@@ -38,6 +39,7 @@ pub enum Error {
     NoChanges,
     ExpiredEdit,
     DisarmRequired,
+    AccessRequired,
     Unavailable,
     Denied,
     Busy,
@@ -53,6 +55,7 @@ impl From<DraftError> for Error {
             DraftError::NoChanges => NoChanges,
             DraftError::ExpiredEdit => ExpiredEdit,
             DraftError::DisarmRequired => DisarmRequired,
+            DraftError::AccessRequired => AccessRequired,
             DraftError::Unavailable => Error::Unavailable,
         }
     }
@@ -203,6 +206,7 @@ pub enum Reply {
     Events {
         events: Vec<Event>,
     },
+    Catalog(crate::draft::Catalog),
     Review(Review),
     Submitted {
         revision: String,
@@ -394,6 +398,7 @@ impl Controller {
         self.store.check_confirmed().map_err(|_| Uncertain)?;
         let d = self.store.load().map_err(|_| Uncertain)?;
         match method {
+            Method::Catalog => Ok(Reply::Catalog(crate::draft::Catalog::read(&d, payload)?)),
             Method::Status => {
                 let _: Empty = decode(payload)?;
                 let obs = if self.runtime.ready(&d) {

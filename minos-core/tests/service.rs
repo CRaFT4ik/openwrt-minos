@@ -918,3 +918,128 @@ fn status_rechecks_the_durable_authority_after_observation() {
         Err(Error::Uncertain)
     );
 }
+
+fn page(t: &Temp, section: &str, offset: usize) -> Result<Value, Error> {
+    let body = json!({"section":section,"offset":offset});
+    call(&t.0, Method::Catalog, None, None, &body.to_string())
+        .map(|r| serde_json::to_value(r).unwrap())
+}
+#[test]
+fn catalog_and_approved_listener_edits_preserve_private_identity() {
+    let t = Temp::new();
+    let mut d = Document::default();
+    d.listeners[0].auth = Some(Auth {
+        username: "secret-user".into(),
+        password: "secret-password".into(),
+    });
+    for i in 0..25 {
+        d.nodes.push(minos_core::model::Node {
+            id: format!("n{i}"),
+            subscription: None,
+            settings: minos_core::model::NodeSettings::Socks {
+                host: "hidden.example".into(),
+                port: 443,
+                auth: None,
+            },
+        });
+    }
+    let mut store = t.store();
+    store.stage(d, 0).unwrap();
+    store.confirm(1).unwrap();
+    drop(store);
+    let server = t.start(Lab(Prepared::Guarded));
+    assert_eq!(
+        page(&t, "profiles", 0).unwrap()["items"],
+        json!([{"id":"main"}])
+    );
+    assert_eq!(
+        page(&t, "dns", 0).unwrap()["items"],
+        json!([{"id":"local"}])
+    );
+    assert_eq!(
+        page(&t, "nodes", 0).unwrap()["items"]
+            .as_array()
+            .unwrap()
+            .len(),
+        24
+    );
+    assert_eq!(
+        page(&t, "nodes", 24).unwrap(),
+        json!({"section":"nodes","offset":24,"revision":"1","total":25,"items":[{"id":"n24"}]})
+    );
+    assert!(page(&t, "nodes", 26).is_err());
+    assert!(page(&t, "subscriptions", 0).is_err());
+    let mut item = json!({"id":"proxy","enabled":true,"bind":"127.0.0.1","port":10800,"kind":"mixed","route":{"profile":"main"},"authenticated":true});
+    assert_eq!(page(&t, "listeners", 0).unwrap()["items"], json!([item]));
+    let review = |item: &Value| {
+        t.invoke(Method::Review,A,A,json!({"version":1,"base_revision":"1","patch":{"row":{"section":"listeners","id":"proxy","op":"replace","value":item}}}))
+    };
+    assert_eq!(review(&item), Err(Error::NoChanges));
+    item["bind"] = json!("::");
+    item["authenticated"] = json!(false);
+    assert_eq!(review(&item), Err(Error::Malformed));
+    item["authenticated"] = json!(true);
+    item["auth"] = Value::Null;
+    assert_eq!(review(&item), Err(Error::Malformed));
+    item.as_object_mut().unwrap().remove("auth");
+    let ack = |r: Value| json!({"version":1,"base_revision":"1","edit_id":r["edit_id"],"acknowledge_access":true});
+    let mut missing = ack(review(&item).unwrap());
+    missing
+        .as_object_mut()
+        .unwrap()
+        .remove("acknowledge_access");
+    assert_eq!(
+        t.invoke(Method::Submit, A, A, missing),
+        Err(Error::AccessRequired)
+    );
+    let mut extra = ack(review(&item).unwrap());
+    extra["acknowledge_disarm"] = json!(true);
+    assert_eq!(t.invoke(Method::Submit, A, A, extra), Err(Error::Malformed));
+    let r = review(&item).unwrap();
+    assert!(!r.to_string().contains("secret-"));
+    assert_eq!(r["warnings"], json!(["access_change"]));
+    assert_eq!(
+        t.invoke(Method::Submit, A, B, ack(r.clone())),
+        Err(Error::ExpiredEdit)
+    );
+    assert_eq!(
+        t.invoke(Method::Submit, A, A, ack(r)).unwrap()["revision"],
+        "2"
+    );
+    assert_eq!(page(&t, "listeners", 0).unwrap()["items"], json!([item]));
+    assert_eq!(review(&item), Err(Error::Conflict));
+    drop(server);
+    let bytes = fs::read_to_string(t.0.join("data/generation-a")).unwrap();
+    assert!(bytes.contains("secret-user") && bytes.contains("secret-password"));
+}
+
+#[test]
+fn acl_payload_and_page_byte_caps() {
+    let t = Temp::new();
+    let _g = t.start(Lab(Prepared::Guarded));
+    let mut items = Vec::new();
+    for i in 0..6 {
+        let id = format!("acl{i}");
+        let sources = (0..88)
+            .map(|k| json!({"ip":format!("198.51.100.{k}")}))
+            .collect::<Vec<_>>();
+        let item = json!({"id":id,"enabled":true,"selector":{"sources":sources,"bridge":null,"ports":[],"transport":"tcp"},"action":"bypass"});
+        let row = json!({"section":"acls","op":"insert","id":id,"index":i,"value":item});
+        let review = t
+            .invoke(
+                Method::Review,
+                A,
+                A,
+                json!({"version":1,"base_revision":i.to_string(),"patch":{"row":row}}),
+            )
+            .unwrap();
+        assert_eq!(review["changes"]["row"], row);
+        t.invoke(Method::Submit,A,A,json!({"version":1,"base_revision":i.to_string(),"edit_id":review["edit_id"],"acknowledge_access":true})).unwrap();
+        items.push(item);
+    }
+    let p = page(&t, "acls", 0).unwrap();
+    let n = p["items"].as_array().unwrap().len();
+    assert!((1..6).contains(&n));
+    assert_eq!(p["items"], json!(items[..n]));
+    assert_eq!(page(&t, "acls", n).unwrap()["items"][0], items[n]);
+}

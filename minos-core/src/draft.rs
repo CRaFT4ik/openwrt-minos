@@ -1,4 +1,10 @@
 //! Offline, one pending review per authenticated editor. No persistence or activation.
+mod access;
+#[cfg(target_os = "linux")]
+pub use access::Catalog;
+pub(crate) const MAX_EDIT: usize = 4096;
+#[cfg(target_os = "linux")]
+pub(crate) const MAX_REPLY: usize = 8192;
 use crate::model::Document;
 use serde::{
     de::{value::MapAccessDeserializer, DeserializeOwned, MapAccess, Visitor},
@@ -15,6 +21,7 @@ pub enum DraftError {
     NoChanges,
     ExpiredEdit,
     DisarmRequired,
+    AccessRequired,
     Unavailable,
 }
 
@@ -37,7 +44,10 @@ fn object<'de, D: Deserializer<'de>, T: Deserialize<'de>>(d: D) -> Result<T, D::
 }
 
 pub(crate) fn decode<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, DraftError> {
-    if bytes.len() > 1024 {
+    decode_limit(bytes, 1024)
+}
+fn decode_limit<T: DeserializeOwned>(bytes: &[u8], limit: usize) -> Result<T, DraftError> {
+    if bytes.len() > limit {
         return Err(Malformed);
     }
     let mut d = serde_json::Deserializer::from_slice(bytes);
@@ -46,11 +56,11 @@ pub(crate) fn decode<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, DraftError>
     Ok(value)
 }
 
-fn present<'de, D: Deserializer<'de>>(d: D) -> Result<Option<bool>, D::Error> {
-    bool::deserialize(d).map(Some)
+fn present<'de, D: Deserializer<'de>, T: Deserialize<'de>>(d: D) -> Result<Option<T>, D::Error> {
+    T::deserialize(d).map(Some)
 }
 
-#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[derive(Clone, Default, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct Patch {
     #[serde(
@@ -71,6 +81,17 @@ struct Patch {
         skip_serializing_if = "Option::is_none"
     )]
     kill_switch: Option<bool>,
+    #[serde(
+        default,
+        deserialize_with = "access::some_object",
+        skip_serializing_if = "Option::is_none"
+    )]
+    row: Option<Box<access::Row>>,
+}
+impl Patch {
+    fn flags(&self) -> bool {
+        self.client_vpn.is_some() || self.router_vpn.is_some() || self.kill_switch.is_some()
+    }
 }
 
 #[derive(Deserialize)]
@@ -90,6 +111,8 @@ struct Approval {
     edit_id: String,
     #[serde(default, deserialize_with = "present")]
     acknowledge_disarm: Option<bool>,
+    #[serde(default, deserialize_with = "present")]
+    acknowledge_access: Option<bool>,
 }
 
 fn check(version: u8, base: &str, active: &Document) -> Result<(), DraftError> {
@@ -133,10 +156,10 @@ impl Review {
                 .edit_id
                 .bytes()
                 .all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'))
-            && (patch.client_vpn.is_some()
-                || patch.router_vpn.is_some()
-                || patch.kill_switch.is_some())
-            && if disarm {
+            && (patch.flags() != patch.row.is_some())
+            && if let Some(row) = &patch.row {
+                row.valid() && self.warnings == ["access_change"]
+            } else if disarm {
                 self.warnings == ["disarm_kill_switch"]
             } else {
                 self.warnings.is_empty()
@@ -167,15 +190,28 @@ impl Draft {
             version,
             base_revision,
             mut patch,
-        } = decode(bytes)?;
+        } = decode_limit(bytes, MAX_EDIT)?;
+        if patch.row.is_none() && bytes.len() > 1024 {
+            return Err(Malformed);
+        }
         check(version, &base_revision, active)?;
+        if let Some(row) = &patch.row {
+            if patch.flags() {
+                return Err(Malformed);
+            }
+            row.check_wire(bytes)?;
+            row.apply(active)?;
+        }
         patch.client_vpn = patch.client_vpn.filter(|v| *v != active.client_vpn);
         patch.router_vpn = patch.router_vpn.filter(|v| *v != active.router_vpn);
         patch.kill_switch = patch.kill_switch.filter(|v| *v != active.kill_switch);
-        if patch.client_vpn.is_none() && patch.router_vpn.is_none() && patch.kill_switch.is_none() {
+        if !patch.flags() && patch.row.is_none() {
             return Err(NoChanges);
         }
         let mut warnings = Vec::new();
+        if patch.row.is_some() {
+            warnings.push("access_change".into());
+        }
         if patch.kill_switch == Some(false) {
             warnings.push("disarm_kill_switch".into());
         }
@@ -207,6 +243,15 @@ impl Draft {
                 return Err(DisarmRequired);
             }
         } else if approval.acknowledge_disarm.is_some() {
+            return Err(Malformed);
+        }
+        if let Some(row) = changes.row {
+            if approval.acknowledge_access != Some(true) {
+                return Err(AccessRequired);
+            }
+            return row.apply(active);
+        }
+        if approval.acknowledge_access.is_some() {
             return Err(Malformed);
         }
         let mut candidate = active.clone();

@@ -3,6 +3,7 @@
 //! The private directory, socket credentials and rpcd ACLs are the trust
 //! boundary. The digest isolates tabs and does not authenticate peers.
 use super::{now, Controller, Error, Method, Reply, Runtime, Scope, Store};
+use crate::draft::{MAX_EDIT, MAX_REPLY};
 use sha2::{Digest, Sha256};
 use socket2::{Domain, SockAddr, Socket, Type};
 use std::{
@@ -23,7 +24,14 @@ use std::{
 use Error::*;
 
 const RENEW: Duration = Duration::from_secs(4);
-const MAX: usize = 1 + 32 + 1024;
+const MAX: usize = 1 + 32 + MAX_EDIT;
+fn limit(method: Method) -> usize {
+    if method == Method::Review {
+        MAX_EDIT
+    } else {
+        1024
+    }
+}
 const CLIENTS: usize = 16;
 const READ: Duration = Duration::from_secs(1);
 const CALL: Duration = Duration::from_secs(3);
@@ -129,7 +137,7 @@ pub fn call(
     payload: &str,
 ) -> Result<Reply, Error> {
     let end = now()? + CALL;
-    if payload.len() > 1024 {
+    if payload.len() > limit(method) {
         return Err(Malformed);
     }
     let mut packet = Vec::with_capacity(MAX);
@@ -139,8 +147,9 @@ pub fn call(
         Method::Cancel => 2,
         Method::Submit => 3,
         Method::Events => 4,
+        Method::Catalog => 5,
     });
-    if !matches!(method, Method::Status | Method::Events) {
+    if !matches!(method, Method::Status | Method::Events | Method::Catalog) {
         let digest = Sha256::new()
             .chain_update(token(editor)?.as_bytes())
             .chain_update(token(tab)?.as_bytes())
@@ -161,7 +170,7 @@ pub fn call(
     if s.send(&packet)? != packet.len() {
         return Err(Unavailable);
     }
-    let mut buf = [0; 2049];
+    let mut buf = [0; MAX_REPLY + 1];
     loop {
         if now()? >= end {
             return Err(Unavailable);
@@ -214,6 +223,7 @@ fn decode_reply(method: Method, bytes: &[u8]) -> Result<Reply, Error> {
         | (Method::Submit, Reply::Submitted { revision }) => revision
             .parse::<u64>()
             .is_ok_and(|v| v.to_string() == *revision),
+        (Method::Catalog, Reply::Catalog(page)) => page.valid(),
         (Method::Review, Reply::Review(review)) => review.valid(),
         (Method::Cancel, Reply::Cancelled {}) => true,
         (Method::Events, Reply::Events { events }) => events.len() <= super::events::LIMIT,
@@ -237,6 +247,7 @@ impl Job {
     fn parse(stream: Socket, bytes: &[u8], end: Duration) -> Result<Self, Error> {
         let (method, scope, body) = match bytes {
             [0, body @ ..] => (Method::Status, None, body),
+            [5, body @ ..] => (Method::Catalog, None, body),
             [4, body @ ..] => (Method::Events, None, body),
             [id @ 1..=3, rest @ ..] if rest.len() >= 32 => {
                 let method = match id {
@@ -252,7 +263,7 @@ impl Job {
             }
             _ => return Err(Malformed),
         };
-        if body.len() > 1024 {
+        if body.len() > limit(method) {
             return Err(Malformed);
         }
         Ok(Self {
@@ -266,7 +277,7 @@ impl Job {
 }
 fn respond(s: &Socket, result: Result<Reply, Error>) {
     if let Ok(bytes) = serde_json::to_vec(&result) {
-        if bytes.len() <= 2048 {
+        if bytes.len() <= MAX_REPLY {
             let _ = s.send(&bytes);
         }
     }
