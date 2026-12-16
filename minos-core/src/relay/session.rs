@@ -22,6 +22,15 @@ struct Route<T> {
     upstream: Option<(SocketAddr, T)>,
 }
 
+// The control API has no zone ID, so a link-local IPv6 client cannot be bound safely.
+// Canonicalize only for validation. Preserve the actual socket family in all keys.
+fn valid_peer(peer: IpAddr) -> bool {
+    let ip = peer.to_canonical();
+    !ip.is_unspecified()
+        && !ip.is_multicast()
+        && !matches!(ip, IpAddr::V6(v6) if v6.is_unicast_link_local())
+}
+
 pub struct Book<T> {
     max_controls: usize,
     max_flows: usize,
@@ -73,8 +82,7 @@ impl<T> Book<T> {
         now: Instant,
     ) -> Option<Control> {
         self.expire(now);
-        if peer.is_unspecified() || self.idle.is_zero() || self.controls.len() >= self.max_controls
-        {
+        if !valid_peer(peer) || self.idle.is_zero() || self.controls.len() >= self.max_controls {
             return None;
         }
         if requested.ip().is_unspecified() {
@@ -141,7 +149,7 @@ impl<T> Book<T> {
         let Some(route) = self.flows.get_mut(&id) else {
             return false;
         };
-        if route.upstream.is_some() || peer.port() == 0 || peer.ip().is_unspecified() {
+        if route.upstream.is_some() || peer.port() == 0 || !valid_peer(peer.ip()) {
             return false;
         }
         route.upstream = Some((peer, resource));

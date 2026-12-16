@@ -203,3 +203,35 @@ fn quota_cannot_leave_learned_source_open_to_rebinding() {
     assert!(b.reserve(client(3), dest(A), now).is_none());
     assert!(b.reserve(client(2), dest(A), now).is_some());
 }
+
+#[test]
+fn link_local_cannot_cross_zones_but_ipv6_loopback_works() {
+    let mut b = book();
+    let now = Instant::now();
+    let tcp: SocketAddr = "[fe80::1%2]:2000".parse().unwrap();
+    let other: SocketAddr = "[fe80::1%3]:4000".parse().unwrap();
+    let pending = "[::]:0".parse().unwrap();
+    let control = b.open(tcp.ip(), pending, now);
+    assert!(b.reserve(other, dest(V6), now).is_none());
+    assert!(control.is_none());
+    let local: SocketAddr = "[::1]:4000".parse().unwrap();
+    assert!(b.open(local.ip(), pending, now).is_some());
+    assert!(b.reserve(local, dest(V6), now).is_some());
+}
+
+#[test]
+fn invalid_client_ips_cannot_open_controls_even_when_mapped() {
+    let now = Instant::now();
+    for peer in [
+        "::ffff:0.0.0.0",
+        "::ffff:224.0.0.1",
+        "224.0.0.1",
+        "ff02::1",
+        "::",
+        "0.0.0.0",
+    ] {
+        assert!(book()
+            .open(peer.parse().unwrap(), "0.0.0.0:0".parse().unwrap(), now)
+            .is_none());
+    }
+}
