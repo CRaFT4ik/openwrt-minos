@@ -67,7 +67,7 @@ return baseclass.extend({
 		let editable = canEdit === true && [review, prepare, cancel].every(fn => typeof fn === 'function');
 		let latest, base, selected, editId, busy, unavailable, reviewTimer;
 		let canApply = false, revoked = false;
-		let targetRevision, runtime;
+		let targetRevision, runtime, lostReply = false;
 		let generation = 0;
 		let online = false, conflict = false, message = '';
 		const inputs = {}, facts = {}, changes = {};
@@ -163,6 +163,7 @@ return baseclass.extend({
 		}
 
 		function restore() {
+			lostReply = false;
 			base = latest;
 			selected = { ...base.policy };
 			invalidate();
@@ -181,6 +182,11 @@ return baseclass.extend({
 					conflict = true;
 				targetRevision = null;
 			}
+			// A lost submit reply cannot identify the writer. Only reconcile
+			// the saved policy. Runtime facts still come from the status poll.
+			else if (lostReply && !conflict && BigInt(latest.revision) > BigInt(base.revision) &&
+				keys.every(k => latest.policy[k] === selected[k]))
+				restore();
 			else if (!conflict && !Object.keys(patch()).length)
 				restore();
 			else if (latest.revision !== base.revision || keys.some(k => latest.policy[k] !== base.policy[k]))
@@ -225,6 +231,7 @@ return baseclass.extend({
 		for (const k of keys)
 			inputs[k].addEventListener('change', () => {
 				if (!inputs[k].disabled) {
+					lostReply = false;
 					selected[k] = inputs[k].checked;
 					message = '';
 					render();
@@ -286,6 +293,7 @@ return baseclass.extend({
 		confirm.addEventListener('click', submit);
 
 		async function send() {
+			lostReply = false;
 			// Let polls and visibility changes invalidate the current review
 			// while LuCI rechecks all write permissions. Never resume stale consent.
 			if (authorize) {
@@ -321,6 +329,7 @@ return baseclass.extend({
 					runtime = null;
 					canApply = false;
 					if (error === 'uncertain' || error === 'malformed') {
+						lostReply = true;
 						online = false;
 						unavailable = 'uncertain';
 						throw 'uncertain';

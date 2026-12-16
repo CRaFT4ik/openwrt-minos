@@ -173,6 +173,37 @@ for (const error of ['rejected','uncertain','lost']) {
 }
 
 
+for (const result of ['match', 'different', 'edited']) {
+	test('delayed policy after a lost reply — '+result, async t => {
+		const p = await open(t);
+		await p.evaluate(() => { window.submitLost = true; });
+		await box(p,'VPN для роутера').click();
+		await button(p,'Проверить изменения').click();
+		await button(p,'Подтвердить').click();
+		await poll(p,'offline');
+		await poll(p);
+		assert.match(await view(p).innerText(),/Результат применения неизвестен/);
+		if (result === 'edited')
+			await box(p,'Kill Switch').click();
+		await p.evaluate(result => {
+			snapshot.revision = (BigInt(snapshot.revision) + 2n).toString();
+			snapshot.policy.router_vpn = true;
+			snapshot.policy.kill_switch = result === 'match';
+		}, result);
+		await poll(p,'preview');
+		const text = await view(p).innerText();
+		if (result === 'match') {
+			assert.doesNotMatch(text,/Конфликт версий|Результат применения неизвестен|Черновик/);
+			assert.match(text,/Сохранённые настройки/);
+			assert.match(text,/Нет данных/);
+			assert.ok(await button(p,'Проверить изменения').isDisabled());
+		} else {
+			assert.match(text,/Конфликт версий/);
+		}
+		assert.equal(await p.evaluate(() => calls.filter(c => c.method==='submit').length),1);
+	});
+}
+
 test('an older response cannot extend freshness or enable confirmation', async t => {
 	const p = await open(t);
 	await box(p, 'VPN для роутера').click();
