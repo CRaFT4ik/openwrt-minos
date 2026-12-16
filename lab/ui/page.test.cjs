@@ -207,6 +207,28 @@ test('recovery action rechecks permission and ignores delayed authorization afte
 	assert.equal(await section.isVisible(),false);
 });
 
+test('recovery action survives an identical poll during permission check',async t=>{
+	const [p,section]=await recoveryPanel(t);
+	const retry=section.getByRole('button',{name:'Повторить подключение'});
+	await retry.waitFor();
+	await p.evaluate(()=>{
+		const original=rpcCall;
+		window.rpcCall=(o,args)=>{
+			if (o.method==='access' && args[2]==='reconnect') {
+				window.rpcCall=original;
+				return new Promise(resolve=>window.releaseRetry=()=>resolve({access:true}));
+			}
+			return original(o,args);
+		};
+	});
+	await retry.click();
+	await p.waitForFunction(()=>window.releaseRetry!=null);
+	await poll(p);
+	await p.evaluate(()=>releaseRetry());
+	await p.waitForFunction(()=>calls.some(c=>c.method==='reconnect'),null,{timeout:1500});
+	assert.equal(await p.evaluate(()=>calls.filter(c=>c.method==='reconnect').length),1);
+});
+
 test('recovery action rejects an impossible cooldown on a queued attempt',async t=>{
 	const [p,section]=await recoveryPanel(t);
 	await section.locator('button').waitFor();

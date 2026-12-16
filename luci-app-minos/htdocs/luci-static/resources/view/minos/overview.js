@@ -114,12 +114,12 @@ function recoveryPanel() {
 		grant=null;
 	}
 	retry.addEventListener('click',async()=>{
-		const g=grant;
+		const g=grant, deadline=g?.end;
 		if (!g || writing || retry.disabled || document.hidden || Date.now()>=g.end) return;
 		writing=true;
 		retry.disabled=true;
 		try {
-			if (!await permitted() || grant!==g || document.hidden || Date.now()>=g.end) return;
+			if (!await permitted() || grant!==g || document.hidden || Date.now()>=Math.min(deadline,g.end)) return;
 			used=g.ticket;
 			const reply=await request(reconnect,tab,JSON.stringify({revision:g.revision,ticket:g.ticket}));
 			if (grant?.ticket===used)
@@ -154,7 +154,8 @@ function recoveryPanel() {
 				'Автоматические попытки закончились.'+(r.seconds ? ' Повтор будет доступен через '+r.seconds+' с.' : '');
 			detail.textContent=action+(r.direct ? ' Прямой прокси остаётся под контролем Minos.' : '');
 			if (!r.ticket || r.ticket!==used) notice.textContent='';
-			grant=canRetry ? {revision:r.revision,ticket:r.ticket,end} : null;
+			if (canRetry && grant?.revision===r.revision && grant.ticket===r.ticket) grant.end=end;
+			else grant=canRetry ? {revision:r.revision,ticket:r.ticket,end} : null;
 			retry.hidden=!canRetry;
 			retry.disabled=!canRetry || writing || r.ticket===used;
 			node.hidden=false;
