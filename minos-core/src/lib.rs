@@ -4,3 +4,4 @@ pub mod model;
 #[cfg(target_os = "linux")]
 pub mod store;
 pub mod transit;
+pub mod xray;
