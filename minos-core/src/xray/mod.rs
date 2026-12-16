@@ -45,6 +45,8 @@ pub fn compile(
     Ok(config)
 }
 #[cfg(target_os = "linux")]
+mod capability;
+#[cfg(target_os = "linux")]
 mod probe;
 #[cfg(target_os = "linux")]
 pub mod runtime;

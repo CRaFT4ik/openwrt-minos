@@ -31,6 +31,7 @@ use std::{
 #[derive(Debug, Eq, PartialEq, Clone, Copy)]
 pub enum Fault {
     Changed,
+    Uncertified,
     Config,
     Guard,
     Clock,
@@ -413,15 +414,17 @@ impl Running {
 // does not replace signed component verification by the installer.
 #[derive(PartialEq)]
 struct Stamp(u64, u64, u64, i64, i64);
+impl Stamp {
+    fn from_metadata(m: fs::Metadata) -> Result<Self, Fault> {
+        if !m.is_file() {
+            return Err(Fault::Config);
+        }
+        Ok(Self(m.dev(), m.ino(), m.size(), m.ctime(), m.ctime_nsec()))
+    }
+}
 fn stamp(path: &Path) -> Result<Option<Stamp>, Fault> {
     match fs::metadata(path) {
-        Ok(m) if m.is_file() => Ok(Some(Stamp(
-            m.dev(),
-            m.ino(),
-            m.size(),
-            m.ctime(),
-            m.ctime_nsec(),
-        ))),
+        Ok(m) => Stamp::from_metadata(m).map(Some),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
         _ => Err(Fault::Config),
     }
@@ -430,6 +433,9 @@ pub struct Supervisor {
     assets: PathBuf,
     files: Vec<(PathBuf, Option<Stamp>)>,
     binary: File,
+    binary_path: PathBuf,
+    identity: Stamp,
+    certified_udp: bool,
     ca: Option<PathBuf>,
     running: Option<Running>,
 }
@@ -448,7 +454,6 @@ impl Supervisor {
         }
         let mut files = vec![];
         for path in [
-            binary.clone(),
             assets.join("geoip.dat"),
             assets.join("geosite.dat"),
             PathBuf::from("/usr/bin/curl"),
@@ -459,19 +464,46 @@ impl Supervisor {
             let id = stamp(&path)?;
             files.push((path, id));
         }
-        let binary = File::open(binary)?;
-        if !binary.metadata()?.is_file() {
-            return Err(Fault::Config);
-        }
-        Ok(Self {
+        let binary_path = binary;
+        let identity = stamp(&binary_path)?.ok_or(Fault::Engine)?;
+        let binary = File::open(&binary_path)?;
+        let supervisor = Self {
+            binary_path,
+            identity,
+            certified_udp: false,
             assets,
             files,
             binary,
             ca,
             running: None,
-        })
+        };
+        supervisor.unchanged()?;
+        Ok(supervisor)
+    }
+
+    /// Privileged controller only. Supply the SHA-256 from an authenticated
+    /// compatibility manifest or an isolated destination-isolation test.
+    /// Never derive trust from configuration, version or the installed path.
+    /// Hold the installer lock and only replace immutable files by rename.
+    pub fn with_transparent_udp(mut self, certified_sha256: [u8; 32]) -> Result<Self, Fault> {
+        self.unchanged()?;
+        let digest = super::capability::sha256(&self.binary)?;
+        self.unchanged()?;
+        if digest != certified_sha256 {
+            return Err(Fault::Uncertified);
+        }
+        self.certified_udp = true;
+        Ok(self)
     }
     fn unchanged(&self) -> Result<(), Fault> {
+        if stamp(&self.binary_path)
+            .map_err(|_| Fault::Changed)?
+            .as_ref()
+            != Some(&self.identity)
+            || Stamp::from_metadata(self.binary.metadata()?)? != self.identity
+        {
+            return Err(Fault::Changed);
+        }
         for (path, id) in &self.files {
             if stamp(path).map_err(|_| Fault::Changed)? != *id {
                 return Err(Fault::Changed);
@@ -481,6 +513,9 @@ impl Supervisor {
     }
     fn launch(&self, c: &Candidate, test: bool, end: Instant) -> Result<Process, Fault> {
         self.unchanged()?;
+        if !self.certified_udp && c.sockets.iter().any(|socket| socket.udp) {
+            return Err(Fault::Uncertified);
+        }
         let mut cmd = Command::new(format!("/proc/self/fd/{}", self.binary.as_raw_fd()));
         // A transparent UDP client can alternate direct and protected destinations
         // on one source socket. Xray 26.11.9 otherwise reuses its first route.

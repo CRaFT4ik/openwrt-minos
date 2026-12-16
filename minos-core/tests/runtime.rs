@@ -5,6 +5,7 @@ use minos_core::{
     xray::{runtime::*, *},
 };
 use std::{
+    fs,
     net::{TcpListener, UdpSocket},
     path::PathBuf,
     process::Command,
@@ -111,6 +112,24 @@ fn rejects_config_injection_and_overlapping_ports() {
     .is_err());
 }
 #[test]
+fn transparent_requires_certified_binary_even_before_preflight() {
+    let mut s = Supervisor::new("/usr/bin/true".into(), "/tmp".into(), None).unwrap();
+    assert_eq!(
+        s.replace(candidate(22101, "ok").unwrap(), || true, || true),
+        Err(Fault::Uncertified)
+    );
+}
+
+#[test]
+fn rejects_wrong_digest() {
+    let s = Supervisor::new("/usr/bin/true".into(), "/tmp".into(), None).unwrap();
+    assert!(matches!(
+        s.with_transparent_udp([0; 32]),
+        Err(Fault::Uncertified)
+    ));
+}
+
+#[test]
 fn classification() {
     for kill in [true, false] {
         assert_eq!(
@@ -158,8 +177,14 @@ fn supervised() {
     let path = PathBuf::from(std::env::var_os("MINOS_TOOLS").unwrap()).join("xray-dist/xray");
     let ca = PathBuf::from(std::env::var_os("LAB_CA").unwrap());
     let assets = ca.parent().unwrap().to_owned();
-    let mut untrusted = Supervisor::new(path.clone(), assets.clone(), None).unwrap();
-    let mut s = Supervisor::new(path, assets.clone(), Some(ca)).unwrap();
+    let digest: [u8; 32] = fs::read(assets.join("certified.sha256"))
+        .unwrap()
+        .try_into()
+        .unwrap();
+    let installed = assets.join("xray");
+    fs::copy(&path, &installed).unwrap();
+    let fresh = || Supervisor::new(installed.clone(), assets.clone(), Some(ca.clone())).unwrap();
+    let mut s = fresh();
     let apply = |s: &mut Supervisor, port, path: &str| {
         s.replace(candidate(port, path).unwrap(), || true, || true)
     };
@@ -171,6 +196,72 @@ fn supervised() {
         s.replace(candidate(22101, "ok").unwrap(), || true, || false),
         Err(Fault::Clock)
     );
+    assert_eq!(apply(&mut s, 22101, "ok"), Err(Fault::Uncertified));
+    assert!(s.ready(true).is_err());
+    let mut wrong = digest;
+    wrong[31] ^= 1;
+    assert!(matches!(
+        fresh().with_transparent_udp(wrong),
+        Err(Fault::Uncertified)
+    ));
+
+    // Atomic package replacement between opening the executable and certifying it.
+    let swap = || {
+        let other = assets.join("replacement");
+        fs::copy("/usr/bin/true", &other).unwrap();
+        fs::rename(other, &installed).unwrap();
+    };
+    swap();
+    assert!(matches!(
+        s.with_transparent_udp(digest),
+        Err(Fault::Changed)
+    ));
+    assert!(matches!(
+        fresh().with_transparent_udp(digest),
+        Err(Fault::Uncertified)
+    ));
+    fs::copy(&path, &installed).unwrap();
+    let mut s = fresh().with_transparent_udp(digest).unwrap();
+    let mut preflight_done = false;
+    let update = s.replace(
+        candidate(22101, "ok").unwrap(),
+        || {
+            if preflight_done {
+                swap();
+            }
+            preflight_done = true;
+            true
+        },
+        || true,
+    );
+    assert_eq!(update, Err(Fault::Changed));
+    assert!(s.ready(true).is_err());
+    fs::copy(&path, &installed).unwrap();
+    let mut s = fresh().with_transparent_udp(digest).unwrap();
+    apply(&mut s, 22101, "ok").unwrap();
+    let mut checks = 0;
+    let update = s.replace(
+        candidate(22101, "ok").unwrap(),
+        || {
+            checks += 1;
+            if checks == 3 {
+                // New process started. Lose guard and change package before rollback.
+                swap();
+                return false;
+            }
+            true
+        },
+        || true,
+    );
+    assert_eq!(update, Err(Fault::Rollback));
+    assert!(s.ready(true).is_err());
+    assert_eq!(apply(&mut s, 22101, "ok"), Err(Fault::Changed));
+    fs::copy(&path, &installed).unwrap();
+    let mut s = fresh().with_transparent_udp(digest).unwrap();
+    let mut untrusted = Supervisor::new(installed.clone(), assets.clone(), None)
+        .unwrap()
+        .with_transparent_udp(digest)
+        .unwrap();
     let busy = TcpListener::bind("127.0.0.1:10800").unwrap();
     assert!(apply(&mut s, 22101, "ok").is_err());
     drop(busy);

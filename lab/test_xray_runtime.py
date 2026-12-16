@@ -1,6 +1,7 @@
 """Run as root under unshare -n with only lo up, passing the Rust test binary."""
 from contextlib import ExitStack
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import hashlib
 import os
 from pathlib import Path
 import socket
@@ -64,6 +65,9 @@ def main():
                 "inbounds": [{"listen": "127.0.0.1", "port": port, "protocol": "socks"}],
                 "outbounds": [{"protocol": "freedom", "sendThrough": f"127.0.0.{2+n}"}]
             }, port))
+        # Test-only stand-in for the controller's certified digest.
+        engine = Path(os.environ["MINOS_TOOLS"]) / "xray-dist/xray"
+        (tmp/"certified.sha256").write_bytes(hashlib.sha256(engine.read_bytes()).digest())
         subprocess.run([sys.argv[1], "--ignored", "--exact", "supervised"],
                        env=dict(os.environ, LAB_CA=str(cert), LAB_FAIL=str(fail),
                                 HTTPS_PROXY="http://127.0.0.1:29999"), check=True, timeout=40)
