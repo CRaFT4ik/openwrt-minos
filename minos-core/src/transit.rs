@@ -6,8 +6,15 @@
 //! validation there sees a protected iif without the forward packet's mark.
 //! Reject incompatible configurations without modifying system settings.
 //! Treat any other producer of these mark bits (including tc and restores)
-//! as a reservation in both packet and conntrack mark spaces. Unknown ownership or unsupported selectors must fail
-//! inventory collection. The JSON example consumes synthetic snapshots only.
+//! as a reservation in both packet and conntrack mark spaces. Reject unknown
+//! ownership, unsupported selectors and ambiguous WAN publications. Under
+//! the apply lock, verify local WAN addresses and native DNAT mappings
+//! (including zone, ingress, origin restrictions and symmetric return route).
+//! Verify no spoofed sources or conflicting historical translations can
+//! match a publication. Keep the native firewall stable through activation.
+//! The kernel matches both conntrack tuples per packet, so no snapshot of
+//! active connections or race-prone conntrack mutation is required.
+//! The JSON example consumes synthetic snapshots only.
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 use std::net::IpAddr;
@@ -32,12 +39,46 @@ pub struct Source {
     pub address: IpAddr,
 }
 
+#[derive(Clone, Copy, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd)]
+#[serde(rename_all = "lowercase")]
+pub enum Transport {
+    Tcp,
+    Udp,
+}
+
+/// Verified native forwarding for connections without an ingress mark.
+/// Never infer a publication from an arbitrary conntrack DNAT status.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Publication {
+    pub wan: String,
+    pub external: IpAddr,
+    pub port: u16,
+    pub transport: Transport,
+    pub zone: u16,
+    pub dev: String,
+    pub server: IpAddr,
+    pub server_port: u16,
+}
+
+impl Link {
+    fn contains(&self, addr: IpAddr) -> bool {
+        let common = match (self.network, addr) {
+            (IpAddr::V4(a), IpAddr::V4(b)) => (u32::from(a) ^ u32::from(b)).leading_zeros(),
+            (IpAddr::V6(a), IpAddr::V6(b)) => (u128::from(a) ^ u128::from(b)).leading_zeros(),
+            _ => return false,
+        };
+        common >= self.prefix.into()
+    }
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Policy {
     pub transparent_port: Option<u16>,
     pub router_vpn: bool,
     pub wan: Vec<String>,
+    pub published: Vec<Publication>,
     pub sources: Vec<Source>,
     pub bypass: Vec<String>,
     pub internal: Vec<Link>,
@@ -52,6 +93,7 @@ impl Default for Policy {
             transparent_port: None,
             router_vpn: false,
             wan: vec![],
+            published: vec![],
             sources: vec![],
             bypass: vec![],
             internal: vec![],
@@ -118,6 +160,25 @@ impl Policy {
                 return Err(Error::Network);
             }
         }
+        let mut endpoints = BTreeSet::new();
+        for m in &self.published {
+            if !self.wan.contains(&m.wan)
+                || m.external.is_ipv4() != m.server.is_ipv4()
+                || m.port == 0
+                || m.server_port == 0
+                || [m.external, m.server]
+                    .iter()
+                    .any(|a| a.is_unspecified() || a.is_loopback() || a.is_multicast())
+                || self.internal.iter().any(|l| l.contains(m.external))
+                || !self
+                    .internal
+                    .iter()
+                    .any(|l| l.dev == m.dev && l.contains(m.server))
+                || !endpoints.insert((m.zone, m.external, m.transport, m.port))
+            {
+                return Err(Error::Publication);
+            }
+        }
         Ok(())
     }
 }
@@ -137,6 +198,7 @@ fn validate_name(s: &str) -> Result<(), Error> {
 
 #[derive(Debug)]
 pub enum Error {
+    Publication,
     Listener,
     Marks,
     Interface,
@@ -334,6 +396,32 @@ fn batch(p: &Policy, state: &Nft) -> String {
             ));
         }
     }
+    // Existing DNAT replies may predate the WAN mark. Require the exact
+    // published mapping and symmetric WAN path. A hairpin's peer is local
+    // or internal, never routed via the publication's WAN.
+    for m in &p.published {
+        let family = if m.external.is_ipv4() { "ip" } else { "ip6" };
+        let proto = match m.transport {
+            Transport::Tcp => "tcp",
+            Transport::Udp => "udp",
+        };
+        s.push_str(&format!(
+            "add rule inet minos pre iifname \"{}\" {family} saddr {} {proto} sport {} \
+             ct zone {} ct direction reply ct status dnat ct original {family} daddr {} \
+             ct original proto-dst {} ct reply {family} saddr {} ct reply proto-src {} \
+             fib daddr oifname \"{}\" meta mark set meta mark | {:#x}\n",
+            m.dev,
+            m.server,
+            m.server_port,
+            m.zone,
+            m.external,
+            m.port,
+            m.server,
+            m.server_port,
+            m.wan,
+            p.trusted
+        ));
+    }
     if let Some(port) = p.transparent_port {
         transparent(&mut s, p, port);
     }
@@ -379,6 +467,13 @@ fn transparent(s: &mut String, p: &Policy, port: u16) {
     for dev in &p.wan {
         writeln!(s, "add rule inet minos pre iifname \"{dev}\" return").unwrap();
     }
+    // A reply lacking trusted provenance must not become a fresh Xray
+    // request. Leave only ordinary local/internal delivery via the guard.
+    writeln!(
+        s,
+        "add rule inet minos pre ct direction reply ct status dnat return"
+    )
+    .unwrap();
     if p.router_vpn {
         writeln!(
             s,

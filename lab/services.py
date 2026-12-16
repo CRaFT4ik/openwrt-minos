@@ -65,19 +65,24 @@ class Services:
         self.net = topology
         self.stack = ExitStack()
         self.owned = None
+        self.published = []
 
     def launch(self, role, *args, **kwargs):
         proc = subprocess.Popen(["ip", "netns", "exec", self.net.names[role], *args], **kwargs)
         self.stack.callback(stop, proc)
         return proc
 
-    def connect(self, role="lan", host=WAN, port=PORT, udp=False):
+    def socket(self, role, host=WAN, udp=False):
         family = socket.AF_INET6 if ":" in host else socket.AF_INET
         kind = socket.SOCK_DGRAM if udp else socket.SOCK_STREAM
         with ThreadPoolExecutor(1, initializer=_join,
                                 initargs=(self.net.names[role],)) as worker:
             sock = self.stack.enter_context(worker.submit(socket.socket, family, kind).result())
         sock.settimeout(1)
+        return sock
+
+    def connect(self, role="lan", host=WAN, port=PORT, udp=False):
+        sock = self.socket(role, host, udp)
         sock.connect((host, port))
         return sock
 
@@ -92,7 +97,7 @@ class Services:
         raise RuntimeError(f"{role} listener {port} unavailable, status {proc.poll()}")
 
     def configure(self, **overrides):
-        policy = ACTIVE | overrides
+        policy = dict(ACTIVE, published=self.published) | overrides
         compiled = plan(policy, self.owned)
         apply(self.net, compiled)
         if not self.owned:

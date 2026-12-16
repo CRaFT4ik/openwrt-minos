@@ -126,3 +126,41 @@ fn validate_transparent_policy() {
         assert!(compile(&p, &Inventory::default()).is_err());
     }
 }
+
+#[test]
+fn publications_require_unambiguous_endpoints() {
+    use serde_json::json;
+    let valid = json!({
+        "wan": ["wan"],
+        "internal": [{"dev":"docker","network":"192.0.2.4","prefix":30}],
+        "published": [{
+            "wan":"wan","external":"198.51.100.1","port":18444,"transport":"tcp",
+            "zone":0,"dev":"docker","server":"192.0.2.6","server_port":18219
+        }]
+    });
+    let accepted = |policy| {
+        let p: Policy = serde_json::from_value(policy).unwrap();
+        compile(&p, &Inventory::default()).is_ok()
+    };
+    assert!(accepted(valid.clone()));
+    for (field, value) in [
+        ("wan", json!("unknown")),
+        ("external", json!("192.0.2.5")),
+        ("external", json!("2001:db8::1")),
+        ("port", json!(0)),
+        ("dev", json!("lan")),
+        ("server", json!("192.0.2.2")),
+        ("server_port", json!(0)),
+    ] {
+        let mut bad = valid.clone();
+        bad["published"][0][field] = value;
+        assert!(!accepted(bad), "{field}");
+    }
+    let mut ambiguous = valid.clone();
+    ambiguous["published"]
+        .as_array_mut()
+        .unwrap()
+        .push(valid["published"][0].clone());
+    ambiguous["published"][1]["server_port"] = json!(22);
+    assert!(!accepted(ambiguous));
+}

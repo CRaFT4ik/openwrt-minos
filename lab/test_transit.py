@@ -1,10 +1,21 @@
+import errno
 import secrets
+import socket
+import struct
+import time
 import unittest
 
 from lab.net import Topology
 from lab.oracle import Capture
 from lab.services import Services, WAN, WAN6, stop
 from lab.test_guard import nft
+
+PUBLISHED = """table ip published {
+chain pre {
+ type nat hook prerouting priority dstnat;
+ iifname "wan" ip daddr 198.51.100.1 tcp dport 18444 dnat to 192.0.2.6:18210
+}
+}"""
 
 
 class Transit(unittest.TestCase):
@@ -31,12 +42,8 @@ class Transit(unittest.TestCase):
         self.capture.verify_controls("bypass")
 
     def test_dnat_reply(self):
-        nft(self.s.net, """table ip published {
-chain pre {
- type nat hook prerouting priority dstnat;
- iifname "wan" ip daddr 198.51.100.1 tcp dport 18444 dnat to 192.0.2.6:18210
-}
-}""")
+        nft(self.s.net, PUBLISHED)
+
         def published():
             return self.s.connect("wan", "198.51.100.1", 18444)
 
@@ -87,14 +94,47 @@ chain input {
     def unavailable(self, role, host=WAN, udp=False):
         start = len(self.capture.syns)
         token = secrets.token_hex(16).encode()
-        with self.assertRaises((TimeoutError, ConnectionError)):
+        try:
             sock = self.s.connect(role, host, udp=udp)
             sock.settimeout(.18)
             sock.sendall(token)
-            if not sock.recv(128):
-                raise ConnectionError("closed by proxy")
+            self.assertFalse(sock.recv(128))
+        except (ConnectionError, TimeoutError):
+            pass
+        except OSError as err:
+            if err.errno not in (errno.EHOSTUNREACH, errno.EACCES):
+                raise
         self.assertEqual(self.capture.count(token), 0)
         self.assertEqual(len(self.capture.syns), start)
+
+    def test_udp_dnat_and_source_outage(self):
+        nft(self.s.net, PUBLISHED.replace("tcp dport 18444", "udp dport 18445"))
+
+        def published():
+            return self.s.connect("wan", "198.51.100.1", 18445, True)
+
+        old = published()
+        self.s.configure(sources=[dict(dev="lan", address="192.0.2.2")])
+        for stage in ["healthy", "blackhole", "upstream", "core", "disabled"]:
+            if stage == "blackhole":
+                self.s.blackhole()
+            if stage in ("upstream", "core"):
+                stop(getattr(self.s, stage))
+            if stage == "disabled":
+                self.s.configure(transparent_port=None, router_vpn=False)
+            self.exchange(old, True)
+            self.exchange(published(), True)
+            for udp in [False, True]:
+                if stage == "disabled":
+                    self.unavailable("lan", WAN, udp)
+                else:
+                    self.exchange(self.s.connect(udp=udp), True)
+                if stage == "healthy":
+                    self.exchange(self.s.connect("lan", WAN6, udp=udp))
+                else:
+                    self.unavailable("lan", WAN6, udp)
+                    self.unavailable("docker", WAN, udp)
+            self.capture.verify_controls("bypass")
 
     def test_dead_upstream(self):
         self.exchange(self.s.connect())
@@ -164,3 +204,83 @@ chain input {
         self.s.configure()
         self.exchange(old, True)
         self.exchange(self.s.connect("router"))
+
+
+class ExistingPublication(unittest.TestCase):
+    def push_across_activation(self, guard, hairpin=False, mismatch=False):
+        net = self.enterContext(Topology())
+        capture = self.enterContext(Capture(net))
+        capture.verify_controls()
+        service = Services(net)
+        self.addCleanup(service.stack.close)
+        native = PUBLISHED.replace("18210", "18219")
+        if hairpin:
+            native = native.replace('iifname "wan"', 'iifname { "wan", "lan" }')
+        nft(net, native)
+        service.published = [dict(wan="wan", external="198.51.100.1", port=18444,
+                                  transport="tcp", zone=int(mismatch), dev="docker",
+                                  server="192.0.2.6", server_port=18219)]
+        with service.socket("docker") as listener:
+            listener.bind(("192.0.2.6", 18219))
+            listener.listen()
+            listener.settimeout(1)
+            client = service.connect("lan" if hairpin else "wan", "198.51.100.1", 18444)
+            client.setsockopt(socket.IPPROTO_TCP, socket.TCP_QUICKACK, 1)
+            with listener.accept()[0] as server:
+                def push():
+                    token = secrets.token_hex(16).encode()
+                    server.sendall(token)
+                    self.assertEqual(client.recv(128), token)
+                    self.assertEqual(capture.count(token) > 0, not hairpin)
+
+                push()
+                # Wait until even the last WAN ACK has been consumed before
+                # activating. The first subsequent packet must be a server push.
+                server.settimeout(1)
+                for _ in range(100):
+                    info = server.getsockopt(socket.IPPROTO_TCP, socket.TCP_INFO, 28)
+                    if struct.unpack_from("=I", info, 24)[0] == 0:  # tcpi_unacked
+                        break
+                    time.sleep(.01)
+                else:
+                    self.fail("unacknowledged TCP data")
+                net.run("router", ["sysctl", "-qw", "net.ipv4.conf.wan.rp_filter=0"])
+                if hairpin:
+                    # Internal routing should work without any trusted mark.
+                    nft(net, """table inet witness {
+chain pre {
+ type filter hook prerouting priority -149;
+ iifname "docker" meta mark & 0x02000000 != 0 drop
+}
+}""")
+                if guard:
+                    service.configure(transparent_port=None, router_vpn=False)
+                else:
+                    service.start()
+                if mismatch:
+                    token = secrets.token_hex(16).encode()
+                    server.sendall(token)
+                    with self.assertRaises(TimeoutError):
+                        client.recv(128)
+                    self.assertEqual(capture.count(token), 0)
+                    capture.verify_controls("bypass")
+                    return
+                push()
+                client.sendall(b"request")
+                self.assertEqual(server.recv(128), b"request")
+                push()
+
+    def test_guard_push(self):
+        self.push_across_activation(True)
+
+    def test_transparent_push(self):
+        self.push_across_activation(False)
+
+    def test_hairpin_not_trusted(self):
+        self.push_across_activation(True, hairpin=True)
+
+    def test_wrong_zone_transparent(self):
+        self.push_across_activation(False, mismatch=True)
+
+    def test_wrong_zone_blocked(self):
+        self.push_across_activation(True, mismatch=True)
