@@ -13,7 +13,7 @@
 - Avoid additional state replicas. Preserve directory modes and ensure unavailable, malformed and stale state still fail closed.
 
 ### Task 1. Include private persistent state in native archives
-- [ ] Prove the omission via a failing package assertion. Include only persistent state in a native package-owned keep file.
-- [ ] Test real signed install and upgrade and exercise native sysupgrade list, backup and isolated restore. Verify nested modes, contents and service behavior.
-- [ ] Add concise user guidance on what is included and limits of a running snapshot.
-- [ ] Independent QA and architecture and quality review before merge.
+- [x] Prove the omission via a failing package assertion. Include only persistent state in a native package-owned keep file.
+- [x] Test real signed install and upgrade and exercise native sysupgrade list, backup and isolated restore. Verify nested modes, contents and service behavior.
+- [x] Add concise user guidance on what is included and limits of a running snapshot.
+- [x] Independent QA and architecture and quality review before merge.
