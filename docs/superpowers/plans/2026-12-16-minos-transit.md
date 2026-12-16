@@ -1,6 +1,6 @@
 # Minos transit isolation Implementation Plan
 
-> **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
+> **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [x]`) syntax for tracking.
 
 **Goal:** Prove continuous protected-client isolation with working WAN SSH, explicit proxies and native firewall authority in an isolated Linux network.
 
@@ -34,11 +34,11 @@
 
 **Interfaces:** lab.net.Topology as context manager with run(role: str, argv: list[str], timeout: float = 5) returning CompletedProcess. lab.oracle.Capture with count(token: bytes) -> int. Roles lan, docker, bypass, router, wan, tunnel. Use unique namespace names and documentation ranges with dual stack. No route to the host network.
 
-- [ ] Write test_positive_control requiring count(token) > 0 for direct TCP/UDP v4/v6, test_silent_capture_rejected requiring a raised error without a control, test_cleanup_on_error checking namespace disappearance after forced failure.
-- [ ] Run python3 -m unittest lab.test_oracle -v in WSL as root and verify the missing oracle fails.
-- [ ] Implement links and an AF_PACKET capture on WAN with startup confirmation. Verify each direct positive control before applying constraints. Track unique markers and TCP SYN tuples. Reject a dead capture, drops or timeout. Remove only objects owned by this invocation, including on exceptions.
-- [ ] Repeat tests twice and concurrently with different namespace IDs. Expect all checks pass and no remaining processes or namespaces owned by the runs.
-- [ ] Commit lab files. Hand off to an independent tester and then to a reviewer.
+- [x] Write test_positive_control requiring count(token) > 0 for direct TCP/UDP v4/v6, test_silent_capture_rejected requiring a raised error without a control, test_cleanup_on_error checking namespace disappearance after forced failure.
+- [x] Run python3 -m unittest lab.test_oracle -v in WSL as root and verify the missing oracle fails.
+- [x] Implement links and an AF_PACKET capture on WAN with startup confirmation. Verify each direct positive control before applying constraints. Track unique markers and TCP SYN tuples. Reject a dead capture, drops or timeout. Remove only objects owned by this invocation, including on exceptions.
+- [x] Repeat tests twice and concurrently with different namespace IDs. Expect all checks pass and no remaining processes or namespaces owned by the runs.
+- [x] Commit lab files. Hand off to an independent tester and then to a reviewer.
 
 ### Task 2. Transit guard and policy routing
 
@@ -46,11 +46,11 @@
 
 **Interfaces:** minos_core::transit::compile(policy: &Policy, observed: &Inventory) -> Result<Plan, Error>. Plan exposes nft_batch: String and ordered owned RPDB argv vectors. Test driver takes synthetic JSON on stdin and returns JSON, without invoking system commands.
 
-- [ ] Write Rust cases invalid_interface, overlapping_marks, foreign_rule_conflict, unrelated_bits_preserved. Assert invalid input yields Err without output. Add test_unknown_ingress to lab/test_guard.py, requiring zero external markers on a new bridge before classification, including after clearing nft inside the lab.
-- [ ] Run cargo test --workspace and python3 -m unittest lab.test_guard -v. Confirm missing implementation fails.
-- [ ] Implement deterministic typed policy compilation and lab driver. Inventory must cover both IP families, tables, selectors and priority collisions. Separate local traffic and transit. Install RPDB guard before enabling redirects. Allow only explicit paths, keep control of known internal routes without default fallback. Validate nft -c then load in one transaction. Reject ambiguous ownership.
-- [ ] Test absence of listener, missing TPROXY route, concurrent fw4-like table replacement, global nft flush in lab only, and replay with existing owned rules. Require zero unauthorized packets and no change to sentinel foreign routes and rules.
-- [ ] Commit Rust and laboratory changes. Run independent tests and both review gates.
+- [x] Write Rust cases invalid_interface, overlapping_marks, foreign_rule_conflict, unrelated_bits_preserved. Assert invalid input yields Err without output. Add test_unknown_ingress to lab/test_guard.py, requiring zero external markers on a new bridge before classification, including after clearing nft inside the lab.
+- [x] Run cargo test --workspace and python3 -m unittest lab.test_guard -v. Confirm missing implementation fails.
+- [x] Implement deterministic typed policy compilation and lab driver. Inventory must cover both IP families, tables, selectors and priority collisions. Separate local traffic and transit. Install RPDB guard before enabling redirects. Allow only explicit paths, keep control of known internal routes without default fallback. Validate nft -c then load in one transaction. Reject ambiguous ownership.
+- [x] Test absence of listener, missing TPROXY route, concurrent fw4-like table replacement, global nft flush in lab only, and replay with existing owned rules. Require zero unauthorized packets and no change to sentinel foreign routes and rules.
+- [x] Commit Rust and laboratory changes. Run independent tests and both review gates.
 
 ### Task 3. Endpoint exceptions and failure matrix
 
@@ -58,11 +58,11 @@
 
 **Interfaces:** lab.services.Services(topology) owns local SSH, Xray, fake upstream, DNAT fixture and control sockets. Reuse Capture and compile.
 
-- [ ] Write test_ssh_survives, test_dnat_reply, test_direct_revoked, test_explicit_proxy_only, test_dead_upstream and test_core_exit. Assert new and existing authenticated WAN SSH and published services work during kernel process failure. Assert direct ACL bypass remains usable. Check existing flows across policy changes.
-- [ ] Run python3 -m unittest lab.test_transit -v. Confirm the guard alone cannot provide the requested positive results.
-- [ ] Add transparent TCP/UDP and router output selection, source exceptions, local delivery and reply classification. Use real Xray with synthetic local upstreams. Explicit local combined 10800 and 10801 must accept SOCKS5 and HTTP CONNECT. Test HTTP 10802 and custom ports, access denied by native INPUT, and zero direct traffic to identical external ports.
-- [ ] Run cargo test --workspace and python3 -m unittest discover -s lab -v with both healthy and failed upstreams. Check captured traffic, response payloads, authenticated sessions, cleanup and positive controls.
-- [ ] Commit and gate. Port this matrix to bootable OpenWrt before release.
+- [x] Write test_ssh_survives, test_dnat_reply, test_direct_revoked, test_explicit_proxy_only, test_dead_upstream and test_core_exit. Assert new and existing authenticated WAN SSH and published services work during kernel process failure. Assert direct ACL bypass remains usable. Check existing flows across policy changes.
+- [x] Run python3 -m unittest lab.test_transit -v. Confirm the guard alone cannot provide the requested positive results.
+- [x] Add transparent TCP/UDP and router output selection, source exceptions, local delivery and reply classification. Use real Xray with synthetic local upstreams. Explicit local combined 10800 and 10801 must accept SOCKS5 and HTTP CONNECT. Test HTTP 10802 and custom ports, access denied by native INPUT, and zero direct traffic to identical external ports.
+- [x] Run cargo test --workspace and python3 -m unittest discover -s lab -v with both healthy and failed upstreams. Check captured traffic, response payloads, authenticated sessions, cleanup and positive controls.
+- [x] Commit and gate. Port this matrix to bootable OpenWrt before release.
 
 ### Task 4. Optional Kill Switch
 
@@ -70,11 +70,11 @@
 
 **Interfaces:** Policy.kill_switch: bool defaults true on first protected setup. Produce explicit owned transition actions from validated actual inventory, preserving VPN when protection is disabled. User choice must propagate to the model, CLI and LuCI as an independent checkbox.
 
-- [ ] Write test_switch_round_trip and test_disabled_does_not_override_fw4. Assert true to false to true with an active VPN, then Xray death in each state. Verify authenticated WAN SSH and explicit proxies. Absence of protection must not create allow rules. Simulate failed apply and retain previous policy.
-- [ ] Run cargo test --workspace and python3 -m unittest lab.test_transit -v. Confirm missing transitions fail.
-- [ ] Implement ordered reconciliation of verified owned rules. Enable barriers before interception, remove only owned prohibitions after explicit disable, keep required TPROXY paths. An unknown inventory cannot authorize removing anything. For failure with protection disabled allow controller to restore native routing, keeping independent explicit denies. Later controller, routing model and UI tasks must persist, display, and fault-test both states, including dead upstream and upgrades.
-- [ ] Run both suites and repeat transition under packet probes with marked and unmarked traffic. Confirm no unintended direct window after re-enabling, no bypass of system firewall and no disruption of unrelated routes.
-- [ ] Commit, independent QA and architecture/quality review before use.
+- [x] Write test_switch_round_trip and test_disabled_does_not_override_fw4. Assert true to false to true with an active VPN, then Xray death in each state. Verify authenticated WAN SSH and explicit proxies. Absence of protection must not create allow rules. Simulate failed apply and retain previous policy.
+- [x] Run cargo test --workspace and python3 -m unittest lab.test_transit -v. Confirm missing transitions fail.
+- [x] Implement ordered reconciliation of verified owned rules. Enable barriers before interception, remove only owned prohibitions after explicit disable, keep required TPROXY paths. An unknown inventory cannot authorize removing anything. For failure with protection disabled allow controller to restore native routing, keeping independent explicit denies. Later controller, routing model and UI tasks must persist, display, and fault-test both states, including dead upstream and upgrades.
+- [x] Run both suites and repeat transition under packet probes with marked and unmarked traffic. Confirm no unintended direct window after re-enabling, no bypass of system firewall and no disruption of unrelated routes.
+- [x] Commit, independent QA and architecture/quality review before use.
 
 ## Remaining subsystem sequence
 
