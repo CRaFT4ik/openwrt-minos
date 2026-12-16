@@ -88,3 +88,17 @@ cargo test --locked --test xray --test runtime --no-run
 sudo env MINOS_TOOLS="$MINOS_TOOLS" unshare -n sh -ec 'ip link set lo up && exec setpriv --reuid="$2" --regid="$3" --init-groups --inh-caps=+net_raw --ambient-caps=+net_raw "$1" --ignored --test-threads=1' lab "$XRAY_TEST" "$(id -u)" "$(id -g)"
 sudo env MINOS_TOOLS="$MINOS_TOOLS" unshare -n sh -ec 'ip link set lo up && exec setpriv --reuid="$2" --regid="$3" --init-groups --inh-caps=+net_raw --ambient-caps=+net_raw python3 -B lab/test_xray_runtime.py "$1"' lab "$RUNTIME_TEST" "$(id -u)" "$(id -g)"
 ```
+
+## Панель LuCI
+
+[План панели](docs/superpowers/plans/2026-12-16-minos-ui.md) и [модуль интерфейса](luci-app-minos/htdocs/luci-static/resources/minos/overview.js). Три независимых флажка управляют клиентами, собственным трафиком роутера и Kill Switch. Снятие защиты требует отдельного подтверждения риска. Возврат настроек из хранилища и фактическое состояние сети отображаются раздельно.
+
+Контейнер страницы должен подключить `minos/overview.css`, загрузить `minos.overview`, создать экземпляр через `create({ canEdit, review, prepare, cancel })` и передавать `update({ revision, policy, runtime })` для подтверждённой версии. Ревизия передаётся строкой. Черновики принадлежат конкретному редактору и не хранятся в браузерном хранилище. Сервер обязан проверять права на каждый запрос. Неверное или отсутствующее состояние не означает, что защита работает.
+
+Вызов `Draft::prepare` возвращает кандидата. Обработчик страницы `prepare` должен завершаться с новой ревизией только после применения и подтверждения транзакции. Изменения в процессе применения нельзя публиковать как подтверждённые версии. Нужны привязка сеансов, отмена и истечение срока правок, подключение rpcd, меню LuCI и системная служба.
+
+Для локальной проверки нужны Node.js, playwright-core и Chromium. Задайте `CHROMIUM_PATH` при использовании установленного браузера. Каталог `MINOS_LUCI_CSS` содержит `luci.js` и четыре файла тем Bootstrap с именами `bootstrap-{light,dark}-{cascade,mobile}.css`. Скрипт выполняет проверки без доступа к роутеру.
+
+```sh
+node --test lab/ui/overview.test.cjs
+```
