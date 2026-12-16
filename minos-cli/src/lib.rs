@@ -1,0 +1,58 @@
+//! OpenWrt process boundaries. No command line or environment overrides.
+#![cfg(target_os = "linux")]
+mod rpc;
+use minos_core::{
+    service::{Error, Runtime, Server},
+    store::Store,
+};
+pub use rpc::rpcd;
+use std::{
+    fs,
+    os::unix::fs::DirBuilderExt,
+    path::Path,
+    process::ExitCode,
+    sync::atomic::{AtomicBool, Ordering},
+};
+
+const RUNTIME: &str = "/tmp/minos-control";
+static STOP: AtomicBool = AtomicBool::new(false);
+extern "C" fn stop(_: libc::c_int) {
+    STOP.store(true, Ordering::Release)
+}
+
+fn supervise(runtime: impl Runtime) -> Result<(), Error> {
+    // SAFETY: stop only stores a lock-free atomic flag. No handler touches
+    // the Store, launches further work or attempts a runtime transition.
+    unsafe {
+        let mut action: libc::sigaction = std::mem::zeroed();
+        action.sa_sigaction = stop as *const () as libc::sighandler_t;
+        if libc::sigemptyset(&mut action.sa_mask) != 0
+            || [libc::SIGTERM, libc::SIGINT]
+                .iter()
+                .any(|sig| libc::sigaction(*sig, &action, std::ptr::null_mut()) != 0)
+        {
+            return Err(Error::Unavailable);
+        }
+    }
+    let store = Store::open(Path::new("/etc/minos")).map_err(|_| Error::Unavailable)?;
+    bind(Path::new(RUNTIME), store, runtime)?.run(&STOP)
+}
+
+fn bind(dir: &Path, store: Store, runtime: impl Runtime) -> Result<Server, Error> {
+    match fs::DirBuilder::new().mode(0o700).create(dir) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+        Err(_) => return Err(Error::Unavailable),
+    }
+    Server::bind(dir, store, runtime)
+}
+
+/// The adapter is fixed by the binary at build time. SIGTERM drains the
+/// current transaction. Stopping this process never changes routing policy.
+pub fn daemon(runtime: impl Runtime) -> ExitCode {
+    if std::env::args_os().nth(1).is_none() && supervise(runtime).is_ok() {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
+    }
+}

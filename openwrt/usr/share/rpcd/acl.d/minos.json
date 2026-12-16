@@ -1,0 +1,33 @@
+{
+	"minos-read": {
+		"description": "Read Minos overview",
+		"read": {
+			"ubus": {
+				"minos": [
+					"status"
+				]
+			}
+		}
+	},
+	"minos-edit": {
+		"description": "Review or cancel a Minos overview edit",
+		"write": {
+			"ubus": {
+				"minos": [
+					"review",
+					"cancel"
+				]
+			}
+		}
+	},
+	"minos-apply": {
+		"description": "Submit an approved Minos overview edit",
+		"write": {
+			"ubus": {
+				"minos": [
+					"submit"
+				]
+			}
+		}
+	}
+}
