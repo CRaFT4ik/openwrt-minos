@@ -30,6 +30,78 @@ pub struct Refresh<'a> {
     changes: Changes,
     automatic: bool,
 }
+#[cfg(target_os = "linux")]
+pub(crate) struct Offer {
+    index: usize,
+    original: [u8; 32],
+    candidate: Document,
+    changes: Changes,
+}
+#[cfg(target_os = "linux")]
+pub(crate) struct Report {
+    pub result: crate::schedule::Outcome,
+    pub offer: Option<Box<Offer>>,
+}
+#[cfg(target_os = "linux")]
+impl From<crate::schedule::Outcome> for Report {
+    fn from(result: crate::schedule::Outcome) -> Self {
+        Self {
+            result,
+            offer: None,
+        }
+    }
+}
+#[cfg(target_os = "linux")]
+impl Offer {
+    pub(crate) fn bind(self, source: &Document, index: usize) -> Result<Refresh<'_>, Error> {
+        if self.index != index
+            || !source
+                .subscriptions
+                .get(index)
+                .is_some_and(|s| s.schedule.automatic && s.schedule.check)
+            || crate::service::source(source).ok() != Some(self.original)
+        {
+            return Err(Error::Conflict);
+        }
+        Ok(Refresh {
+            source,
+            candidate: self.candidate,
+            automatic: true,
+            changes: self.changes,
+        })
+    }
+}
+#[cfg(all(target_os = "linux", feature = "isolated-rescue"))]
+impl Refresh<'_> {
+    pub(super) fn report(self, index: usize) -> Report {
+        use crate::schedule::Outcome;
+        if !self.changes.changed() {
+            return Outcome::NoChange.into();
+        }
+        if !self.automatic {
+            return Outcome::Changes.into();
+        }
+        if !self.approved(Approval::Automatic {
+            source_verified: true,
+            accepted_insecure: &[],
+        }) {
+            return Outcome::ReviewRequired.into();
+        }
+        let Ok(original) = crate::service::source(self.source) else {
+            return Outcome::Conflict.into();
+        };
+        Report {
+            result: Outcome::Changes,
+            offer: Some(Box::new(Offer {
+                index,
+                original,
+                candidate: self.candidate,
+                changes: self.changes,
+            })),
+        }
+    }
+}
+
 impl fmt::Debug for Refresh<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         self.changes.fmt(f)

@@ -542,6 +542,8 @@ fn explicit_feed_subset() {
     assert!(supported(&doc));
     let feed = &mut doc.subscriptions[0];
     assert!(feed::eligible(feed));
+    feed.schedule.automatic = true;
+    assert!(feed::eligible(feed));
     feed.hwid = Some("private".into());
     assert!(!feed::eligible(feed));
     feed.hwid = None;

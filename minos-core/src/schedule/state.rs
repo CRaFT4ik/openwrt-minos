@@ -20,6 +20,7 @@ pub enum Outcome {
     Changes,
     NoChange,
     Conflict,
+    ReviewRequired,
     Transient,
     Permanent,
 }
@@ -39,6 +40,8 @@ pub enum Phase {
     Changes,
     NoChange,
     Conflict,
+    Activated,
+    ReviewRequired,
     Backoff,
     Exhausted,
     Failed,
@@ -232,6 +235,10 @@ impl Book {
 #[serde(deny_unknown_fields)]
 struct Active {
     pending: Pending,
+    /// Present only on the controller's authenticated subscription path.
+    /// The original exact revision and snapshot remain in Book until settled.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    promotion: Option<(u64, Key)>,
     key: Key,
     #[serde(skip)]
     epoch: u64,
@@ -257,6 +264,9 @@ pub struct Scheduler {
 impl Scheduler {
     pub fn generation(&self) -> u64 {
         self.generation
+    }
+    fn promoting(&self) -> bool {
+        self.active.as_ref().is_some_and(|a| a.promotion.is_some())
     }
     pub fn pending(&self) -> Option<Pending> {
         Some(self.active.as_ref()?.pending)
@@ -295,6 +305,9 @@ impl Scheduler {
         self.validate(jobs, calendar, tick)?;
         let now = tick.clock.unix;
         let projected = self.projection(jobs, now);
+        if self.promoting() {
+            return Err(Error::Denied);
+        }
         if self.active.is_some() {
             // An intermediate disable or removal must survive a later
             // restoration of the original job while work is pending.
@@ -340,6 +353,7 @@ impl Scheduler {
         row.claim(latest, now);
         self.cursor = Some(key);
         self.active = Some(Active {
+            promotion: None,
             pending: Pending {
                 generation: self.generation,
                 revision: jobs.revision,
@@ -438,6 +452,12 @@ impl Scheduler {
     ) -> Result<(), Error> {
         self.authorize(jobs, calendar, tick, claim)?;
         let key = self.active.as_ref().ok_or(Error::Stale)?.key;
+        if self.promoting()
+            || outcome == Outcome::ReviewRequired
+                && !(claim.automatic && matches!(claim.target, Target::Subscription(_)))
+        {
+            return Err(Error::Denied);
+        }
         let row = &self.book.rows[&key];
         if row.phase == Phase::Activating && outcome != Outcome::Success {
             return Err(Error::Denied);
@@ -445,6 +465,7 @@ impl Scheduler {
         let (phase, retry_at) = match outcome {
             Outcome::Success => (Phase::Succeeded, None),
             Outcome::Changes => (Phase::Changes, None),
+            Outcome::ReviewRequired => (Phase::ReviewRequired, None),
             Outcome::NoChange => (Phase::NoChange, None),
             Outcome::Conflict => (Phase::Conflict, None),
             Outcome::Permanent => (Phase::Failed, None),
@@ -486,6 +507,9 @@ impl Scheduler {
     ) -> Result<(), Error> {
         self.validate(jobs, calendar, tick)?;
         let active = self.active.as_ref().ok_or(Error::Stale)?;
+        if self.promoting() {
+            return Err(Error::Denied);
+        }
         if expected_generation != active.pending.generation {
             return Err(Error::Stale);
         }

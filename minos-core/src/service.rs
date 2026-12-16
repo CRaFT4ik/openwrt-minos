@@ -373,6 +373,7 @@ impl Controller {
         revision: u64,
         digest: [u8; 32],
         deadline: Duration,
+        recheck: impl Fn(&Self) -> Result<(), Error>,
     ) -> Result<(), Error> {
         let candidate = self.staged(digest)?;
         let start = now().map_err(|_| Uncertain)?;
@@ -380,12 +381,14 @@ impl Controller {
         let phase = Preparation::new(&self.store, confirmed, &candidate, digest, end);
         let authority = phase.authority();
         phase.check()?;
+        recheck(self)?;
         let prepared = if now().map_err(|_| Uncertain)? < deadline {
             self.runtime.prepare(phase)
         } else {
             Prepared::Rejected
         };
         authority.check()?;
+        recheck(self)?;
         let committed = match prepared {
             Prepared::Uncertain => return Err(Uncertain),
             Prepared::Guarded => true,
@@ -479,7 +482,11 @@ impl Controller {
                         d.kill_switch && (!d.subscriptions.is_empty() || self.runner.tracking())
                     })
                     .and_then(|_| self.runtime.feed_checks());
-                self.runner.observe(&mut self.store, &d, grant);
+                if let Some(promotion) = self.runner.observe(&mut self.store, &d, grant) {
+                    self.promote(&d, promotion)?;
+                    // The original observation may no longer be current.
+                    return Err(Busy);
+                }
                 Ok(Reply::Status {
                     revision: d.revision.to_string(),
                     policy: Policy {
@@ -509,6 +516,15 @@ impl Controller {
                 Ok(Reply::Review(review))
             }
             Method::Submit => {
+                if self
+                    .store
+                    .schedule()
+                    .map_err(|_| Error::Unavailable)?
+                    .pending()
+                    .is_some_and(|p| p.activating)
+                {
+                    return Err(Busy);
+                }
                 let id = scope.ok_or(Denied)?;
                 if self
                     .edits
@@ -551,7 +567,7 @@ impl Controller {
                 // The selected generation is changing. Never retain another
                 // editor's source material across activation or rollback.
                 self.edits.retain(|_, entry| !entry.draft.has_private());
-                self.activate(&d, edit.source, revision, digest, deadline)?;
+                self.activate(&d, edit.source, revision, digest, deadline, |_| Ok(()))?;
                 Ok(Reply::Submitted {
                     revision: revision.to_string(),
                 })

@@ -209,7 +209,7 @@ pub(super) fn admitted(d: &Document, authorized: bool) -> bool {
     if !authorized
         || !d.kill_switch
         || d.validate().is_err()
-        || node.subscription.is_some()
+        || (node.subscription.is_some() && crate::model::generated_revision(&node.id).is_none())
         || v.host.0 != SERVER.ip().to_string()
         || v.port != SERVER.port()
         || v.sni.0 != "lab.invalid"

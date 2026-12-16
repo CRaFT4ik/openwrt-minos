@@ -39,12 +39,12 @@ impl Provider for Feed {
         _index: usize,
         _next: Option<u64>,
         cancel: Receiver<()>,
-    ) -> Option<Outcome> {
+    ) -> Option<Report> {
         self.starts.fetch_add(1, Ordering::Relaxed);
         if self.result.is_none() {
             let _ = cancel.blocking_recv();
         }
-        self.result
+        self.result.map(Report::from)
     }
 }
 const DUE: i64 = 1_800_000_000;
@@ -195,7 +195,7 @@ fn complete_parse_and_private_proposal_distinguish_results() {
     });
     let wire=b"vless://12345678-1234-1234-1234-123456789abc@198.51.100.2:8443?security=reality&type=tcp&encryption=none&flow=xtls-rprx-vision&sni=lab.invalid&fp=chrome&pbk=hSDwCYkwp1R0i33ctD73Wg2_Og0mOBr066SpjqqbTmo&sid=01af";
     let check = |doc: &Document, body: &[u8]| {
-        crate::subscription::compare(doc, 0, body, Some(doc.revision + 1))
+        crate::subscription::compare(doc, 0, body, Some(doc.revision + 1)).result
     };
     assert_eq!(check(&doc, wire), Outcome::Changes);
     assert_eq!(
@@ -218,3 +218,6 @@ fn complete_parse_and_private_proposal_distinguish_results() {
         Err(crate::download::Error::Redirect)
     );
 }
+
+#[cfg(feature = "isolated-rescue")]
+mod automatic;

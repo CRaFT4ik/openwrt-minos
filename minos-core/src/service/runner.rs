@@ -27,6 +27,8 @@ enum State {
     Blocked,
     Checking,
     Changed,
+    Activated,
+    ReviewRequired,
     Unchanged,
     Failed,
     Backoff,
@@ -118,6 +120,7 @@ use crate::{
         Calendar, Durable, Error as Failure, Jobs, Outcome, Permit, Phase, Recovery, Target, Tick,
     },
     store::Store,
+    subscription::{Offer, Report},
 };
 use std::thread::{Builder, JoinHandle};
 use tokio::sync::oneshot::{self, Receiver, Sender};
@@ -135,16 +138,22 @@ pub(crate) trait Provider: Send + 'static {
         index: usize,
         next: Option<u64>,
         cancel: Receiver<()>,
-    ) -> Option<Outcome>;
+    ) -> Option<Report>;
+}
+
+pub(super) struct Promotion {
+    active: Active,
+    offer: Box<Offer>,
+    provider: Box<dyn Provider>,
 }
 
 struct Active {
     permit: Permit,
-    worker: Option<JoinHandle<Option<Outcome>>>,
+    worker: Option<JoinHandle<Option<Report>>>,
     cancel: Option<Sender<()>>,
 }
 impl Active {
-    fn join(&mut self) -> Option<Outcome> {
+    fn join(&mut self) -> Option<Report> {
         self.worker.take()?.join().ok().flatten()
     }
 }
@@ -165,15 +174,24 @@ impl Runner {
         self.sample = None;
         self.active = None;
     }
-    pub(super) fn observe(&mut self, store: &mut Store, doc: &Document, checks: Option<Checks>) {
+    pub(super) fn observe(
+        &mut self,
+        store: &mut Store,
+        doc: &Document,
+        checks: Option<Checks>,
+    ) -> Option<Promotion> {
         let Some(checks) = checks.filter(|_| !self.stopped) else {
             self.pause();
-            return;
+            return None;
         };
-        if let Err(failure) = self.update(store, doc, checks) {
-            self.pause();
-            // Do not reopen an ambiguous journal and repeat a grant.
-            self.stopped = !matches!(failure, Failure::Clock | Failure::Zone);
+        match self.update(store, doc, checks) {
+            Ok(promotion) => promotion,
+            Err(failure) => {
+                self.pause();
+                // Do not reopen an ambiguous journal and repeat a grant.
+                self.stopped = !matches!(failure, Failure::Clock | Failure::Zone);
+                None
+            }
         }
     }
     fn update(
@@ -181,7 +199,7 @@ impl Runner {
         store: &mut Store,
         doc: &Document,
         Checks(provider): Checks,
-    ) -> Result<(), Failure> {
+    ) -> Result<Option<Promotion>, Failure> {
         let (calendar, tick) = provider.sample().ok_or(Failure::Clock)?;
         if self.durable.is_none() {
             self.durable = Some(store.schedule()?);
@@ -197,24 +215,45 @@ impl Runner {
             if !valid {
                 self.active = None;
             } else if active.worker.as_ref().is_some_and(|h| h.is_finished()) {
-                if let Some(outcome) = active.join() {
-                    durable.complete(store, &jobs, &calendar, tick, &active.permit, outcome)?;
+                if let Some(report) = active.join() {
+                    if let Some(offer) = report.offer {
+                        if !active.permit.automatic() {
+                            return Err(Failure::Denied);
+                        }
+                        let active = self.active.take().ok_or(Failure::Stale)?;
+                        self.sample = None;
+                        return Ok(Some(Promotion {
+                            active,
+                            provider,
+                            offer,
+                        }));
+                    }
+                    durable.complete(
+                        store,
+                        &jobs,
+                        &calendar,
+                        tick,
+                        &active.permit,
+                        report.result,
+                    )?;
                 }
                 self.active = None;
             }
         }
         if self.active.is_none() {
             if let Some(pending) = durable.pending() {
-                // No activation permission in this controller. An interruption
-                // consumes the check but cannot resolve an activation record.
-                durable.recover(
-                    store,
-                    &jobs,
-                    &calendar,
-                    tick,
-                    pending.generation,
-                    Recovery::AbandonCheck,
-                )?;
+                if pending.activating {
+                    durable.settle(store, &jobs, &calendar, tick)?;
+                } else {
+                    durable.recover(
+                        store,
+                        &jobs,
+                        &calendar,
+                        tick,
+                        pending.generation,
+                        Recovery::AbandonCheck,
+                    )?;
+                }
             }
         }
         let permit = durable.poll(store, &jobs, &calendar, tick)?;
@@ -231,6 +270,8 @@ impl Runner {
                     Phase::Checking => State::Checking,
                     Phase::Backoff => State::Backoff,
                     Phase::Changes => State::Changed,
+                    Phase::Activated => State::Activated,
+                    Phase::ReviewRequired => State::ReviewRequired,
                     Phase::NoChange => State::Unchanged,
                     Phase::Conflict => State::Conflict,
                     Phase::Abandoned => State::Abandoned,
@@ -273,6 +314,99 @@ impl Runner {
             });
         }
         self.sample = Some((doc.revision, now().map_err(|_| Failure::Clock)?, rows));
+        Ok(None)
+    }
+}
+
+impl super::Controller {
+    /// Consume a paired, authenticated worker result on the single writer.
+    /// No public editor or transport can submit this internal proposal.
+    pub(super) fn promote(&mut self, doc: &Document, promotion: Promotion) -> Result<(), Error> {
+        use crate::subscription::{Approval, Error as RefreshError};
+        let Promotion {
+            active,
+            provider,
+            offer,
+        } = promotion;
+        let permit = &active.permit;
+        let jobs = Jobs::new(doc).map_err(|_| Error::Uncertain)?;
+        let Target::Subscription(index) =
+            permit.target_in(&jobs).map_err(|_| Error::Unavailable)?
+        else {
+            return Err(Error::Unavailable);
+        };
+        let feed = &doc.subscriptions[index];
+        let refresh = offer.bind(doc, index).map_err(|_| Error::Unavailable)?;
+        if !doc.kill_switch || !provider.eligible(feed) || !self.runtime.ready(doc) {
+            return Err(Error::Unavailable);
+        }
+        let supported = self.runtime.supports(doc, refresh.candidate());
+        let durable = self.runner.durable.as_mut().ok_or(Error::Uncertain)?;
+        let (calendar, tick) = provider.sample().ok_or(Error::Unavailable)?;
+        durable
+            .authorize(&self.store, &jobs, &calendar, tick, permit)
+            .map_err(|_| Error::Unavailable)?;
+        if !supported {
+            durable
+                .complete(
+                    &mut self.store,
+                    &jobs,
+                    &calendar,
+                    tick,
+                    permit,
+                    Outcome::ReviewRequired,
+                )
+                .map_err(|_| Error::Uncertain)?;
+            return Ok(());
+        }
+        let prior = super::source(doc)?;
+        let digest = super::source(refresh.candidate())?;
+        let target = Jobs::new(refresh.candidate()).map_err(|_| Error::Unavailable)?;
+        let end = now()? + super::OBSERVATION;
+        durable
+            .promote(&mut self.store, &jobs, &calendar, tick, permit, &target)
+            .map_err(|_| Error::Uncertain)?;
+        durable
+            .authorize(&self.store, &jobs, &calendar, tick, permit)
+            .map_err(|_| Error::Uncertain)?;
+        let revision = refresh
+            .stage_checked(
+                &mut self.store,
+                Approval::Automatic {
+                    source_verified: true,
+                    accepted_insecure: &[],
+                },
+                |candidate| self.runtime.supports(doc, candidate),
+                || {
+                    now().is_ok_and(|at| at < end)
+                        && provider.sample().is_some_and(|(cal, new)| {
+                            durable.recheck_clock(&jobs, &cal, new, permit).is_ok()
+                        })
+                },
+            )
+            .map_err(|e| match e {
+                RefreshError::Storage => Error::Uncertain,
+                _ => Error::Unavailable,
+            })?
+            .ok_or(Error::Uncertain)?;
+        self.edits.clear();
+        let decision = self.activate(doc, prior, revision, digest, end, |controller| {
+            let (calendar, tick) = provider.sample().ok_or(Error::Uncertain)?;
+            controller
+                .runner
+                .durable
+                .as_ref()
+                .ok_or(Error::Uncertain)?
+                .recheck(&controller.store, &jobs, &calendar, tick, permit)
+                .map_err(|_| Error::Uncertain)
+        });
+        // The persisted intent is settled only by the next fresh, fully
+        // verified observation. This covers either side of a power loss.
+        match decision {
+            Ok(()) => self.history.record(super::Code::Applied),
+            Err(Error::Rejected) => self.history.record(super::Code::Rejected),
+            Err(_) => return Err(Error::Uncertain),
+        }
         Ok(())
     }
 }

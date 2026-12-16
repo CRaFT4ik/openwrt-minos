@@ -41,27 +41,23 @@ pub use refresh::Approval;
 pub(crate) use refresh::Approval;
 pub use refresh::{preview, Changes, Refresh};
 
-/// Worker-only proposal. The controller supplies the actual next unissued
-/// revision. Neither the candidate nor a staging capability leaves this call.
+#[cfg(target_os = "linux")]
+pub(crate) use refresh::{Offer, Report};
+
+/// Only complete, authenticated feed responses enter this comparison.
+/// A proposal carries no capability to stage or approve a revision.
 #[cfg(all(target_os = "linux", feature = "isolated-rescue"))]
 pub(crate) fn compare(
     source: &crate::model::Document,
     index: usize,
     body: &[u8],
     next: Option<u64>,
-) -> crate::schedule::Outcome {
+) -> Report {
     use crate::schedule::Outcome;
     let feed = &source.subscriptions[index];
     match refresh::reconcile(source, &feed.id, body, next) {
-        Ok(proposal) => {
-            let changes = proposal.changes();
-            if changes.added + changes.updated + changes.removed > 0 {
-                Outcome::Changes
-            } else {
-                Outcome::NoChange
-            }
-        }
-        Err(_) if parse(feed, body).is_err() => Outcome::Permanent,
-        Err(_) => Outcome::Conflict,
+        Ok(proposal) => proposal.report(index),
+        Err(_) if parse(feed, body).is_err() => Outcome::Permanent.into(),
+        Err(_) => Outcome::Conflict.into(),
     }
 }

@@ -51,7 +51,11 @@ impl Artifact<'_> {
         self.request.source
     }
     #[cfg(feature = "isolated-rescue")]
-    pub(crate) fn feed_outcome(&self, index: usize, next: Option<u64>) -> crate::schedule::Outcome {
+    pub(crate) fn feed_outcome(
+        &self,
+        index: usize,
+        next: Option<u64>,
+    ) -> crate::subscription::Report {
         crate::subscription::compare(self.request.source, index, &self.body, next)
     }
     pub(crate) fn geo_bytes(&self) -> &[u8] {

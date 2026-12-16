@@ -153,7 +153,7 @@ impl Scheduler {
             if !row.valid() {
                 return false;
             }
-            minimum += 2 * u64::from(row.attempts);
+            minimum += 2 * u64::from(row.attempts) + u64::from(row.phase == Phase::Activated);
             if matches!(row.phase, Phase::Checking | Phase::Activating) {
                 if !self.active.as_ref().is_some_and(|a| {
                     a.key == *key && a.pending.activating == (row.phase == Phase::Activating)
@@ -169,6 +169,14 @@ impl Scheduler {
             let p = active.pending;
             // All settled attempts necessarily predate the pending one.
             minimum += if p.activating { 2 } else { 1 };
+            if active.promotion.is_some_and(|(revision, hash)| {
+                !p.activating
+                    || p.revision != b.revision
+                    || revision <= b.revision
+                    || hash == b.snapshot
+            }) {
+                return false;
+            }
             if self.cursor != Some(active.key)
                 || p.generation < minimum
                 || p.generation > self.generation
@@ -204,6 +212,9 @@ impl Scheduler {
                     jobs.rows.get(key).is_none_or(|job| {
                         r.config != job.config
                             || (r.phase != Phase::Idle && (!job.schedule.check || job.blocked))
+                            || (matches!(r.phase, Phase::Activated | Phase::ReviewRequired)
+                                && !(job.schedule.automatic
+                                    && matches!(job.target, Target::Subscription(_))))
                             || (r.phase == Phase::Activating
                                 && (!job.schedule.automatic
                                     || matches!(
@@ -349,6 +360,12 @@ impl Durable {
         {
             return Err(Error::Stale);
         }
+        self.checkpoint(store)
+    }
+    fn checkpoint(&self, store: &Store) -> Result<()> {
+        if !Arc::ptr_eq(&self.lock, store.schedule_lock()) {
+            return Err(Error::Stale);
+        }
         let (bytes, initialized) = checkpoint(store)?;
         if bytes.as_deref().map(fingerprint) != self.checksum || self.initialized != initialized {
             return Err(Error::Stale);
@@ -417,6 +434,100 @@ impl Durable {
     /// Persist the ambiguous phase before external activation. The
     /// controller must bind independent evidence to pending() and the
     /// original job, then revalidate before releasing any side effect.
+    pub(crate) fn promote(
+        &mut self,
+        store: &mut Store,
+        jobs: &Jobs<'_>,
+        calendar: &Calendar,
+        tick: Tick,
+        permit: &Permit,
+        candidate: &Jobs<'_>,
+    ) -> Result<()> {
+        self.change(store, jobs, |s| {
+            let Target::Subscription(_) = permit.target_in(jobs)? else {
+                return Err(Error::Denied);
+            };
+            s.begin_activation(jobs, calendar, tick, &permit.0)?;
+            let active = s.active.as_mut().ok_or(Error::Stale)?;
+            let job = jobs.rows.get(&active.key).ok_or(Error::Stale)?;
+            if job.blocked
+                || candidate.revision <= jobs.revision
+                || candidate
+                    .rows
+                    .get(&active.key)
+                    .is_none_or(|j| j.config != job.config)
+            {
+                return Err(Error::Denied);
+            }
+            active.promotion = Some((candidate.revision, candidate.snapshot));
+            Ok(())
+        })
+    }
+
+    /// During Store staging the selected slot is pending. The controller
+    /// checks that slot separately through its activation authority.
+    pub(crate) fn recheck(
+        &self,
+        store: &Store,
+        jobs: &Jobs<'_>,
+        calendar: &Calendar,
+        tick: Tick,
+        permit: &Permit,
+    ) -> Result<()> {
+        self.checkpoint(store)?;
+        self.recheck_clock(jobs, calendar, tick, permit)
+    }
+
+    pub(crate) fn recheck_clock(
+        &self,
+        jobs: &Jobs<'_>,
+        calendar: &Calendar,
+        tick: Tick,
+        permit: &Permit,
+    ) -> Result<()> {
+        if !self.state.promoting() {
+            return Err(Error::Stale);
+        }
+        self.state.authorize(jobs, calendar, tick, &permit.0)
+    }
+
+    /// Only after runtime verification of the currently confirmed document.
+    /// Never treat an unrelated later edit or an old activation as success.
+    pub(crate) fn settle(
+        &mut self,
+        store: &mut Store,
+        jobs: &Jobs<'_>,
+        calendar: &Calendar,
+        tick: Tick,
+    ) -> Result<()> {
+        self.change(store, jobs, |s| {
+            s.validate(jobs, calendar, tick)?;
+            let active = s.active.as_ref().ok_or(Error::Stale)?;
+            let expected = active.promotion.ok_or(Error::Denied)?;
+            let job = jobs.rows.get(&active.key).ok_or(Error::Stale)?;
+            if job.blocked
+                || !job.schedule.automatic
+                || !matches!(job.target, Target::Subscription(_))
+                || s.book
+                    .rows
+                    .get(&active.key)
+                    .is_none_or(|r| r.config != job.config || r.phase != Phase::Activating)
+            {
+                return Err(Error::Denied);
+            }
+            let actual = (jobs.revision, jobs.snapshot);
+            let phase = if actual == expected {
+                Phase::Activated
+            } else if actual == (s.book.revision, s.book.snapshot) {
+                Phase::Abandoned
+            } else {
+                return Err(Error::Stale);
+            };
+            s.finish(active.key, phase, None)?;
+            s.book = s.book.project(jobs, tick.clock.unix);
+            Ok(())
+        })
+    }
     pub fn begin_activation(
         &mut self,
         store: &mut Store,
@@ -513,6 +624,7 @@ mod tests {
         row.retry_at = None;
         s.cursor = Some(key);
         s.active = Some(Active {
+            promotion: None,
             pending: Pending {
                 generation: s.generation,
                 revision: s.book.revision,

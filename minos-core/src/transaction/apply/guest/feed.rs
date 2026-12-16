@@ -7,6 +7,7 @@ use crate::{
     model::Subscription,
     schedule::{Calendar, Clock, Outcome, Tick, Zone},
     service::runner::{Checks, Provider},
+    subscription::Report,
 };
 use ipnet::IpNet;
 use sha2::{Digest, Sha256};
@@ -38,7 +39,6 @@ pub(super) fn eligible(feed: &Subscription) -> bool {
     feed.url.0 == URL
         && feed.hwid.is_none()
         && feed.user_agent.is_none()
-        && !feed.schedule.automatic
         && matches!(feed.schedule.route, Path::Direct)
 }
 
@@ -75,9 +75,7 @@ impl Guest {
 }
 impl ProviderLease {
     fn clock(&self) -> Option<Clock> {
-        if self.issued.elapsed() >= LIMIT
-            || self.wall.elapsed().ok()?.abs_diff(self.started.elapsed()) >= Duration::from_secs(1)
-        {
+        if self.wall.elapsed().ok()?.abs_diff(self.started.elapsed()) >= Duration::from_secs(1) {
             return None;
         }
         // UTC and the isolated image RTC are part of the commissioning
@@ -101,7 +99,7 @@ impl ProviderLease {
         doc: &Document,
         index: usize,
         next: Option<u64>,
-    ) -> std::result::Result<Outcome, Fault> {
+    ) -> std::result::Result<Report, Fault> {
         let feed = &doc.subscriptions[index];
         if !doc.kill_switch || !eligible(feed) {
             return Err(Fault::Denied);
@@ -143,6 +141,10 @@ impl ProviderLease {
 }
 impl Provider for ProviderLease {
     fn sample(&self) -> Option<(Calendar, Tick)> {
+        self.lease.check().ok()?;
+        if Grant::stamps().ok() != Some(self.grant) {
+            return None;
+        }
         Some((
             Calendar::new(1, Zone::Posix("UTC0")).ok()?,
             Tick {
@@ -160,7 +162,7 @@ impl Provider for ProviderLease {
         index: usize,
         next: Option<u64>,
         cancel: Receiver<()>,
-    ) -> Option<Outcome> {
+    ) -> Option<Report> {
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
@@ -170,10 +172,10 @@ impl Provider for ProviderLease {
                 biased;
                 _=cancel=>None,
                 result=self.transfer(&doc,index,next)=>match result{
-                    Ok(outcome) if self.clock().is_some()=>Some(outcome),
+                    Ok(outcome) if self.issued.elapsed()<LIMIT && self.clock().is_some()=>Some(outcome),
                     Ok(_) | Err(Fault::Denied | Fault::Route | Fault::Time)=>None,
-                    Err(Fault::Timeout|Fault::Transport|Fault::Busy)=>Some(Outcome::Transient),
-                    Err(_)=>Some(Outcome::Permanent)
+                    Err(Fault::Timeout|Fault::Transport|Fault::Busy)=>Some(Outcome::Transient.into()),
+                    Err(_)=>Some(Outcome::Permanent.into())
                 }
             }
         })
@@ -200,7 +202,7 @@ impl download::Controller for Network<'_> {
                 excluded: &self.excluded,
             },
             epoch: owner.epoch,
-            time_verified: owner.clock().is_some(),
+            time_verified: owner.issued.elapsed() < LIMIT && owner.clock().is_some(),
             path: download::Path::Direct(&owner.policy),
         })
     }
