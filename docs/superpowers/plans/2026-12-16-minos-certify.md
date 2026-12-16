@@ -27,12 +27,12 @@
 
 **Files:** minos-core/src/xray/{mod,sandbox}.rs, lab/test_engine_sandbox.py
 
-- [ ] Red tests demonstrating failure without privilege, bounded tool execution, child failures, parallel parent traffic and unchanged nft/ip/netns inventories on both success and failure.
-- [ ] Implement Linux worker-only network namespace and bounded sanitized fixed tool invocations. Verify only loopback and kernel capability before installing the temporary rules. Commit.
+- [x] Red tests demonstrating failure without privilege, bounded tool execution, child failures, parallel parent traffic and unchanged nft/ip/netns inventories on both success and failure.
+- [x] Implement Linux worker-only network namespace and bounded sanitized fixed tool invocations. Verify only loopback and kernel capability before installing the temporary rules. Commit.
 
 ### Task 2. Destination proof
 
 **Files:** minos-core/src/xray/{runtime,capability,sandbox}.rs, lab/test_engine_sandbox.py, minos-core/tests/runtime.rs
 
-- [ ] Red tests showing the lab unsafe variant fails and the actual production launch settings pass. Exercise replacement of the pinned path, early exit and unavailable features. Check repeated attempts, stale results and cleanup.
-- [ ] Send unguessable challenges through transparent UDP and positively verify the exact target at both sinks. Bind success to the verified opened candidate. Use a single bounded deadline. No traffic through real interfaces. Verify locally and request whole-branch review.
+- [x] Red tests showing the lab unsafe variant fails and the actual production launch settings pass. Exercise replacement of the pinned path, early exit and unavailable features. Check repeated attempts, stale results and cleanup.
+- [x] Send unguessable challenges through transparent UDP and positively verify the exact target at both sinks. Bind success to the verified opened candidate. Use a single bounded deadline. No traffic through real interfaces. Verify locally and request whole-branch review.
