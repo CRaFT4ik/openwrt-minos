@@ -61,16 +61,51 @@ mod tests {
         }
     }
     #[test]
-    fn exhaustion_only_retains_verified_direct_and_never_resumes() {
+    fn exhaustion_never_resumes_automatically() {
         let mut b = Backoff::default();
         let now = Instant::now();
         for _ in 0..5 {
-            assert!(b.next(now, true).unwrap().is_some());
+            assert!(b.schedule(now).is_some());
         }
-        assert!(b.next(now, true).unwrap().is_none());
-        assert!(b.next(now, false).is_err());
+        assert!(b.schedule(now).is_none());
         assert!(!retry_due(now, None, || Ok(())).unwrap());
         assert!(retry_due(now, None, || Err(invalid())).is_err());
+    }
+    #[test]
+    fn slow_operator_failure_has_full_cooldown_without_new_automatic_budget() {
+        let start = Instant::now();
+        let mut retry = Retry::default();
+        for _ in 0..5 {
+            assert!(retry.backoff.schedule(start).is_some());
+        }
+        let loss = PathLoss::Peer(Transient::Reply);
+        retry.waiting = Some(Waiting {
+            ticket: Ticket {
+                binding: Binding {
+                    digest: [0; 32],
+                    plan: Plan {
+                        epoch: 1,
+                        launch: true,
+                    },
+                },
+                generation: 1,
+            },
+            action: Action::Queued {
+                expires: start + Duration::from_secs(10),
+            },
+            loss,
+            direct: false,
+        });
+        let finish = start + Duration::from_secs(15);
+        let action = retry.next(finish).unwrap();
+        let status = action.report(1, retry.backoff.attempt, false, loss, finish);
+        assert_eq!(status.seconds, 60);
+        assert!(status.ticket.is_none());
+        assert!(action.due(finish + WINDOW).unwrap().is_none());
+        assert!(action
+            .report(1, 5, false, loss, finish + WINDOW)
+            .ticket
+            .is_some());
     }
     #[test]
     fn long_outage_does_not_restart_the_budget() {
@@ -83,14 +118,44 @@ mod tests {
     }
 }
 
+mod operator;
 use super::*;
 use crate::xray::runtime::{PathLoss, Transient};
+use operator::{Action, WINDOW};
 use std::time::{Duration, Instant};
 
 #[derive(Default)]
 pub(super) struct Retry {
-    pub(super) waiting: Option<(Ticket, Option<Instant>, PathLoss)>,
+    pub(super) waiting: Option<Waiting>,
+    cooldown: Option<Instant>,
     backoff: Backoff,
+}
+impl Retry {
+    // Start the full cooldown on completion, even if a failed probe
+    // consumed most of its own deadline. Never reset automatic backoff.
+    fn finish(&mut self, now: Instant) {
+        if self
+            .waiting
+            .take()
+            .is_some_and(|w| matches!(w.action, Action::Queued { .. }))
+        {
+            self.cooldown = Some(now + WINDOW);
+        }
+    }
+    fn next(&mut self, now: Instant) -> Result<Action> {
+        self.finish(now);
+        Action::new(
+            self.backoff.schedule(now),
+            self.cooldown.unwrap_or(now).max(now),
+        )
+    }
+}
+#[derive(Clone, Copy)]
+pub(super) struct Waiting {
+    ticket: Ticket,
+    action: Action,
+    loss: PathLoss,
+    direct: bool,
 }
 #[derive(Default)]
 struct Backoff {
@@ -100,11 +165,6 @@ struct Backoff {
 impl Backoff {
     fn success(&mut self, now: Instant) {
         self.healthy = Some(now)
-    }
-    fn next(&mut self, now: Instant, direct: bool) -> Result<Option<Instant>> {
-        let at = self.schedule(now);
-        require(at.is_some() || direct)?;
-        Ok(at)
     }
     fn schedule(&mut self, now: Instant) -> Option<Instant> {
         if self
@@ -215,10 +275,15 @@ impl<S: Environment> Adapter<S> {
         let live = self.machine.live.as_mut().ok_or_else(invalid)?;
         verified(live.e.reobserve())?;
         self.machine.log.writer.shield = None;
-        let due = self.retry.backoff.next(Instant::now(), direct)?;
-        self.retry.waiting = Some((ticket, due, loss));
-        if due.is_none() {
-            eprintln!("minos: peer retries exhausted, supervising Direct only");
+        let action = self.retry.next(Instant::now())?;
+        self.retry.waiting = Some(Waiting {
+            ticket,
+            action,
+            loss,
+            direct,
+        });
+        if matches!(action, Action::Exhausted { .. }) {
+            eprintln!("minos: automatic retries exhausted, maintaining guard");
         } else if loss == PathLoss::Exit {
             eprintln!("minos: owned engine exited, waiting for recovery")
         } else {
@@ -227,7 +292,13 @@ impl<S: Environment> Adapter<S> {
         Ok(())
     }
     pub(super) fn restore(&mut self, authority: Authority<'_>) -> Result<()> {
-        let (ticket, due, loss) = self.retry.waiting.ok_or_else(invalid)?;
+        let Waiting {
+            ticket,
+            action,
+            loss,
+            direct: expected,
+        } = self.retry.waiting.ok_or_else(invalid)?;
+        let due = action.due(Instant::now())?;
         require(self.active.is_none())?;
         verified(authority.check())?;
         let doc = verified(authority.store().load())?;
@@ -236,7 +307,8 @@ impl<S: Environment> Adapter<S> {
             retry_due(Instant::now(), due, || self.continuity(&doc, ticket)),
         )?;
         let retained = self.machine.direct_pid(&self.safety)?.is_some();
-        if !ready && !retained {
+        require(retained == expected)?;
+        if !ready && !retained && due.is_some() {
             return Ok(());
         }
         if ready {
@@ -254,14 +326,22 @@ impl<S: Environment> Adapter<S> {
         let direct = stage("listener check", self.parked(&doc))?;
         require(direct == retained)?;
         if !ready {
-            // The independently owned Direct service needs fresh kernel
-            // evidence on every tick, even after the last peer retry.
+            // Keep checking guarded evidence on every tick while Direct
+            // remains active or an exhausted generation awaits consent.
             self.continuity(&doc, ticket)?;
             verified(authority.check())?;
             self.machine.log.writer.shield = None;
+            self.retry
+                .waiting
+                .as_mut()
+                .ok_or_else(invalid)?
+                .action
+                .refresh(Instant::now())?;
             return Ok(());
         }
-        self.retry.waiting = None;
+        if matches!(action, Action::Queued { .. }) {
+            action.due(Instant::now())?;
+        }
         verified(authority.check())?;
         let mark = self.machine.log.state().get(Incumbent)?.policy.socket;
         // A peer that returns during a failed TLS attempt can no longer be
@@ -291,7 +371,9 @@ impl<S: Environment> Adapter<S> {
         verified(authority.check())?;
         stage("publication continuity", self.continuity(&doc, ticket))?;
         stage("publication", self.publish(&doc, ticket, authority))?;
-        self.retry.backoff.success(Instant::now());
+        let now = Instant::now();
+        self.retry.finish(now);
+        self.retry.backoff.success(now);
         eprintln!("minos: confirmed generation recovered");
         Ok(())
     }

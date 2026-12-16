@@ -2,6 +2,8 @@
 //! invocation of a program is part of the end-user protocol.
 mod activation;
 mod events;
+pub(crate) mod reconnect;
+pub use reconnect::RecoveryStatus;
 pub(crate) mod runner;
 pub(crate) use activation::Authority;
 pub use activation::{ActivationBudget, Completion, Outcome, Preparation, Prepared};
@@ -38,6 +40,8 @@ pub enum Method {
     Events,
     Site,
     Resolver,
+    Recovery,
+    Reconnect,
     Jobs,
     Catalog,
     Review,
@@ -194,6 +198,14 @@ pub trait Runtime: Send + 'static {
         false
     }
     fn maintain(&mut self, _: Recovery<'_>) {}
+    /// Inspect only. Never dial, extend a lease or mint consent on read.
+    fn recovery(&mut self, doc: &Document) -> RecoveryStatus {
+        RecoveryStatus::inactive(doc.revision, false)
+    }
+    /// Consume one exhaustion ticket in memory. Only maintain() may dial.
+    fn request_retry(&mut self, _: &Document, _: &str, _: Duration) -> Result<(), Error> {
+        Err(Error::Unavailable)
+    }
     /// Issued only after a fresh positive observation of the exact document.
     fn feed_checks(&self) -> Option<runner::Checks> {
         None
@@ -241,6 +253,10 @@ pub enum Reply {
     },
     Site(crate::topology::site::Report),
     Resolver(crate::dns::path::Report),
+    Recovery(RecoveryStatus),
+    Queued {
+        queued: bool,
+    },
     Jobs(runner::Page),
     Catalog(crate::draft::Catalog),
     Review(Review),
@@ -470,6 +486,11 @@ impl Controller {
         self.store.check_confirmed().map_err(|_| Uncertain)?;
         let d = self.store.load().map_err(|_| Uncertain)?;
         match method {
+            Method::Recovery => {
+                let _: Empty = decode(payload)?;
+                Ok(Reply::Recovery(self.recovery_status(&d)?))
+            }
+            Method::Reconnect => self.reconnect(&d, scope, payload, end),
             Method::Resolver => {
                 let _: Empty = decode(payload)?;
                 Ok(Reply::Resolver(self.resolver.read(&d)))

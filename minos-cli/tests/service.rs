@@ -36,7 +36,7 @@ fn rpcd_methods_are_fixed_and_acl_is_separate() {
     let list = invoke(&["list"], b"", true);
     assert_eq!(
         list,
-        json!({"status":{},"events":{},"site":{},"resolver":{},"jobs":{"payload":"String"},"catalog":{"payload":"String"},"review":write,"submit":write,"cancel":write})
+        json!({"status":{},"events":{},"site":{},"resolver":{},"recovery":{},"jobs":{"payload":"String"},"catalog":{"payload":"String"},"review":write,"submit":write,"reconnect":write,"cancel":write})
     );
     let acl: Value = serde_json::from_str(include_str!(
         "../../openwrt/usr/share/rpcd/acl.d/minos.json"
@@ -47,10 +47,12 @@ fn rpcd_methods_are_fixed_and_acl_is_separate() {
         (
             "minos-read",
             "read",
-            vec!["status", "events", "site", "resolver", "jobs", "catalog"],
+            vec![
+                "status", "events", "site", "resolver", "recovery", "jobs", "catalog",
+            ],
         ),
         ("minos-edit", "write", vec!["review", "cancel"]),
-        ("minos-apply", "write", vec!["submit"]),
+        ("minos-apply", "write", vec!["submit", "reconnect"]),
     ] {
         assert_eq!(acl[group].as_object().unwrap().len(), 2);
         assert!(acl[group]["description"].is_string());
@@ -81,6 +83,12 @@ fn rpcd_rejects_spoofing_and_malformed_boundaries() {
         ("resolver", r#"{"tab":"private"}"#),
         ("resolver", r#"{"payload":"{}"}"#),
         ("resolver", r#"{"domain":"private.invalid"}"#),
+        ("recovery", r#"{"payload":"{}"}"#),
+        ("recovery", r#"{"tab":"private"}"#),
+        (
+            "reconnect",
+            r#"{"editor":"private","payload":"{}","tab":"private"}"#,
+        ),
         ("jobs", "{}"),
         ("jobs", r#"{"tab":"private","payload":"{}"}"#),
         ("catalog", "{}"),
@@ -112,7 +120,7 @@ fn rpcd_rejects_spoofing_and_malformed_boundaries() {
         invoke(&["call", "review"], &[b'x'; 9000], true),
         json!({"error":"malformed"})
     );
-    for m in ["review", "submit", "cancel"] {
+    for m in ["review", "submit", "cancel", "reconnect"] {
         for missing in ["ubus_rpc_session", "tab"] {
             let mut v = valid.clone();
             v.as_object_mut().unwrap().remove(missing);
