@@ -63,6 +63,19 @@ COMMIT
             "--to-destination", "172.18.0.12:1443", env=env)
         if before != check("changed"):
             raise AssertionError("expected byte-identical JSON")
+        run("nft", "-f", "-", input=b"""
+add chain inet fw4 raw_output { type filter hook output priority raw; policy accept; }
+add rule inet fw4 raw_output meta l4proto { tcp, udp } th dport {5053,5054} ip daddr 127.0.0.0/8 notrack
+""")
+        check("changed")
+        run(xt / "sbin/iptables-nft", "-N", "DOCKER-USER", env=env)
+        run(xt / "sbin/iptables-nft", "-I", "FORWARD", "-j", "DOCKER-USER", env=env)
+        for mode, stage in (("icmp-port-unreachable", "reject"),
+                            ("icmp-host-unreachable", "unsupported")):
+            run(xt / "sbin/iptables-nft", "-F", "DOCKER-USER", env=env)
+            run(xt / "sbin/iptables-nft", "-A", "DOCKER-USER", "-i", "eth1", "-o",
+                "docker0", "-j", "REJECT", "--reject-with", mode, env=env)
+            check(stage)
 
 
 if __name__ == "__main__":

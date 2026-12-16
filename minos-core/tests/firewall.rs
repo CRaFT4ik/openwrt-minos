@@ -605,3 +605,19 @@ fn restricted_dns_redirect_and_constant_dnat() {
         }
     }
 }
+#[test]
+fn docker_user_reject_mark_compatibility() {
+    let mut v = docker(json!([{"xt":{"type":"target","name":"REJECT"}}]));
+    assert!(check_pair(&v, &v).is_err());
+    v["nftables"][3]["chain"]["name"] = json!("DOCKER-USER");
+    v["nftables"][4]["rule"]["expr"][0]["jump"]["target"] = json!("DOCKER-USER");
+    v["nftables"][5]["rule"]["chain"] = json!("DOCKER-USER");
+    assert!(check_pair(&v, &v).is_ok());
+    let mut other = v.clone();
+    for obj in other["nftables"].as_array_mut().unwrap().iter_mut().skip(1) {
+        obj.as_object_mut().unwrap().values_mut().next().unwrap()["family"] = json!("ip6");
+    }
+    assert!(check_pair(&other, &other).is_err());
+    v["nftables"][5]["rule"]["expr"][0]["xt"]["type"] = json!("match");
+    assert!(check_pair(&v, &v).is_err());
+}

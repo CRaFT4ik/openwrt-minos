@@ -333,13 +333,22 @@ fn check_rule(
                     && arg["burst"].is_u64()
                     && arg["per"] == "second",
             )?,
-            "xt" => require(
-                fields(arg, &["type", "name"])
-                    && matches!(
-                        (name(&arg["type"])?, name(&arg["name"])?),
-                        ("match", "addrtype" | "conntrack") | ("target", "MASQUERADE" | "DNAT")
-                    ),
-            )?,
+            "xt" => {
+                let ((family, table), chain) = source;
+                // This JSON check covers mark compatibility only. The exact
+                // REJECT revision and payload require extensions::observe.
+                require(
+                    fields(arg, &["type", "name"])
+                        && match (name(&arg["type"])?, name(&arg["name"])?) {
+                            ("match", "addrtype" | "conntrack")
+                            | ("target", "MASQUERADE" | "DNAT") => true,
+                            ("target", "REJECT") => {
+                                family == "ip" && table == "filter" && chain == "DOCKER-USER"
+                            }
+                            _ => false,
+                        },
+                )?;
+            }
             "mangle" => write(arg, mask)?,
             "match" => {
                 require(

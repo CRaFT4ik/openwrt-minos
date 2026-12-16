@@ -21,6 +21,7 @@ pub enum Extension {
     EstablishedRelated,
     Masquerade,
     Dnat(SocketAddr),
+    RejectPortUnreachable,
 }
 
 pub struct Inventory {
@@ -85,6 +86,13 @@ fn payload(
                 require(data == [0; 40])?;
             }
             Ok(Masquerade)
+        }
+        ("target", "REJECT", 0) if family == "ip" => {
+            // ipt_reject_info.with = IPT_ICMP_PORT_UNREACHABLE.
+            let mut reject = [0; 8];
+            reject[..4].copy_from_slice(&3u32.to_ne_bytes());
+            require(data == reject)?;
+            Ok(RejectPortUnreachable)
         }
         ("target", "DNAT", 2) => {
             // nf_nat_range2: MAP_IPS | PROTO_SPECIFIED, exactly one endpoint.
@@ -169,10 +177,14 @@ fn string(bytes: &[u8]) -> Result<&str> {
 // nft folds several native expressions into a single JSON statement.
 // Match xt statements by order within the exact rule, never by raw offset.
 fn associate(family: &str, rule: &Value, raw: &[u8]) -> Result<Vec<(usize, Extension)>> {
+    let mut notrack = false;
     let mut xt = VecDeque::new();
     for (i, stmt) in rule["expr"].as_array().ok_or(Invalid)?.iter().enumerate() {
         let (kind, v) = single(stmt)?;
-        if kind == "xt" {
+        if kind == "notrack" {
+            require(!notrack && v.is_null())?;
+            notrack = true;
+        } else if kind == "xt" {
             require(fields(v, &["type", "name"]))?;
             xt.push_back((i, name(&v["type"])?, name(&v["name"])?));
         }
@@ -182,7 +194,11 @@ fn associate(family: &str, rule: &Value, raw: &[u8]) -> Result<Vec<(usize, Exten
         require(key == 1)?;
         let e = attrs(expr)?;
         let kind = string(e.name(1)?)?;
-        if matches!(kind, "match" | "target") {
+        if kind == "notrack" {
+            // Hook and loopback DNS restrictions remain in foreign::local_dns.
+            require(notrack && e.0.len() == 1)?;
+            notrack = false;
+        } else if matches!(kind, "match" | "target") {
             require(e.0.len() == 2)?;
             let a = attrs(e.get(2)?)?;
             let target = string(a.name(1)?)?;
@@ -218,7 +234,7 @@ fn associate(family: &str, rule: &Value, raw: &[u8]) -> Result<Vec<(usize, Exten
         }
         Ok(())
     })?;
-    require(xt.is_empty())?;
+    require(!notrack && xt.is_empty())?;
     Ok(result)
 }
 
@@ -273,6 +289,32 @@ pub fn observe() -> Result<Inventory> {
 mod tests {
     use super::*;
     use serde_json::json;
+    #[test]
+    fn restrict_reject_to_exact_ipv4_port_unreachable() {
+        let mut info = [0; 8];
+        info[..4].copy_from_slice(&3u32.to_ne_bytes());
+        let parse = |family: &str, rev, d: &[u8]| payload(family, "target", "REJECT", rev, d);
+        assert!(parse("ip", 0, &info).is_ok());
+        assert!(parse("ip6", 0, &info).is_err());
+        assert!(parse("ip", 1, &info).is_err());
+        assert!(parse("ip", 0, &info[..4]).is_err());
+        for i in 0..8 {
+            let mut other = info;
+            other[i] ^= 1;
+            assert!(parse("ip", 0, &other).is_err());
+        }
+    }
+
+    #[test]
+    fn notrack_requires_empty_native_encoding_and_json_pair() {
+        let rule = json!({"expr":[{"notrack":null}]});
+        let name = nla(1, b"notrack\0");
+        let raw = nla(1, &name);
+        assert!(associate("inet", &rule, &raw).is_ok());
+        assert!(associate("inet", &rule, &nla(1, &[name, nla(2, &[1])].concat())).is_err());
+        assert!(associate("inet", &rule, &[]).is_err());
+        assert!(associate("inet", &json!({"expr":[]}), &raw).is_err());
+    }
     fn nla(k: u16, v: &[u8]) -> Vec<u8> {
         let mut bytes = ((4 + v.len()) as u16).to_ne_bytes().to_vec();
         bytes.extend(k.to_ne_bytes());
