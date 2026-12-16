@@ -10,6 +10,7 @@ pub mod import;
 pub mod model;
 mod private;
 pub mod relay;
+pub mod schedule;
 #[cfg(target_os = "linux")]
 pub mod rpdb;
 #[cfg(target_os = "linux")]
