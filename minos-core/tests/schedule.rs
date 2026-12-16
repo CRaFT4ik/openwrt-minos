@@ -303,3 +303,56 @@ fn tzif_is_one_bounded_complete_file() {
     assert!(Calendar::new(7, Zone::Tzif(&bad)).is_err());
     assert!(Calendar::new(7, Zone::Tzif(&vec![0; 65537])).is_err());
 }
+
+// Apply one fixture change independently to the legacy and active blocks.
+fn check_tzif_blocks(mut changed: Vec<u8>, valid: bool) {
+    let mut clean = tzif();
+    for version in [b'2', b'3', b'4'] {
+        clean[4] = version;
+        changed[4] = version;
+        for (first, second) in [(&changed, &clean), (&clean, &changed)] {
+            let mut file = first.clone();
+            file.extend(&second[..44]);
+            // Widen the fixture's positive 32-bit transition to 64 bits.
+            file.extend([0; 4]);
+            file.extend(&second[44..]);
+            file.extend(b"\n\n");
+            assert_eq!(Calendar::new(7, Zone::Tzif(&file)).is_ok(), valid);
+        }
+    }
+    changed[4] = 0;
+    assert_eq!(Calendar::new(7, Zone::Tzif(&changed)).is_ok(), valid);
+}
+
+#[test]
+fn validate_offsets_in_every_tzif_block() {
+    for (offset, valid) in [
+        (-89999, true),
+        (93599, true),
+        (-90000, false),
+        (93600, false),
+        (i32::MIN, false),
+        (i32::MAX, false),
+    ] {
+        let mut b = tzif();
+        b[49..53].copy_from_slice(&offset.to_be_bytes());
+        check_tzif_blocks(b, valid);
+    }
+}
+
+#[test]
+fn ut_indicators_require_standard_time_for_the_same_type() {
+    for (standard, ut, valid) in [
+        (&[0, 1][..], [0, 1], true),
+        (&[][..], [0, 0], true),
+        (&[1, 0][..], [0, 1], false),
+        (&[][..], [1, 0], false),
+    ] {
+        let mut b = tzif();
+        b[23] = 2;
+        b[27] = standard.len() as u8;
+        b.extend(standard);
+        b.extend(ut);
+        check_tzif_blocks(b, valid);
+    }
+}

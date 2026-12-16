@@ -75,13 +75,23 @@ fn tzif_file(mut bytes: &[u8]) -> Option<()> {
         let (labels, data) = data.split_at_checked(chars)?;
         let (flags, rest) = data.split_at_checked(std + ut)?;
         if indices.iter().any(|&i| usize::from(i) >= types)
-            || records
-                .chunks_exact(6)
-                .any(|r| r[4] > 1 || usize::from(r[5]) >= chars)
             || labels.last() != Some(&0)
             || flags.iter().any(|&i| i > 1)
         {
             return None;
+        }
+        // Apply the supported RFC 9636 §3.2 offset range to both blocks.
+        // An omitted standard/wall array means wall time for all types.
+        let (standard, universal) = flags.split_at(std);
+        for (i, record) in records.chunks_exact(6).enumerate() {
+            let offset = i32::from_be_bytes(record[..4].try_into().ok()?);
+            if !(-89_999..=93_599).contains(&offset)
+                || record[4] > 1
+                || usize::from(record[5]) >= chars
+                || (universal.get(i) == Some(&1) && standard.get(i) != Some(&1))
+            {
+                return None;
+            }
         }
         let mut previous = None;
         for stamp in stamps.chunks_exact(width) {
