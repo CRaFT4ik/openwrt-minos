@@ -46,7 +46,7 @@ return baseclass.extend({
 	create({ canEdit, review, prepare, cancel } = {}) {
 		const editable = canEdit === true && [review, prepare, cancel].every(fn => typeof fn === 'function');
 		let latest, base, selected, editId, busy;
-		let targetRevision;
+		let targetRevision, runtime;
 		let generation = 0;
 		let online = false, conflict = false, message = '';
 		const inputs = {}, facts = {}, changes = {};
@@ -68,14 +68,17 @@ return baseclass.extend({
 		const ack = E('input', { type: 'checkbox', id: 'minos-disarm' });
 		const consent = E('label', { for: 'minos-disarm' }, [ack, 'Понимаю риск прямого выхода без VPN']);
 		const reset = E('button', { type: 'button', class: 'cbi-button cbi-button-neutral' }, ['Отменить']);
-		const action = E('button', { type: 'button', class: 'cbi-button cbi-button-action important' });
+		const primary = { type: 'button', class: 'cbi-button cbi-button-action important' };
+		const action = E('button', primary, ['Проверить изменения']);
+		const confirm = E('button', primary, ['Подтвердить']);
+		const confirmation = E('div', { class: 'minos-confirm' }, [confirm]);
 		const node = E('section', { id: 'minos-overview', 'aria-label': 'Minos' }, [
 			E('h2', {}, ['Minos']),
 			E('div', { class: 'minos-head' }, [E('h3', {}, ['Маршрутизация']), state]),
 			...rows,
 			E('p', {}, ['Kill Switch не распространяется на роутер, исключения ACL и локальные прокси с прямым выходом.']),
 			danger, alert, consent,
-			E('div', { class: 'minos-actions' }, [reset, action])
+			E('div', { class: 'minos-actions' }, [reset, action, confirmation])
 		]);
 
 		function patch() {
@@ -94,6 +97,10 @@ return baseclass.extend({
 			const waiting = conflict && base.revision === latest.revision;
 			const locked = !editable || !base || !!busy || !!targetRevision || conflict;
 			for (const k of keys) {
+				const value = online && !targetRevision ? runtime?.[k] : null;
+				const label = lookup(k === 'kill_switch' ? protection : routing, value, 'Нет данных');
+				facts[k].classList.toggle('minos-error', value === 'error');
+				show(facts[k], 'Сейчас · ' + label);
 				inputs[k].disabled = locked || !!editId;
 				inputs[k].indeterminate = !base;
 				inputs[k].checked = selected?.[k] === true;
@@ -109,10 +116,12 @@ return baseclass.extend({
 				message
 			].filter(Boolean).join(' '));
 			consent.hidden = !editId || !disarm;
-			reset.hidden = action.hidden = !editable;
+			reset.hidden = !editable;
+			action.hidden = !editable || (!!editId && disarm);
+			confirmation.hidden = !editId;
 			reset.disabled = !!targetRevision || waiting || !!busy || (!dirty && !conflict);
-			action.disabled = locked || !online || !dirty || (!!editId && disarm && !ack.checked);
-			show(action, editId ? 'Подтвердить' : 'Проверить изменения');
+			action.disabled = locked || !online || !dirty || !!editId;
+			confirm.disabled = locked || !online || !editId || (disarm && !ack.checked);
 		}
 
 		function invalidate() {
@@ -152,18 +161,14 @@ return baseclass.extend({
 			if (available && latest && BigInt(data.revision) < BigInt(latest.revision))
 				return;
 			online = available;
+			runtime = online ? Object.fromEntries(keys.map(k => [k, data.runtime?.[k]])) : null;
 			if (online) {
 				latest = { revision: data.revision, policy: Object.fromEntries(keys.map(k => [k, data.policy[k]])) };
 				reconcile();
 			}
 			if (!online || conflict)
 				invalidate();
-			for (const k of keys) {
-				const value = online ? data.runtime?.[k] : null;
-				const label = lookup(k === 'kill_switch' ? protection : routing, value, 'Нет данных');
-				facts[k].classList.toggle('minos-error', value === 'error');
-				show(facts[k], 'Сейчас · ' + label);
-			}
+
 			render();
 		}
 
@@ -177,7 +182,7 @@ return baseclass.extend({
 			});
 		ack.addEventListener('change', render);
 
-		async function run(operation) {
+		async function run(operation, pointer = false) {
 			busy = true;
 			message = '';
 			render();
@@ -195,7 +200,7 @@ return baseclass.extend({
 				busy = false;
 				render();
 				if (editId)
-					(consent.hidden ? action : ack).focus();
+					(consent.hidden ? confirm : ack).focus({ preventScroll: pointer && consent.hidden });
 				else if (!action.disabled)
 					action.focus();
 				else if (!reset.disabled)
@@ -214,7 +219,20 @@ return baseclass.extend({
 				restore();
 			});
 		});
-		action.addEventListener('click', () => editable && !action.disabled && run(async () => {
+		node.addEventListener('keydown', event => {
+			if (event.repeat && event.key === 'Enter')
+				event.preventDefault();
+		});
+
+		function submit(event) {
+			if (!editable || event.currentTarget.disabled || (event.currentTarget === confirm) !== !!editId)
+				return;
+			run(send, event.detail > 0);
+		}
+		action.addEventListener('click', submit);
+		confirm.addEventListener('click', submit);
+
+		async function send() {
 			const header = { version: 1, base_revision: base.revision };
 			const delta = patch();
 			if (editId) {
@@ -226,6 +244,8 @@ return baseclass.extend({
 				}
 				invalidate();
 				targetRevision = true;
+				runtime = null;
+				render();
 				try {
 					const result = await prepare(request);
 					if (!result || !validRevision(result.revision) ||
@@ -235,6 +255,7 @@ return baseclass.extend({
 				}
 				catch (error) {
 					targetRevision = null;
+					runtime = null;
 					throw error;
 				}
 				finally {
@@ -253,7 +274,7 @@ return baseclass.extend({
 					editId = reply.edit_id;
 				}
 			}
-		}));
+		}
 
 		render();
 		return { node, update };

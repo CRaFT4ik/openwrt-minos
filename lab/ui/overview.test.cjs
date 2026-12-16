@@ -18,7 +18,7 @@ before(async () => {
 after(() => browser?.close());
 
 async function open(t, theme = 'light', width = 1120, canEdit = true) {
-	const page = await browser.newPage({ viewport: { width, height: 760 }, locale: 'ru' });
+	const page = await browser.newPage({ viewport: { width, height: 760 }, locale: 'ru', hasTouch: true });
 	t.after(() => page.close());
 	page.setDefaultTimeout(1800);
 	await page.route('**/*', route => route.abort());
@@ -183,7 +183,8 @@ for (const early of [false, true]) {
 	test('confirmed revision requires matching snapshot, early poll = ' + early, async t => {
 		const p = await open(t);
 		await p.evaluate(early => {
-			window.next = { ...snapshot, revision: '9007199254740993', policy: { ...snapshot.policy, router_vpn: true } };
+			window.next = { revision: '9007199254740993', policy: { ...snapshot.policy, router_vpn: true },
+				runtime: { kill_switch: 'active' } };
 			mount({ ...options, prepare() {
 				if (early) panel.update(next);
 				return { revision: next.revision };
@@ -202,5 +203,74 @@ for (const early of [false, true]) {
 		assert.ok(await box(p, 'VPN для роутера').isChecked());
 		assert.ok(await button(p, /Отменить/).isDisabled());
 		assert.doesNotMatch(await p.locator('#view').innerText(), /конфликт/i);
+		assert.match(await p.locator('#view').innerText(), /Защита действует/);
 	});
 }
+
+for (const gesture of ['held Enter', 'double click', 'double tap']) {
+	test(gesture + ' cannot confirm an ordinary edit', async t => {
+		const p = await open(t, 'dark', gesture === 'double tap' ? 320 : 1120);
+		await box(p, 'VPN для клиентов').click();
+		const check = button(p, /Проверить/);
+		await check.focus();
+		if (gesture === 'held Enter') {
+			await p.keyboard.down('Enter');
+			await p.keyboard.down('Enter');
+			await p.keyboard.up('Enter');
+		}
+		else if (gesture === 'double click')
+			await check.dblclick({ delay: 80 });
+		else {
+			const { x, y, width, height } = await check.boundingBox();
+			for (let i = 0; i < 2; i++)
+				await p.touchscreen.tap(x + width / 2, y + height / 2);
+		}
+		assert.equal(await p.evaluate(() => calls.length), 1);
+		if (gesture === 'held Enter')
+			await p.keyboard.press('Enter');
+		else
+			await button(p, /Подтвердить/).press('Enter');
+		assert.equal(await p.evaluate(() => calls.length), 2);
+	});
+}
+
+test('old protection must not show during preparation or while waiting for a confirmed snapshot', async t => {
+	const p = await open(t);
+	await p.evaluate(() => {
+		snapshot.runtime.kill_switch = 'active';
+		mount({ ...options, prepare: () => new Promise(resolve => {
+			window.finish = () => resolve({ revision: '9007199254740993' });
+		}) });
+	});
+	const view = p.locator('#view');
+	assert.match(await view.innerText(), /Защита действует/);
+	await box(p, 'Kill Switch').click();
+	await button(p, /Проверить/).click();
+	await p.getByRole('checkbox', { name: /риск/ }).check();
+	await button(p, /Подтвердить/).click();
+	assert.doesNotMatch(await view.innerText(), /Защита действует/);
+	await p.evaluate(() => finish());
+	assert.doesNotMatch(await view.innerText(), /Защита действует/);
+	await p.evaluate(() => panel.update(snapshot));
+	assert.doesNotMatch(await view.innerText(), /Защита действует/);
+	await p.evaluate(() => panel.update({
+		revision: '9007199254740993', policy: { ...snapshot.policy, kill_switch: false },
+		runtime: { kill_switch: 'off' }
+	}));
+	assert.match(await view.innerText(), /Защита отключена/);
+});
+
+test('ambiguous preparation failure discards cached facts until a fresh poll', async t => {
+	const p = await open(t);
+	await p.evaluate(() => {
+		snapshot.runtime.kill_switch = 'active';
+		panel.update(snapshot);
+	});
+	await box(p, 'VPN для роутера').click();
+	await button(p, /Проверить/).click();
+	await button(p, /Подтвердить/).click();
+	assert.doesNotMatch(await p.locator('#view').innerText(), /Защита действует/);
+	assert.ok(await box(p, 'VPN для роутера').isChecked());
+	await p.evaluate(() => panel.update(snapshot));
+	assert.match(await p.locator('#view').innerText(), /Защита действует/);
+});

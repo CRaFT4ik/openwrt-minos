@@ -92,6 +92,12 @@ html[data-darkmode="true"] #minos-overview {
 #minos-overview .minos-actions { justify-content: flex-end; }
 #minos-overview button { min-height: 2.4rem; }
 
+/* Keep confirmation clear of the previous review button's pointer target. */
+#minos-overview button:not([hidden]) + .minos-confirm {
+	flex-basis: 100%;
+	text-align: right;
+}
+
 @media (max-width: 820px) {
 	#minos-overview .minos-row {
 		grid-template-columns: 1fr;
@@ -104,7 +110,7 @@ html[data-darkmode="true"] #minos-overview {
 }
 
 @media (max-width: 440px) {
-	#minos-overview button { width: 100%; }
+	#minos-overview button, #minos-overview .minos-confirm { width: 100%; }
 }
 
 #minos-overview input[type="checkbox"] {
