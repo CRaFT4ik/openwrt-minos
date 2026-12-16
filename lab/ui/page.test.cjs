@@ -34,6 +34,7 @@ async function open(t, { width = 1100, missing = '', mode = '' } = {}) {
 	const sources = {
 		'view/minos/overview.js': fs.readFileSync(app + 'view/minos/overview.js', 'utf8'),
 		'minos/overview.js': fs.readFileSync(app + 'minos/overview.js', 'utf8'),
+		'minos/access.js': fs.existsSync(app+'minos/access.js') ? fs.readFileSync(app+'minos/access.js','utf8') : '',
 		'rpc.js': "'use strict';'require baseclass';return baseclass.extend({declare(options){return (...args)=>window.rpcCall(options,args)}});"
 	};
 	await p.evaluate(async ({ sources, revision, missing, mode }) => {
@@ -56,6 +57,8 @@ async function open(t, { width = 1100, missing = '', mode = '' } = {}) {
 			const { object,method,params } = options;
 			calls.push({object,method,params,args});
 			if (method === 'events') return window.eventReply();
+			if (window.accessReply && ['catalog','review','submit','cancel'].includes(method))
+				return accessReply(method,JSON.parse(args.at(-1)));
 			if (object === 'session' && method === 'access') {
 				if (missing === 'transport') throw new Error('private');
 				if (window.pauseAccess && args[2] === 'submit')
@@ -89,6 +92,114 @@ const button = (p,name) => p.getByRole('button',{name});
 const box = (p,name) => p.getByRole('checkbox',{name});
 const view = p => p.locator('#minos-overview');
 const poll = (p,mode='') => p.evaluate(mode => {statusMode=mode; return refresh();}, mode);
+
+async function accessPanel(t, options) {
+	const p = await open(t,options);
+	await p.evaluate(() => {
+		window.data = {
+			acls:[{id:'docker',enabled:true,selector:{bridge:'br-dkr-gw-dir',sources:[],ports:[],transport:'both'},action:'bypass'}],
+			listeners:[{id:'proxy',enabled:true,bind:'127.0.0.1',port:10800,kind:'mixed_udp',route:{profile:'main'},authenticated:true}],
+			nodes:[{id:'exit'}],profiles:[{id:'main'}],dns:[{id:'local'}]
+		};
+		window.accessReply = (method, body) => {
+			const revision = snapshot.revision;
+			if (method === 'catalog') {
+				const {section,offset} = body;
+				return {result:{revision, section, offset, total:data[section].length, items:data[section].slice(offset,offset+1)}};
+			}
+			if (method === 'review') {
+				window.change = body.patch.row;
+				return {result:{version:1,base_revision:revision,edit_id:'c'.repeat(32),
+					changes:window.mismatch?{}:body.patch,warnings:['access_change']}};
+			}
+			if (method === 'cancel') return {result:{}};
+			if (method === 'submit') {
+				window.accepted = body;
+				snapshot.revision = String(BigInt(revision)+1n);
+				return {result:{revision:snapshot.revision}};
+			}
+		};
+	});
+	return [p,p.locator('#minos-access')];
+}
+
+test('access-panel preserves proxy auth and requires explicit approval for direct access',async t=>{
+	const [p,area] = await accessPanel(t,{width:320});
+	await area.getByText('Локальные прокси',{exact:true}).click();
+	await area.getByRole('button',{name:'Изменить'}).click();
+	await area.getByLabel('Порт',{exact:true}).fill('10801');
+	await area.getByLabel('Маршрут',{exact:true}).selectOption({label:'Напрямую'});
+	await area.getByRole('button',{name:'Проверить'}).click();
+	const confirm=area.getByRole('button',{name:'Применить'});
+	await confirm.waitFor();
+	assert.ok(await confirm.isDisabled());
+	assert.deepEqual(await p.evaluate(()=>change),{section:'listeners',id:'proxy',op:'replace',
+		value:{id:'proxy',enabled:true,bind:'127.0.0.1',port:10801,kind:'mixed_udp',route:'direct',authenticated:true}});
+	assert.match(await area.innerText(),/firewall4/);
+	assert.ok(await p.evaluate(()=>document.documentElement.scrollWidth<=innerWidth));
+	await area.getByRole('checkbox',{name:/Подтверждаю/}).check();
+	await confirm.click();
+	await p.waitForFunction(()=>window.accepted);
+	assert.deepEqual(await p.evaluate(()=>accepted),{version:1,base_revision:revision,edit_id:'c'.repeat(32),acknowledge_access:true});
+});
+
+test('access-panel detects altered review and stale Docker ACL revisions',async t=>{
+	const [p,area] = await accessPanel(t);
+	await area.getByText('Правила доступа',{exact:true}).click();
+	await area.getByRole('button',{name:'Изменить'}).click();
+	await area.getByLabel('Порты назначения').fill('443, 8000-8090');
+	await area.getByLabel('Источники').fill('2001:db8::/64, AA:BB:CC:DD:EE:FF');
+	await p.evaluate(()=>window.mismatch=true);
+	await area.getByRole('button',{name:'Проверить'}).click();
+	await area.getByText(/не совпадает/).waitFor();
+	assert.equal(await area.getByRole('button',{name:'Применить'}).count(),0);
+	assert.deepEqual(await p.evaluate(()=>change.value.selector),{sources:[{ip:'2001:db8::/64'},{mac:'AA:BB:CC:DD:EE:FF'}],
+		ports:[{start:443,end:443},{start:8000,end:8090}],bridge:'br-dkr-gw-dir',transport:'both'});
+	await p.evaluate(()=>snapshot.revision='10');
+	await poll(p);
+	await area.getByText(/изменились/).waitFor();
+	assert.ok(!await p.evaluate(()=>window.accepted));
+});
+
+test('access-panel inserts a proxy on an existing profile and rejects revoked permissions',async t=>{
+	const [p,area] = await accessPanel(t);
+	await area.getByText('Локальные прокси',{exact:true}).click();
+	await area.getByRole('button',{name:'Добавить'}).click();
+	await area.getByLabel('Идентификатор').fill('extra');
+	await area.getByLabel('Порт',{exact:true}).fill('10802');
+	await area.getByRole('button',{name:'Проверить'}).click();
+	await area.getByRole('checkbox',{name:/Подтверждаю/}).check();
+	assert.deepEqual(await p.evaluate(()=>change.value.route),{profile:'main'});
+	await p.evaluate(()=>window.revoked='submit');
+	await area.getByRole('button',{name:'Применить'}).click();
+	await area.getByText(/Нет прав/).waitFor();
+	assert.ok(!await p.evaluate(()=>window.accepted));
+});
+
+test('access-panel refuses unscoped bypass and preserves the form',async t=>{
+	const [p,area] = await accessPanel(t);
+	await area.getByText('Правила доступа',{exact:true}).click();
+	await area.getByRole('button',{name:'Добавить'}).click();
+	await area.getByLabel('Идентификатор').fill('exempt');
+	await area.getByLabel('Действие').selectOption('bypass');
+	await area.getByRole('button',{name:'Проверить'}).click();
+	await area.getByText(/Укажите мост/).waitFor();
+	assert.ok(!await p.evaluate(()=>window.change));
+	await area.getByLabel('Мост',{exact:true}).fill('br-dkr-gw-dir');
+	await area.getByRole('button',{name:'Проверить'}).click();
+	await area.getByRole('checkbox',{name:/Подтверждаю/}).waitFor();
+	assert.equal(await p.evaluate(()=>change.value.action),'bypass');
+	assert.equal(await p.evaluate(()=>change.index),1);
+});
+
+test('access-panel read-only can page but cannot mutate',async t=>{
+	const [p,area]=await accessPanel(t,{missing:'submit'});
+	await p.evaluate(()=>data.acls.push({...data.acls[0],id:'second'}));
+	await area.getByText('Правила доступа',{exact:true}).click();
+	await area.getByText(/second/).first().waitFor();
+	assert.equal(await area.getByRole('button',{name:'Изменить'}).count(),0);
+	assert.equal(await area.getByRole('button',{name:'Добавить'}).count(),0);
+});
 
 test('journal is lazy, read-only, bounded and refreshes without exposing unknown event fields', async t => {
 	const p = await open(t, { width:320, missing:'submit' });

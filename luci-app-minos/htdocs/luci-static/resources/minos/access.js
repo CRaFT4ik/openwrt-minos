@@ -1,0 +1,301 @@
+'use strict';
+'require baseclass';
+
+function text(value) {
+	return document.createTextNode(String(value));
+}
+
+function button(label, fn, primary) {
+	const element = E('button', { type:'button', 'class':'cbi-button' + (primary ? ' cbi-button-action important' : '') }, label);
+	element.addEventListener('click', fn);
+	return element;
+}
+
+function routeName(route) {
+	if (route?.node) return 'Узел · ' + route.node;
+	if (route?.profile) return 'Профиль · ' + route.profile;
+	if (route?.protect) return 'Профиль · ' + route.protect.profile + ' · DNS ' + route.protect.dns;
+	return new Map([['direct','Напрямую'],['default','По умолчанию'],['block','Блокировать'],
+		['bypass','Напрямую, вне Kill Switch']]).get(route) || 'Неизвестный маршрут';
+}
+
+function sourceList(selector) {
+	return selector.sources.map(s => s.ip ?? s.mac).join(', ');
+}
+function portList(selector) {
+	return selector.ports.map(r => r.start === r.end ? r.start : r.start + '-' + r.end).join(', ');
+}
+function describe(item) {
+	const enabled = item.enabled ? 'Включено' : 'Выключено';
+	if (item.selector) {
+		const s = item.selector;
+		return [enabled, s.bridge, sourceList(s) || 'Все источники', s.transport === 'both' ? 'TCP и UDP' :
+			s.transport.toUpperCase(), portList(s) || 'Все порты', routeName(item.action)].filter(Boolean).join(' · ');
+	}
+	return [enabled, item.bind.includes(':') ? '[' + item.bind + ']:' + item.port : item.bind + ':' + item.port,
+		item.kind === 'http' ? 'HTTP' : item.kind === 'mixed_udp' ? 'SOCKS + HTTP и UDP' : 'SOCKS + HTTP',
+		routeName(item.route), item.authenticated ? 'С авторизацией' : 'Без авторизации'].join(' · ');
+}
+
+function fields(section, current, refs) {
+	const form = E('div', { 'class':'minos-fields' });
+	function field(label, el, hint) {
+		el.setAttribute('aria-label',label);
+		form.append(E('label', {}, [E('span', {}, label), el]));
+		if (hint) form.append(E('small', {}, hint));
+		return el;
+	}
+	function input(label, value, hint) {
+		return field(label, E('input', { type:'text', value, autocomplete:'off', spellcheck:'false' }), hint);
+	}
+	function select(label, options, value) {
+		const el = field(label, E('select', {}, options.map(([key, name]) =>
+			E('option', { value:key }, text(name)))));
+		el.value = value;
+		return el;
+	}
+	const id = input('Идентификатор', current?.id ?? '', 'Латинские буквы, цифры, дефис, точка или подчёркивание.');
+	id.disabled = !!current;
+	const enabled = field('Включено', E('input',{type:'checkbox'}));
+	enabled.checked = current?.enabled ?? true;
+	const base = () => ({ id:id.value.trim(), enabled:enabled.checked });
+	if (section === 'listeners') {
+		const kind = select('Протокол', [['mixed','SOCKS + HTTP'],['mixed_udp','SOCKS + HTTP и UDP'],['http','HTTP']],
+			current?.kind ?? 'mixed');
+		const bind = input('Адрес прослушивания',current?.bind ?? '127.0.0.1',
+			'127.0.0.1 доступен на самом роутере. Адрес 0.0.0.0 или :: открывает прослушивание на IPv4 и IPv6.');
+		const port = input('Порт',current?.port ?? '10800');
+		const routes = [...refs.profiles.map(x=>({profile:x.id})),...refs.nodes.map(x=>({node:x.id})),'block','direct'];
+		const route = select('Маршрут',routes.map(r=>[JSON.stringify(r),routeName(r)]),
+			JSON.stringify(current?.route ?? routes[0]));
+		form.append(E('p',{},current?.authenticated ? 'Существующие данные авторизации сохранятся.' :
+			'Без авторизации. Ограничьте входящие подключения через firewall4.'));
+		return [form, () => {
+			if (!/^\d{1,5}$/.test(port.value) || +port.value < 1 || +port.value > 65535 || !route.value) throw 'invalid';
+			return {...base(),kind:kind.value,bind:bind.value.trim(),port:Number(port.value),
+				route:JSON.parse(route.value),authenticated:current?.authenticated ?? false};
+		}];
+	}
+	const s = current?.selector ?? { sources:[], ports:[], transport:'both' };
+	const bridge = input('Мост', s.bridge ?? '', 'Например, br-dkr-gw-dir. Пустое поле подходит для всех мостов.');
+	const sources = input('Источники',sourceList(s),'IP-адреса, сети CIDR или MAC-адреса через запятую.');
+	const ports = input('Порты назначения',portList(s),'Например, 443, 8000-8090. Пустое поле означает все порты.');
+	const transport = select('Протокол',[['both','TCP и UDP'],['tcp','TCP'],['udp','UDP']],s.transport);
+	const protect = current?.action?.protect;
+	const action = select('Действие',[['protect','Защитить'],['bypass','Напрямую, вне Kill Switch']],
+		current?.action === 'bypass' ? 'bypass' : 'protect');
+	const choices = rows => rows.map(r=>[r.id,r.id]);
+	const profile = select('Профиль',choices(refs.profiles),protect?.profile ?? refs.profiles[0]?.id);
+	const dns = select('DNS',choices(refs.dns),protect?.dns ?? refs.dns[0]?.id);
+	function sync() {
+		for (const el of [profile,dns]) el.parentElement.hidden = action.value === 'bypass';
+	}
+	action.addEventListener('change',sync);
+	sync();
+	const tokens = el => el.value.trim() ? el.value.split(',').map(t=>t.trim()) : [];
+	return [form, () => {
+		const selector = {
+			bridge:bridge.value.trim() || null, transport:transport.value,
+			sources:tokens(sources).map(v=>/^(?:[a-f\d]{2}:){5}[a-f\d]{2}$/i.test(v)?{mac:v}:{ip:v}),
+			ports:tokens(ports).map(v=>{
+				const range = /^(\d{1,5})(?:-(\d{1,5}))?$/.exec(v);
+				if (!range) throw 'invalid';
+				const start = Number(range[1]), end = Number(range[2] ?? start);
+				if (!start || end < start || end > 65535) throw 'invalid';
+				return {start,end};
+			})
+		};
+		if (action.value === 'bypass' && !selector.bridge && !selector.sources.length) throw 'scope';
+		return {...base(),selector,action:action.value === 'bypass' ? 'bypass' :
+			{protect:{profile:profile.value,dns:dns.value}}};
+	}];
+}
+
+function equal(a,b) {
+	if (a === b) return true;
+	if (!a || !b || typeof a !== 'object' || typeof b !== 'object' ||
+		Array.isArray(a) !== Array.isArray(b) || Object.keys(a).length !== Object.keys(b).length) return false;
+	return Object.keys(a).every(k=>Object.prototype.hasOwnProperty.call(b,k) && equal(a[k],b[k]));
+}
+
+return baseclass.extend({
+	create(api) {
+		const message = E('p',{role:'status'});
+		const body = E('div');
+		const tools = E('div',{'class':'minos-tools'});
+		const node = E('section',{id:'minos-access'},[tools,message,body]);
+		let epoch = 0, section, base, state, pending = false, approval, expiry, fresh = 0;
+		const tabs = [['acls','Правила доступа'],['listeners','Локальные прокси']];
+		const freshForApply = () => state?.canApply && state.revision === base && Date.now() < fresh && !document.hidden;
+		function invalidate() {
+			epoch++;
+			window.clearTimeout(expiry);
+			if (approval) api.cancel(approval).catch(()=>{});
+			approval = null;
+			body.replaceChildren();
+		}
+		function fail(reason) {
+			const messages = new Map([
+				['denied','Нет прав. Обновите страницу для проверки доступа.'],
+				['conflict','Настройки изменились. Откройте раздел снова.'],
+				['mismatch','Ответ службы не совпадает с запросом. Откройте раздел снова.'],
+				['expired_edit','Срок проверки истёк. Проверьте изменения снова.'],
+				['no_changes','Настройки не изменились.'],
+				['scope','Укажите мост или источники для исключения.'],
+				['invalid','Проверьте значения полей и диапазоны портов.'],
+				['malformed','Проверьте идентификатор, адреса, ссылки и занятость портов.'],
+				['uncertain','Результат неизвестен. Сверьте сохранённые настройки перед следующей правкой.']
+			]);
+			message.textContent = messages.get(reason) ?? 'Не удалось получить данные. Откройте раздел снова.';
+		}
+		function update(data,until) {
+			state = data;
+			fresh = until;
+			if (pending || !section) return;
+			if (base && state && state.revision !== base) {
+				invalidate();
+				base = null;
+				fail('conflict');
+			}
+			else if (approval && !freshForApply()) {
+				invalidate();
+				fail('expired_edit');
+			}
+		}
+		async function read(key,ticket) {
+			const rows = [];
+			let total;
+			do {
+				const page = await api.catalog({section:key,offset:rows.length});
+				if (ticket !== epoch || page.revision !== base) throw 'conflict';
+				if (page.section !== key || page.offset !== rows.length || !Number.isInteger(page.total) ||
+					page.total < 0 || page.total > 1024 || (total !== undefined && total !== page.total) ||
+					!Array.isArray(page.items) || page.items.length > 24 ||
+					rows.length + page.items.length > page.total || (!page.items.length && rows.length < page.total) ||
+					page.items.some(r=>typeof r?.id !== 'string')) throw 'mismatch';
+				total = page.total;
+				rows.push(...page.items);
+			} while (rows.length < total);
+			return rows;
+		}
+		async function open(key,notice='') {
+			if (pending) return;
+			invalidate();
+			const ticket = epoch;
+			section = key;
+			base = state?.revision;
+			for (const b of tools.children) b.setAttribute('aria-pressed',String(b.dataset.section === key));
+			if (!base) return fail('unavailable');
+			message.textContent = 'Загрузка…';
+			try {
+				const rows = await read(key,ticket);
+				if (ticket !== epoch) return;
+				message.textContent = notice || (key === 'acls' ?
+					'Сначала проверяются верхние правила. Прямые исключения обходят VPN и Kill Switch.' :
+					'Для подключения укажите адрес и порт прокси на устройстве. Входящий доступ задаётся в firewall4.');
+				if (api.edit) body.append(button('Добавить',()=>edit(null,rows.length),true));
+				if (!rows.length) body.append(E('p',{},'Записей пока нет.'));
+				rows.forEach((item,index)=>{
+					const actions = E('div',{'class':'minos-tools'});
+					const row = E('article',{},[E('strong',{},text(item.id)),E('p',{},text(describe(item))),actions]);
+					if (api.edit) {
+						const op = (op,index) => review({section,op,id:item.id,...(index == null ? {} : {index})}, item);
+						actions.append(button('Изменить',()=>edit(item,index)));
+						if (key === 'acls' && index) actions.append(button('Выше',()=>op('move',index-1)));
+						if (key === 'acls' && index < rows.length-1) actions.append(button('Ниже',()=>op('move',index+1)));
+						actions.append(button('Удалить',()=>op('remove')));
+					}
+					body.append(row);
+				});
+			} catch (error) {
+				if (epoch === ticket) { body.replaceChildren(); fail(error); }
+			}
+		}
+		async function edit(item,index) {
+			invalidate();
+			const ticket = epoch;
+			message.textContent = 'Загрузка…';
+			try {
+				const refs = {};
+				for (const key of ['profiles',section === 'acls' ? 'dns':'nodes'])
+					refs[key] = await read(key,ticket);
+				if (ticket !== epoch) return;
+				const [form,value] = fields(section,item,refs);
+				message.textContent = item ? 'Изменение записи' : 'Новая запись';
+				body.append(form,E('div',{'class':'minos-tools'},[
+					button('Проверить',()=>{
+						try {
+							const next = value();
+							review({section,op:item?'replace':'insert',id:next.id,...(item?{}:{index}),value:next},item);
+						} catch (error) { fail(error); }
+					},true),button('Отменить',()=>open(section))
+				]));
+			} catch (error) { if (epoch === ticket) fail(error); }
+		}
+		async function review(row,old) {
+			if (pending) return;
+			const ticket = ++epoch;
+			const revision = base;
+			body.inert = true;
+			try {
+				await api.authorize();
+				if (ticket !== epoch) return;
+				const reply = await api.review({version:1,base_revision:revision,patch:{row}});
+				if (ticket !== epoch) return;
+				if (reply.version !== 1 || reply.base_revision !== revision ||
+					typeof reply.edit_id !== 'string' || !/^[a-f0-9]{32}$/.test(reply.edit_id) ||
+					!equal(reply.changes,{row}) || !equal(reply.warnings,['access_change'])) throw 'mismatch';
+				approval = reply.edit_id;
+				const title = {insert:'Добавить',replace:'Изменить',move:'Переместить',remove:'Удалить'}[row.op];
+				message.textContent = title + ' «' + row.id + '»' + (row.index == null ? '' : ' на позицию ' + (row.index+1));
+				const agree = E('input',{type:'checkbox'});
+				const apply = button('Применить',()=>submit(ticket,agree),true);
+				apply.disabled = true;
+				agree.addEventListener('change',()=>{apply.disabled = !agree.checked || !freshForApply();});
+				body.replaceChildren();
+				if (old) body.append(E('p',{},text('Сейчас · ' + describe(old))));
+				if (row.value) body.append(E('p',{},text('После применения · ' + describe(row.value))));
+				body.append(E('p',{},section === 'listeners' ?
+					'Прямой прокси работает вне Kill Switch. Проверьте, кому разрешён доступ в firewall4.' :
+					'Исключения и порядок правил могут разрешить прямой выход в интернет без Kill Switch.'),
+					E('label',{},[agree,text(' Подтверждаю изменение доступа')]),
+					E('div',{'class':'minos-tools'},[apply,button('Отменить',()=>open(section))]));
+				if (!freshForApply()) body.append(E('p',{},'Для применения нужны подтверждённые данные службы.'));
+				expiry = window.setTimeout(()=>{if (ticket === epoch && !pending) {invalidate();fail('expired_edit');}},30000);
+			} catch (error) { if (ticket === epoch) fail(error); }
+			finally { body.inert = false; }
+		}
+		async function submit(ticket,agree) {
+			if (!agree.checked || pending || ticket !== epoch || !approval || !freshForApply()) return;
+			pending = true;
+			body.inert = true;
+			const id = approval;
+			let attempted = false;
+			try {
+				await api.authorize();
+				if (ticket !== epoch || !freshForApply() || !agree.checked) throw 'expired_edit';
+				attempted = true;
+				approval = null;
+				const answer = await api.submit({version:1,base_revision:base,edit_id:id,acknowledge_access:true});
+				if (typeof answer.revision !== 'string' || !/^\d+$/.test(answer.revision) ||
+					BigInt(answer.revision) !== BigInt(base)+1n) throw 'uncertain';
+				invalidate();
+				base = null;
+				message.textContent = 'Изменения применены. Обновляем настройки…';
+				await api.refresh();
+				if (state?.revision !== answer.revision) throw 'uncertain';
+				pending = false;
+				await open(section,'Настройки применены.');
+			} catch (error) {
+				invalidate(); base = null;
+				fail(attempted && !['denied','conflict','expired_edit'].includes(error) ? 'uncertain' : error);
+			} finally { pending = false; body.inert = false; }
+		}
+		for (const [key,label] of tabs) {
+			const b = button(label,()=>open(key));
+			b.dataset.section = key;
+			tools.append(b);
+		}
+		return {node,update};
+	}
+});

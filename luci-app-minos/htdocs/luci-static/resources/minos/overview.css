@@ -189,3 +189,47 @@ html[data-darkmode="true"] #minos-overview {
 	font-variant-numeric: tabular-nums;
 	opacity: .85;
 }
+
+#minos-access {
+	max-width: 72rem;
+	margin: 1.5rem auto;
+	padding: 0 .75rem;
+	line-height: 1.5;
+	overflow-wrap: anywhere;
+}
+#minos-access .minos-tools {
+	display: flex;
+	flex-wrap: wrap;
+	gap: .5rem;
+	margin: .75rem 0;
+}
+#minos-access button[aria-pressed=true] {
+	box-shadow: inset 0 -3px currentColor;
+}
+#minos-access article {
+	border-top: 1px solid color-mix(in srgb,currentColor 18%,transparent);
+	padding: .8rem 0 .25rem;
+}
+#minos-access label:not([hidden]) {
+	display: flex;
+	align-items: center;
+	gap: .5rem;
+	flex-wrap: wrap;
+}
+#minos-access .minos-fields label {
+	margin: .8rem 0 .3rem;
+}
+#minos-access .minos-fields span {
+	flex-basis: 12rem;
+}
+#minos-access .minos-fields input[type=text],
+#minos-access .minos-fields select {
+	max-width: 100%;
+	min-width: 0;
+	width: 25rem;
+	box-sizing: border-box;
+}
+#minos-access small {
+	display: block;
+	opacity: .85;
+}

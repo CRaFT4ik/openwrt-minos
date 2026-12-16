@@ -3,12 +3,14 @@
 'require poll';
 'require rpc';
 'require minos.overview as overview';
+'require minos.access as accessPanel';
 
 const access = rpc.declare({
 	object: 'session', method: 'access', params: ['scope', 'object', 'function'], reject: true
 });
 const status = rpc.declare({ object: 'minos', method: 'status', reject: true });
 const events = rpc.declare({ object: 'minos', method: 'events', reject: true });
+const catalog = rpc.declare({ object:'minos', method:'catalog', params:['payload'], reject:true });
 const review = rpc.declare({ object: 'minos', method: 'review', params: ['tab', 'payload'], reject: true });
 const submit = rpc.declare({ object: 'minos', method: 'submit', params: ['tab', 'payload'], reject: true });
 const cancel = rpc.declare({ object: 'minos', method: 'cancel', params: ['tab', 'payload'], reject: true });
@@ -86,7 +88,7 @@ function journal() {
 		['started', _('Служба Minos запущена')],
 		['applied', _('Настройки применены')],
 		['rejected', _('Изменения отклонены')],
-		['uncertain', _('Результат применения неизвестен')],
+		['uncertain', _('Служба не смогла подтвердить состояние настроек')],
 		['client_vpn', _('Клиенты используют VPN')],
 		['client_direct', _('Клиенты выходят напрямую')],
 		['client_blocked', _('Выход клиентов заблокирован')],
@@ -179,6 +181,17 @@ return view.extend({
 
 	render([tab, initial]) {
 		const log = journal();
+		const rowTab = tab && Array.from(window.crypto.getRandomValues(new Uint8Array(16)),
+			n => n.toString(16).padStart(2,'0')).join('');
+		const rows = accessPanel.create({
+			edit: !!rowTab,
+			authorize: verifyPermissions,
+			catalog: body => request(catalog,JSON.stringify(body)),
+			review: body => request(review,rowTab,JSON.stringify(body)),
+			cancel: edit_id => request(cancel,rowTab,JSON.stringify({edit_id})),
+			submit: body => request(submit,rowTab,JSON.stringify(body)),
+			refresh
+		});
 		let epoch = 0, submitting = false, expiry, freshUntil;
 		const panel = overview.create({
 			canEdit: !!tab,
@@ -219,10 +232,12 @@ return view.extend({
 			const remaining = Math.min(5000, expires - Date.now());
 			if (data && remaining > 0) {
 				panel.update(data);
-				expiry = window.setTimeout(() => panel.update(null), remaining);
+				rows.update(data,expires);
+				expiry = window.setTimeout(() => {panel.update(null); rows.update(null,0);}, remaining);
 			}
 			else {
 				panel.update(null, error);
+				rows.update(null,0);
 			}
 		}
 		async function refresh() {
@@ -243,6 +258,6 @@ return view.extend({
 		display(initial);
 		poll.add(log.refresh, 3);
 		poll.add(refresh, 3);
-		return [E('link', { rel: 'stylesheet', href: L.resource('minos/overview.css') }), panel.node, log.node];
+		return [E('link', { rel: 'stylesheet', href: L.resource('minos/overview.css') }), panel.node, rows.node, log.node];
 	}
 });
