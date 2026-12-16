@@ -100,15 +100,34 @@ impl Receipt {
     /// Supply the independently established active scope, never fields
     /// taken from the snapshot being checked. Recheck before any transition.
     pub fn reopen(saved: &[u8; 32], scope: Scope, list: &[u8]) -> Result<Nft> {
+        Self::verified(saved, scope, list).map(|(state, _)| state)
+    }
+    pub(super) fn verified(saved: &[u8; 32], scope: Scope, list: &[u8]) -> Result<(Nft, u32)> {
         let current = Snapshot::parse(list, false)?;
         if *saved != current.digest(scope) {
             return Err(Error::Changed);
         }
-        Ok(if current.chains.contains_key("guard") {
-            Nft::OwnedGuarded
-        } else {
-            Nft::Owned
-        })
+        // Installation verified this exact first statement against the sealed
+        // compiler mask. Only extract it after matching the complete digest.
+        let first = current
+            .chains
+            .get("pre")
+            .and_then(|c| c.rules.first())
+            .ok_or(Invalid)?;
+        let clear = first
+            .pointer("/expr/1/mangle/value/&/1")
+            .and_then(Value::as_u64)
+            .and_then(|x| u32::try_from(x).ok())
+            .ok_or(Invalid)?;
+        require((!clear).count_ones() == 3)?;
+        Ok((
+            if current.chains.contains_key("guard") {
+                Nft::OwnedGuarded
+            } else {
+                Nft::Owned
+            },
+            !clear,
+        ))
     }
 }
 

@@ -6,12 +6,12 @@ use super::{
 use crate::transit::{Nft, Policy};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use Error::Invalid;
 
 /// Compare two complete, fresh numeric listings from the same locked namespace.
 /// None requires absence. Supply the active receipt and independent scope otherwise.
-/// This proves only nft ownership and compatibility with the proposed mark mask.
+/// This proves only nft ownership and compatibility with both active and proposed mark masks.
 /// Before activation independently check legacy xtables, tc/BPF, software and
 /// hardware offload, RPDB, NAT/publications and actual topology. Hold writer
 /// exclusion across the transition. Equal listings cannot exclude ABA changes.
@@ -40,7 +40,8 @@ fn inspect(mask: u32, active: Active<'_>, bytes: &[u8]) -> Result<(Nft, [u8; 32]
     let mut tables = BTreeSet::new();
     let mut handles = BTreeSet::new();
     let mut chains = BTreeSet::new();
-    let mut targets = BTreeSet::new();
+    let mut raw_output = BTreeSet::new();
+    let mut rules = Vec::new();
     let mut regular = BTreeSet::new();
     for entry in objects {
         let (kind, v) = single(entry)?;
@@ -98,34 +99,52 @@ fn inspect(mask: u32, active: Active<'_>, bytes: &[u8]) -> Result<(Nft, [u8; 32]
                             },
                     )?;
                 }
+                if base
+                    && family != "ip6"
+                    && v["hook"] == "output"
+                    && v["type"] == "filter"
+                    && v["prio"] == -300
+                    && v["policy"] == "accept"
+                {
+                    raw_output.insert((scope.clone(), chain.to_owned()));
+                }
                 if !base {
                     regular.insert((scope.clone(), chain.to_owned()));
                 }
                 require(chains.insert((scope, chain.to_owned())))?;
             }
             "rule" => {
-                require(
-                    count == 5 && chains.contains(&(scope.clone(), name(&v["chain"])?.to_owned())),
-                )?;
+                let source = (scope, name(&v["chain"])?.to_owned());
+                require(count == 5 && chains.contains(&source))?;
                 let expr = entry["rule"]["expr"]
                     .as_array_mut()
                     .filter(|a| !a.is_empty())
                     .ok_or(Invalid)?;
-                check_rule(expr, mask, scope, &mut targets)?;
+                rules.push((source, expr));
             }
             _ => return Err(Invalid),
         }
     }
-    require(targets.is_subset(&regular))?;
-    let state = match (active, owned.len()) {
-        (None, 1) => Nft::Absent,
-        (Some((saved, scope)), 2..) => Receipt::reopen(
+    let (state, live_mask) = match (active, owned.len()) {
+        (None, 1) => (Nft::Absent, 0),
+        (Some((saved, scope)), 2..) => Receipt::verified(
             saved,
             scope,
             &serde_json::to_vec(&json!({"nftables":owned})).map_err(|_| Invalid)?,
         )?,
         _ => return Err(Error::Changed),
     };
+    let mut graph = Graph::default();
+    for (source, expr) in rules {
+        check_rule(
+            expr,
+            mask | live_mask,
+            &source,
+            raw_output.contains(&source),
+            &mut graph,
+        )?;
+    }
+    graph.validate(&regular)?;
     let mut hash = Sha256::new();
     serde_json::to_writer(&mut hash, &entries).map_err(|_| Invalid)?;
     Ok((state, hash.finalize().into()))
@@ -154,7 +173,7 @@ fn write(v: &Value, mask: u32) -> Result<()> {
     }
     require(mark(key))?;
     // Walk back to the same register. Every intervening bitwise operation
-    // must independently preserve all three reserved bits.
+    // must independently preserve every active and proposed reserved bit.
     while value != key {
         let (op, args) = single(value).map_err(|_| Error::Conflict)?;
         if !matches!(op, "&" | "|" | "^") {
@@ -177,7 +196,10 @@ fn write(v: &Value, mask: u32) -> Result<()> {
 }
 
 fn operand(v: &Value, mask: u32) -> Result<()> {
-    if v.is_u64() || v.is_string() {
+    if v.is_u64()
+        || v.as_str()
+            .is_some_and(|s| !s.is_empty() && !s.starts_with('@'))
+    {
         return Ok(());
     }
     if mark(v) {
@@ -200,7 +222,7 @@ fn operand(v: &Value, mask: u32) -> Result<()> {
                 && matches!(
                     (name(&arg["protocol"])?, name(&arg["field"])?),
                     ("ip" | "ip6", "saddr" | "daddr")
-                        | ("tcp" | "udp", "sport" | "dport")
+                        | ("tcp" | "udp" | "th", "sport" | "dport")
                         | ("tcp", "flags")
                         | ("icmp" | "icmpv6", "type" | "code")
                 ),
@@ -224,10 +246,26 @@ fn operand(v: &Value, mask: u32) -> Result<()> {
                 }
                 return Ok(());
             }
+            // nft renders a union of TCP flag constants as a flat n-ary OR.
+            if *a == json!({"payload":{"protocol":"tcp","field":"flags"}}) && fields(b, &["|"]) {
+                let flags = array(&b["|"])?;
+                return require(
+                    flags.len() >= 2
+                        && flags.len() <= 8
+                        && flags
+                            .iter()
+                            .all(|n| word(n).is_ok_and(|w| w <= 255 && w.is_power_of_two())),
+                );
+            }
             operand(a, mask)?;
             operand(b, mask)
         }
-        "set" | "concat" | "|" => array(arg)?.iter().try_for_each(|v| operand(v, mask)),
+        "set" | "concat" | "|" => {
+            let items = array(arg)?;
+            require(op == "set" || items.len() >= 2)?;
+            require(op != "|" || items.len() == 2)?;
+            items.iter().try_for_each(|v| operand(v, mask))
+        }
         _ => Err(Invalid),
     }
 }
@@ -236,17 +274,38 @@ type Table = (String, String);
 fn check_rule(
     expr: &mut [Value],
     mask: u32,
-    scope: Table,
-    targets: &mut BTreeSet<(Table, String)>,
+    source: &Chain,
+    raw_output: bool,
+    graph: &mut Graph,
 ) -> Result<()> {
+    if expr.iter().any(|s| s.get("notrack").is_some()) {
+        return require(raw_output && local_dns(expr));
+    }
+    if expr.iter().any(|s| s.get("redirect").is_some()) {
+        require(dns_redirect(expr))?;
+    }
     for stmt in expr {
         let (op, arg) = single(stmt)?;
         match op {
+            "redirect" => require(*arg == json!({"port":53}))?,
+            "dnat" => {
+                let addr = name(&arg["addr"])?
+                    .parse::<std::net::IpAddr>()
+                    .map_err(|_| Invalid)?;
+                let ((table_family, _), _) = source;
+                let family = if addr.is_ipv4() { "ip" } else { "ip6" };
+                require(
+                    fields(arg, &["family", "addr", "port"])
+                        && arg["family"] == family
+                        && (table_family == "inet" || table_family == family)
+                        && (1..=65535).contains(&word(&arg["port"])?),
+                )?;
+            }
             "flow" => return Err(Error::Offload),
             "accept" | "drop" | "return" | "masquerade" => require(arg.is_null())?,
             "jump" | "goto" => {
                 require(fields(arg, &["target"]))?;
-                targets.insert((scope.clone(), name(&arg["target"])?.to_owned()));
+                graph.add(source, (source.0.clone(), name(&arg["target"])?.to_owned()));
             }
             "counter" => {
                 require(
@@ -278,11 +337,13 @@ fn check_rule(
                     fields(arg, &["op", "left", "right"])
                         && matches!(name(&arg["op"])?, "==" | "!=" | "in"),
                 )?;
+                require(arg["left"].is_object())?;
                 operand(&arg["left"], mask)?;
                 operand(&arg["right"], mask)?;
             }
             "vmap" => {
                 require(fields(arg, &["key", "data"]) && fields(&arg["data"], &["set"]))?;
+                require(arg["key"].is_object())?;
                 operand(&arg["key"], mask)?;
                 for pair in array(&arg["data"]["set"])? {
                     let [key, verdict] = array(pair)? else {
@@ -301,4 +362,95 @@ fn check_rule(
         }
     }
     Ok(())
+}
+
+fn port_literals(value: &Value) -> bool {
+    let valid = |v: &Value| v.as_u64().is_some_and(|p| (1..=65535).contains(&p));
+    if valid(value) {
+        return true;
+    }
+    let Some(ports) = value["set"].as_array() else {
+        return false;
+    };
+    let mut seen = BTreeSet::new();
+    fields(value, &["set"])
+        && (1..=65535).contains(&ports.len())
+        && ports.iter().all(|v| valid(v) && seen.insert(v.as_u64()))
+}
+
+fn payload_eq(stmt: &Value, protocol: &str, field: &str, right: &Value) -> bool {
+    *stmt
+        == json!({"match":{
+            "op":"==",
+            "left":{"payload":{"protocol":protocol,"field":field}},
+            "right":right
+        }})
+}
+
+// Only screen mark and tracking effects here. The controller must separately
+// reconcile the actual loopback listeners and NAT targets with its inventory.
+fn local_dns(expr: &[Value]) -> bool {
+    let [transport, ports, network, action] = expr else {
+        return false;
+    };
+    let tcp_udp = json!({"match":{
+        "op":"==","left":{"meta":{"key":"l4proto"}},"right":{"set":[6,17]}
+    }});
+    let loopback = json!({"prefix":{"addr":"127.0.0.0","len":8}});
+    let literals = &ports["match"]["right"];
+    *action == json!({"notrack":null})
+        && *transport == tcp_udp
+        && port_literals(literals)
+        && [("dport", "daddr"), ("sport", "saddr")]
+            .iter()
+            .any(|(port, addr)| {
+                payload_eq(ports, "th", port, literals)
+                    && payload_eq(network, "ip", addr, &loopback)
+            })
+}
+
+fn dns_redirect(expr: &[Value]) -> bool {
+    let [filter, counter, redirect] = expr else {
+        return false;
+    };
+    counter.get("counter").is_some()
+        && redirect.get("redirect").is_some()
+        && ["tcp", "udp"]
+            .iter()
+            .any(|proto| payload_eq(filter, proto, "dport", &json!(53)))
+}
+
+type Chain = (Table, String);
+#[derive(Default)]
+struct Graph {
+    edges: BTreeMap<Chain, Vec<Chain>>,
+    incoming: BTreeMap<Chain, usize>,
+}
+impl Graph {
+    fn add(&mut self, source: &Chain, target: Chain) {
+        self.incoming.entry(source.clone()).or_default();
+        *self.incoming.entry(target.clone()).or_default() += 1;
+        self.edges.entry(source.clone()).or_default().push(target);
+    }
+    // Kahn's algorithm avoids recursion even for adversarial chain depth.
+    fn validate(mut self, regular: &BTreeSet<Chain>) -> Result<()> {
+        let mut ready = Vec::new();
+        for (chain, count) in &self.incoming {
+            if *count == 0 {
+                ready.push(chain.clone());
+            } else {
+                require(regular.contains(chain))?;
+            }
+        }
+        while let Some(source) = ready.pop() {
+            for target in self.edges.remove(&source).unwrap_or_default() {
+                let count = self.incoming.get_mut(&target).ok_or(Invalid)?;
+                *count -= 1;
+                if *count == 0 {
+                    ready.push(target);
+                }
+            }
+        }
+        require(self.edges.is_empty())
+    }
 }

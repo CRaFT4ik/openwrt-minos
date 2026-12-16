@@ -90,3 +90,13 @@ fn process_bounds() {
         Err(Error::Io)
     );
 }
+
+#[test]
+fn rejects_stderr_and_enforces_deadline_after_stdout_eof() {
+    let mut noisy = Command::new("/usr/bin/python3");
+    noisy.args(["-I", "-c", "import os; os.write(2,b'warning')"]);
+    assert_eq!(read(noisy, Duration::from_secs(2)), Err(Error::Io));
+    let mut stalled = Command::new("/usr/bin/python3");
+    stalled.args(["-I", "-c", "import os,time; os.close(1); time.sleep(10)"]);
+    assert_eq!(read(stalled, Duration::from_millis(200)), Err(Error::Limit));
+}

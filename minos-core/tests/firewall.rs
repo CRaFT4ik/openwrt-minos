@@ -417,11 +417,13 @@ fn vm_fw4() {
         ))
         .unwrap()
     };
-    let a = read("fw4");
-    assert!(matches!(
-        assess(&Policy::default(), None, &a, &a),
-        Ok(Nft::Absent)
-    ));
+    for kind in ["doh", "docker", "ports", "fw4"] {
+        let a = read(kind);
+        assert!(matches!(
+            assess(&Policy::default(), None, &a, &a),
+            Ok(Nft::Absent)
+        ));
+    }
     let b = read("flow");
     assert!(matches!(
         assess(&Policy::default(), None, &b, &b),
@@ -468,5 +470,131 @@ fn xt_compatibility_is_narrow() {
     ] {
         let v = docker(json!([{"xt":{"type":mode,"name":name}}]));
         assert_eq!(check_pair(&v, &v).is_ok(), safe);
+    }
+}
+
+#[test]
+fn transition_protects_active_and_candidate_bits() {
+    let p = Policy::default();
+    let mut c = capture(fixture());
+    let r = Receipt::install(
+        &transit::compile(&p, &Inventory::default()).unwrap(),
+        SCOPE,
+        &mut c,
+    )
+    .unwrap();
+    let active = Some((&r.bytes(), SCOPE));
+    let candidate = Policy {
+        trusted: 1 << 27,
+        ..p
+    };
+    let pair = |reg: &str, bit: u32, n: u64| {
+        let key = json!({reg:{"key":"mark"}});
+        let mut v = docker(
+            json!([{"counter":{"bytes":n,"packets":1}},{"mangle":{"key":key,"value":{"|":[key,bit]}}}]),
+        );
+        let live: Value = serde_json::from_slice(&c.1).unwrap();
+        v["nftables"]
+            .as_array_mut()
+            .unwrap()
+            .extend_from_slice(&live["nftables"].as_array().unwrap()[1..]);
+        serde_json::to_vec(&v).unwrap()
+    };
+    for reg in ["meta", "ct"] {
+        assert!(matches!(
+            assess(
+                &candidate,
+                active,
+                &pair(reg, 1, 0),
+                &pair(reg, 1, u64::MAX)
+            ),
+            Ok(Nft::OwnedGuarded)
+        ));
+        for bit in [1 << 25, 1 << 27] {
+            let v = pair(reg, bit, 0);
+            assert!(matches!(
+                assess(&candidate, active, &v, &v),
+                Err(Error::Conflict)
+            ));
+        }
+    }
+}
+#[test]
+fn rejects_malformed_operands_and_cyclic_targets() {
+    for (left, right) in [
+        (json!("@set"), json!(1)),
+        (json!({"meta":{"key":"iifname"}}), json!("@set")),
+        (json!({"|":[1,2,4]}), json!(1)),
+        (json!({"|":[1]}), json!(1)),
+        (json!({"concat":[1]}), json!(1)),
+    ] {
+        let v = docker(json!([{"match":{"left":left,"right":right,"op":"=="}}]));
+        assert!(check_pair(&v, &v).is_err());
+    }
+    for op in ["jump", "goto"] {
+        let mut v = docker(json!([{op:{"target":"DOCKER"}}]));
+        assert!(check_pair(&v, &v).is_err());
+        let a = v["nftables"].as_array_mut().unwrap();
+        a[5]["rule"]["expr"][0][op]["target"] = json!("other");
+        a.insert(
+            4,
+            json!({"chain":{"family":"ip","table":"filter","name":"other","handle":5}}),
+        );
+        a.push(json!({"rule":{"family":"ip","table":"filter","chain":"other","handle":6,"expr":[{"jump":{"target":"DOCKER"}}]}}));
+        assert!(check_pair(&v, &v).is_err());
+    }
+}
+
+#[test]
+fn only_loopback_dns_output_can_skip_tracking() {
+    let mut v = docker(
+        json!([{"match":{"op":"==","left":{"meta":{"key":"l4proto"}},"right":{"set":[6,17]}}},
+ {"match":{"op":"==","left":{"payload":{"protocol":"th","field":"dport"}},"right":{"set":[5053,5054]}}},
+ {"match":{"op":"==","left":{"payload":{"protocol":"ip","field":"daddr"}},"right":{"prefix":{"addr":"127.0.0.0","len":8}}}},{"notrack":null}]),
+    );
+    v["nftables"].as_array_mut().unwrap().remove(4);
+    v["nftables"][3]["chain"] = json!({"family":"ip","table":"filter","name":"DOCKER","handle":2,"type":"filter","hook":"output","prio":-300,"policy":"accept"});
+    assert!(check_pair(&v, &v).is_ok());
+    for ports in [
+        json!(8053),
+        json!({"set":[5053,5054,5055]}),
+        json!({"set":[4053,8053]}),
+    ] {
+        let mut b = v.clone();
+        b["nftables"][4]["rule"]["expr"][1]["match"]["right"] = ports;
+        assert!(check_pair(&b, &b).is_ok());
+    }
+    for (path, val) in [
+        ("/3/chain/hook", json!("prerouting")),
+        ("/4/rule/expr/2/match/right/prefix/len", json!(0)),
+        ("/4/rule/expr/1/match/right/set/0", json!(5054)),
+        ("/4/rule/expr/1/match/right/set/0", json!(65536)),
+        ("/4/rule/expr/1/match/right", json!(0)),
+        ("/4/rule/expr/1/match/right", json!({"set":[]})),
+        ("/4/rule/expr", json!([{"notrack":null}])),
+    ] {
+        let mut b = v.clone();
+        *b["nftables"].pointer_mut(path).unwrap() = val;
+        assert!(check_pair(&b, &b).is_err());
+    }
+}
+#[test]
+fn restricted_dns_redirect_and_constant_dnat() {
+    for (port, action) in [
+        (53, json!({"redirect":{"port":53}})),
+        (
+            443,
+            json!({"dnat":{"family":"ip","addr":"192.0.2.3","port":443}}),
+        ),
+    ] {
+        let mut v = docker(
+            json!([{"match":{"op":"==","left":{"payload":{"protocol":"tcp","field":"dport"}},"right":port}},{"counter":{"bytes":0,"packets":0}},action]),
+        );
+        assert!(check_pair(&v, &v).is_ok());
+        let arg = if port == 53 { "redirect" } else { "dnat" };
+        for val in [json!(0), json!(65536), json!({"meta":{"key":"mark"}})] {
+            v["nftables"][5]["rule"]["expr"][2][arg]["port"] = val;
+            assert!(check_pair(&v, &v).is_err());
+        }
     }
 }
