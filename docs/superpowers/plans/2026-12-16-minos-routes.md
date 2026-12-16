@@ -15,5 +15,5 @@
 
 **Files:** minos-core/src/draft*, minos-core/src/service*, minos-cli/src/rpc.rs, luci-app-minos, lab/ui, service tests and docs/luci.md.
 
-- [ ] Verify inserts, multi-condition edits, default route changes, reordered profile bindings, missing and cyclic references, stale approvals and deletion safety. Test RPC, Chromium, and real disposable guest.
-- [ ] Extend paging and typed approvals. Implement accessible rule and profile forms and review summaries. Explain effects of OR vs AND, priorities, direct routing and DNS options. Run targeted tests, QA and architecture review.
+- [x] Verify inserts, multi-condition edits, default route changes, reordered profile bindings, missing and cyclic references, stale approvals and deletion safety. Test RPC, Chromium, and real disposable guest.
+- [x] Extend paging and typed approvals. Implement accessible rule and profile forms and review summaries. Explain effects of OR vs AND, priorities, direct routing and DNS options. Run targeted tests, QA and architecture review.
