@@ -765,6 +765,110 @@ mod jobs {
         }
 
         #[test]
+        fn generation_covers_each_visible_attempt_and_pending_decision() {
+            use sha2::{Digest, Sha256};
+            let root = Root::new();
+            let mut store = root.open();
+            let mut d = document(2);
+            for job in &mut d.subscriptions {
+                job.schedule.automatic = true;
+            }
+            store.stage(d.clone(), 0).unwrap();
+            store.confirm(1).unwrap();
+            let mut r = store.schedule().unwrap();
+            let jobs = Jobs::new(&d).unwrap();
+            let c = local("UTC0");
+            let now = tick(DUE);
+            let path = root.0.join("schedule");
+            let check = |store: &Store, generation: u64| {
+                assert_eq!(store.schedule().unwrap().generation(), generation);
+                let original = fs::read(&path).unwrap();
+                let json = std::str::from_utf8(&original[..original.len() - 32]).unwrap();
+                let mut bytes = json
+                    .replace(
+                        &format!("\"generation\":{generation}"),
+                        &format!("\"generation\":{}", generation - 1),
+                    )
+                    .into_bytes();
+                let digest = Sha256::digest(&bytes);
+                bytes.extend_from_slice(&digest);
+                fs::write(&path, bytes).unwrap();
+                assert!(
+                    store.schedule().is_err(),
+                    "accepted generation {}",
+                    generation - 1
+                );
+                fs::write(&path, original).unwrap();
+            };
+            let first = r.poll(&mut store, &jobs, &c, now).unwrap().unwrap();
+            r.complete(&mut store, &jobs, &c, now, &first, Outcome::Success)
+                .unwrap();
+            check(&store, 2);
+            let second = r.poll(&mut store, &jobs, &c, now).unwrap().unwrap();
+            check(&store, 3);
+            r.complete(&mut store, &jobs, &c, now, &second, Outcome::Transient)
+                .unwrap();
+            check(&store, 4);
+            let retry = r
+                .poll(&mut store, &jobs, &c, tick(DUE + 60))
+                .unwrap()
+                .unwrap();
+            check(&store, 5);
+            r.complete(
+                &mut store,
+                &jobs,
+                &c,
+                tick(DUE + 77),
+                &retry,
+                Outcome::Transient,
+            )
+            .unwrap();
+            check(&store, 6);
+            let last = tick(DUE + 377);
+            let retry = r.poll(&mut store, &jobs, &c, last).unwrap().unwrap();
+            check(&store, 7);
+            r.begin_activation(&mut store, &jobs, &c, last, &retry)
+                .unwrap();
+            check(&store, 8);
+            r.complete(&mut store, &jobs, &c, last, &retry, Outcome::Success)
+                .unwrap();
+            assert_eq!(store.schedule().unwrap().generation(), 9);
+        }
+
+        #[test]
+        fn exhausted_retry_requires_six_generations_and_elapsed_backoff() {
+            use sha2::{Digest, Sha256};
+            let root = Root::new();
+            let (mut store, d) = root.configured();
+            let mut r = store.schedule().unwrap();
+            let jobs = Jobs::new(&d).unwrap();
+            let c = local("UTC0");
+            for delta in [0, 60, 360] {
+                let t = tick(DUE + delta);
+                let p = r.poll(&mut store, &jobs, &c, t).unwrap().unwrap();
+                r.complete(&mut store, &jobs, &c, t, &p, Outcome::Transient)
+                    .unwrap();
+            }
+            assert_eq!(store.schedule().unwrap().generation(), 6);
+            let path = root.0.join("schedule");
+            let original = fs::read(&path).unwrap();
+            let json = std::str::from_utf8(&original[..original.len() - 32]).unwrap();
+            for altered in [
+                json.replace("\"generation\":6", "\"generation\":2"),
+                json.replace(
+                    &format!("\"last_attempt\":{}", DUE + 360),
+                    &format!("\"last_attempt\":{}", DUE + 359),
+                ),
+            ] {
+                let mut bytes = altered.into_bytes();
+                let digest = Sha256::digest(&bytes);
+                bytes.extend_from_slice(&digest);
+                fs::write(&path, bytes).unwrap();
+                assert!(store.schedule().is_err());
+            }
+        }
+
+        #[test]
         fn reject_inconsistent_state_even_with_updated_checksum() {
             use sha2::{Digest, Sha256};
             let root = Root::new();

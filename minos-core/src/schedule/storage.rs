@@ -71,12 +71,17 @@ impl Row {
             return false;
         };
         let nominal = i64::from(slot.day) * 86400;
-        if !(1..=3).contains(&self.attempts)
-            || self.through != Some(slot.day)
+        let minimum_delay = match self.attempts {
+            1 => 0,
+            2 => 60,
+            3 => 60 + 300,
+            _ => return false,
+        };
+        if self.through != Some(slot.day)
             || !valid_time(slot.unix)
             || !valid_time(last)
             || self.since > slot.unix
-            || slot.unix > last
+            || slot.unix + minimum_delay > last
             || !(nominal - 93600..nominal + 86400 + 93600).contains(&slot.unix)
         {
             return false;
@@ -141,14 +146,34 @@ impl Scheduler {
             }
             _ => {}
         }
+        // Each visible settled attempt required a grant and a result.
+        // Deleted or edited rows can erase history, so this is a minimum.
+        let mut minimum = 0u64;
+        for (key, row) in &b.rows {
+            if !row.valid() {
+                return false;
+            }
+            minimum += 2 * u64::from(row.attempts);
+            if matches!(row.phase, Phase::Checking | Phase::Activating) {
+                if !self.active.as_ref().is_some_and(|a| {
+                    a.key == *key && a.pending.activating == (row.phase == Phase::Activating)
+                }) {
+                    return false;
+                }
+                // Count this open attempt once below, even if its row
+                // has been removed or replaced since admission.
+                minimum -= 2;
+            }
+        }
         if let Some(active) = &self.active {
             let p = active.pending;
+            // All settled attempts necessarily predate the pending one.
+            minimum += if p.activating { 2 } else { 1 };
             if self.cursor != Some(active.key)
-                || p.generation == 0
+                || p.generation < minimum
                 || p.generation > self.generation
                 || p.revision > b.revision
                 || (p.revision == b.revision) != (p.generation == self.generation)
-                || (p.activating && p.generation < 2)
             {
                 return false;
             }
@@ -161,13 +186,7 @@ impl Scheduler {
                 return false;
             }
         }
-        b.rows.iter().all(|(key, row)| {
-            row.valid()
-                && (!matches!(row.phase, Phase::Checking | Phase::Activating)
-                    || self.active.as_ref().is_some_and(|a| {
-                        a.key == *key && a.pending.activating == (row.phase == Phase::Activating)
-                    }))
-        })
+        self.generation >= minimum
     }
 
     fn matches_jobs(&self, jobs: &Jobs<'_>) -> Result<()> {
@@ -479,7 +498,7 @@ mod tests {
                     through: Some(day),
                     slot: Some(Occurrence { day, unix }),
                     attempts: 2,
-                    last_attempt: Some(unix),
+                    last_attempt: Some(unix + 60),
                     phase: Phase::Backoff,
                     retry_at: Some(unix + 600),
                 },
