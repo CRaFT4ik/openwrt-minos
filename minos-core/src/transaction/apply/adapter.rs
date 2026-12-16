@@ -369,6 +369,9 @@ impl<S: Environment> Runtime for Adapter<S> {
         self.active = None;
         self.pending = None;
         self.machine.stop_owned();
+        // A latched controller will not poll again. Return the independent
+        // writer to the watcher without removing any kernel protection.
+        self.machine.log.writer.shield = None;
     }
     fn prepare(&mut self, phase: Preparation<'_>) -> Prepared {
         self.stage(phase).unwrap_or(Prepared::Uncertain)

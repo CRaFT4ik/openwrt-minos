@@ -269,6 +269,55 @@ class Transaction(unittest.TestCase):
                 if driver.poll() is None:
                     driver.kill()
 
+    def test_quarantined_handoff(self):
+        from lab import test_topology
+        setup = test_topology.KernelTopology()
+        setup.setUp()
+        self.addCleanup(setup.doCleanups)
+        setup.setup_policy()
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        rescue = root / "rescue"
+        rescue.mkdir(mode=0o700)
+        binary = os.environ["MINOS_TRANSACTION_LAB"]
+
+        def guard(action):
+            result = setup.net.run("router", ["env", "MINOS_RESCUE_LAB=isolated",
+                                   f"MINOS_RESCUE_DIR={rescue}", f"MINOS_RESCUE_ACTION={action}",
+                                   binary, "--ignored", "--exact", "rescue::tests::kernel", "--nocapture"])
+            self.assertIn("1 passed", result.stdout)
+
+        guard("install")
+        guard("fixture-admit")
+        cmd = ["ip", "netns", "exec", setup.net.names["router"], "env",
+               "MINOS_TRANSACTION_LAB=isolated", "MINOS_HANDOFF=1", f"MINOS_RECOVERY_PATH={root}",
+               "MINOS_RECOVERY=factory-uncertain", binary, "--ignored", "--exact",
+               "transaction::apply::tests::recovery", "--nocapture"]
+        with subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                              stderr=subprocess.STDOUT) as driver:
+            try:
+                output = b""
+                end = time.monotonic() + 50
+                while b"quarantined" not in output.splitlines():
+                    self.assertTrue(select.select([driver.stdout], [], [], max(0, end-time.monotonic()))[0], output)
+                    block = os.read(driver.stdout.fileno(), 4096)
+                    self.assertTrue(block, output)
+                    output += block
+                with (rescue / "writer").open("rb") as lock:
+                    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                guard("verify")
+                for loss in ["ip -4 rule del pref 1 not iif lo prohibit protocol 243",
+                             "nft delete table inet minos_rescue"]:
+                    setup.command(loss)
+                    guard("invalid")
+                    guard("maintain")
+                    guard("verify")
+                output += driver.communicate(b"continue\n", timeout=10)[0]
+                self.assertEqual(driver.returncode, 0, output)
+                self.assertIn(b"1 passed", output)
+            finally:
+                if driver.poll() is None:
+                    driver.kill()
+
     def test_partial_handoff(self):
         with mock.patch.dict(os.environ, MINOS_HANDOFF="1"):
             self.crash("partial")
