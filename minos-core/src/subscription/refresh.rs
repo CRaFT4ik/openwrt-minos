@@ -309,11 +309,21 @@ impl Refresh<'_> {
     /// must cover the exact candidate and actual trusted runtime. Preserve
     /// the firewall barrier and latest confirmed generation on error.
     /// On uncertain storage failure reopen the store for normal recovery.
+    #[cfg(any(test, debug_assertions))]
     pub fn stage(
         self,
         store: &mut Store,
         grant: Approval<'_>,
         preflight: impl FnOnce(&Document) -> bool,
+    ) -> Result<Option<u64>, Error> {
+        self.stage_checked(store, grant, preflight, || true)
+    }
+    pub(crate) fn stage_checked(
+        self,
+        store: &mut Store,
+        grant: Approval<'_>,
+        preflight: impl FnOnce(&Document) -> bool,
+        admit: impl FnOnce() -> bool,
     ) -> Result<Option<u64>, Error> {
         let next = store.refresh_next(self.source).map_err(storage)?;
         if !self.changes.changed() || matches!(grant, Approval::CheckOnly) {
@@ -332,7 +342,7 @@ impl Refresh<'_> {
             return Err(Error::Conflict);
         }
         store
-            .stage_refresh(self.candidate, self.source.revision)
+            .stage_refresh(self.candidate, self.source.revision, admit)
             .map(Some)
             .map_err(storage)
     }

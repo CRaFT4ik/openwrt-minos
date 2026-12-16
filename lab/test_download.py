@@ -1,4 +1,5 @@
 """Synthetic TLS lab. Run via unittest under unshare -n with MINOS_DOWNLOAD_LAB."""
+import base64
 import os
 import socket
 import ssl
@@ -26,6 +27,11 @@ class TestDownload(unittest.TestCase):
     def test_isolated_tls(self):
         isolated()
         sp.run(["unshare", "-n", sys.executable, __file__], timeout=50, check=True)
+
+
+    def test_isolated_routes(self):
+        isolated()
+        sp.run(["unshare", "-n", sys.executable, __file__, "routes"], timeout=55, check=True)
 
 
 def certificates():
@@ -169,15 +175,143 @@ def trial(mode, want):
         raise RuntimeError("missing request")
 
 
+def route_server(mode):
+    # Every service runs as an ordinary uid without capabilities. The proxy
+    # terminates the numeric CONNECT tunnel at our own synthetic TLS server.
+    if os.geteuid() == 0:
+        raise RuntimeError("unprivileged service required")
+    certificates()
+    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    ctx.load_cert_chain("valid.pem", "host.key")
+    ctx.set_servername_callback(lambda sock, name, _: setattr(sock, "lab_name", name))
+    v6 = mode in {"direct6", "socks6"}
+    family = socket.AF_INET6 if v6 else socket.AF_INET
+    target = "2606:4700:4700::1111" if v6 else "8.8.8.8"
+    direct = mode in {"direct4", "direct6"}
+    addr = (target, 17943) if direct else ("::1" if v6 else "127.0.0.1", 17944)
+
+    def recv(peer, count):
+        data = peer.recv(count, socket.MSG_WAITALL)
+        if len(data) != count:
+            raise RuntimeError("short SOCKS request")
+        return data
+
+    with socket.create_server(addr, family=family) as server:
+        server.settimeout(4)
+        print(base64.b64encode(Path("trusted.pem").read_bytes()).decode(), flush=True)
+        if mode in {"unmarked", "closed"}:
+            # No listener on the actual requested endpoint in these cases.
+            return
+        conn, _ = server.accept()
+        with conn:
+            conn.settimeout(3)
+            if not direct:
+                if recv(conn, 3) != bytes([5, 1, 0]):
+                    raise RuntimeError("SOCKS negotiation")
+                if mode == "stall":
+                    time.sleep(1.2)
+                    return
+                if mode == "auth":
+                    conn.sendall(bytes([5, 2]))
+                    return
+                conn.sendall(bytes([5, 0]))
+                payload = socket.inet_pton(family, target) + (17943).to_bytes(2, "big")
+                expected = bytes([5, 1, 0, 4 if v6 else 1]) + payload
+                if recv(conn, len(expected)) != expected:
+                    raise RuntimeError("SOCKS target mismatch")
+                if mode == "refused":
+                    conn.sendall(bytes([5, 5, 0, 1]))
+                    return
+                if mode == "domain":
+                    conn.sendall(bytes([5, 0, 0, 3]))
+                    return
+                for byte in bytes([5, 0, 0, 4 if v6 else 1]) + payload:
+                    conn.sendall(bytes([byte]))
+            with ctx.wrap_socket(conn, server_side=True) as peer:
+                request = bytearray()
+                while not request.endswith(b"\r\n\r\n"):
+                    data = peer.recv(8192)
+                    if not data or len(request) > 8192:
+                        raise RuntimeError("incomplete HTTP request")
+                    request.extend(data)
+                if (peer.lab_name != "lab.invalid"
+                        or not request.startswith(b"GET /private-token HTTP/1.1\r\n")
+                        or b"Host: lab.invalid:17943\r\n" not in request):
+                    raise RuntimeError("TLS identity mismatch")
+                body = (b"vless://12345678-1234-1234-1234-123456789abc@host.invalid:443?security=reality"
+                        b"&type=tcp&encryption=none&flow=xtls-rprx-vision&sni=front.invalid&fp=chrome"
+                        b"&pbk=hSDwCYkwp1R0i33ctD73Wg2_Og0mOBr066SpjqqbTmo&sid=01af#Test")
+                if mode == "malformed":
+                    body += b"\nunsupported"
+                size = len(body) + int(mode == "short")
+                peer.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: %d\r\n\r\n" % size + body)
+
+
+def routes():
+    isolated()
+    for command in [["ip", "addr", "add", "8.8.8.8/32", "dev", "lo"],
+                    ["ip", "-6", "addr", "add", "2606:4700:4700::1111/128", "dev", "lo", "nodad"]]:
+        sp.run(command, timeout=3, check=True)
+    # Reject any unmarked SYN even if the client attempts a direct fallback.
+    sp.run(["nft", "-f", "-"], timeout=3, check=True, input=b"""
+table inet download_lab {
+    counter forbidden {}
+    counter marked {}
+    chain output {
+        type filter hook output priority 0;
+        tcp dport 17943 meta mark != 0x04000000 counter name forbidden drop
+        tcp dport 17943 meta mark 0x04000000 counter name marked
+    }
+}
+""")
+
+    def count(name):
+        stats = sp.check_output(["nft", "list", "counter", "inet", "download_lab", name], timeout=3)
+        return int(stats.split(b"packets ")[1].split()[0])
+
+    ns = str(os.stat("/proc/self/ns/net").st_ino)
+    user = ["setpriv", "--reuid=1000", "--regid=1000", "--clear-groups", "--no-new-privs"]
+    for mode in ["direct4", "direct6", "socks4", "socks6", "unmarked", "closed", "stall",
+                 "auth", "domain", "refused", "check", "denied", "preflight", "stale-review",
+                 "stale-stage", "expired", "malformed", "short"]:
+        with sp.Popen(user + [sys.executable, __file__, ns], stdin=sp.PIPE, stdout=sp.PIPE,
+                      env={**os.environ, "MINOS_ROUTE_PEER": "1"}) as peer:
+            peer.stdin.write((mode+"\n").encode())
+            peer.stdin.close()
+            roots = base64.b64decode(peer.stdout.readline())
+            if not roots:
+                raise RuntimeError("missing test issuer")
+            if mode in {"closed", "unmarked"}:
+                peer.wait(timeout=3)
+            direct = mode in {"direct4", "direct6"}
+            marked = count("marked")
+            # CAP_NET_RAW is needed only for SO_MARK on the client.
+            cap = ["--inh-caps=+net_raw", "--ambient-caps=+net_raw"] if direct else []
+            result = sp.run(user + cap + [os.environ["MINOS_DOWNLOAD_LAB"], "--ignored",
+                                           "--exact", "pinned::isolated_routes"],
+                            input=(mode+"\n").encode()+roots, capture_output=True, timeout=5)
+            if peer.wait(timeout=5) or result.returncode or b"1 passed" not in result.stdout:
+                raise RuntimeError("route case failed: " + mode)
+            if count("forbidden") or (count("marked") > marked) != direct:
+                raise RuntimeError("unexpected route: " + mode)
+    print("18 pinned route checks passed")
+
+
 if __name__ == "__main__":
     isolated()
     if os.geteuid() == 0:
         sp.run(["ip", "link", "set", "lo", "up"], timeout=3, check=True)
+        if sys.argv[1:] == ["routes"]:
+            routes()
+            sys.exit(0)
         os.execvp("setpriv", ["setpriv", "--reuid=1000", "--regid=1000", "--clear-groups",
                               "--no-new-privs", sys.executable, __file__,
                               str(os.stat("/proc/self/ns/net").st_ino)])
     with tempfile.TemporaryDirectory() as work:
         os.chdir(work)
+        if os.environ.get("MINOS_ROUTE_PEER"):
+            route_server(sys.stdin.readline().strip())
+            sys.exit(0)
         certificates()
         for case in ["length", "chunk", "redirect", "tls12", "notify"]:
             trial(case, "ok")

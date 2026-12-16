@@ -468,3 +468,304 @@ mod exchange {
         assert_eq!((lab.resolutions, lab.dials), (hops, hops));
     }
 }
+
+#[cfg(all(target_os = "linux", debug_assertions))]
+mod pinned {
+    use super::*;
+    use minos_core::{store::Store, transit::Policy};
+    use std::{net::SocketAddr, path::PathBuf, time::Duration};
+    use tokio::time::Instant;
+
+    struct RouteLab<'a> {
+        source: &'a Document,
+        policy: Policy,
+        mode: &'a str,
+        socks: Option<SocketAddr>,
+        answer: IpAddr,
+        lookups: usize,
+        stale: std::rc::Rc<std::cell::Cell<bool>>,
+    }
+    impl Controller for RouteLab<'_> {
+        fn lease(&self) -> Result<Lease<'_>, Error> {
+            static NETWORK: std::sync::LazyLock<ipnet::IpNet> =
+                std::sync::LazyLock::new(|| "192.168.0.0/16".parse().unwrap());
+            let path = match self.socks {
+                Some(listener) => Path::Socks {
+                    node: "selected",
+                    listener,
+                },
+                None => Path::Direct(&self.policy),
+            };
+            Ok(Lease {
+                evidence: Evidence {
+                    source: self.source,
+                    route: &self.source.subscriptions[0].schedule.route,
+                    local: &[IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)],
+                    excluded: std::slice::from_ref(&NETWORK),
+                },
+                epoch: if self.stale.get() { 2 } else { 1 },
+                time_verified: true,
+                path,
+            })
+        }
+        async fn resolve(&mut self, host: &str, _deadline: Instant) -> Result<Vec<IpAddr>, Error> {
+            assert!(host == "lab.invalid");
+            self.lookups += 1;
+            if self.mode == "stale" {
+                self.stale.set(true);
+            }
+            if self.mode == "dns" {
+                return Err(Error::Transport);
+            }
+            Ok(vec![self.answer])
+        }
+    }
+    fn controller<'a>(source: &'a Document, mode: &'a str) -> RouteLab<'a> {
+        RouteLab {
+            source,
+            mode,
+            policy: Policy::default(),
+            socks: None,
+            answer: ip("8.8.8.8"),
+            lookups: 0,
+            stale: Default::default(),
+        }
+    }
+    fn configured(port: u16, proxy: bool) -> Document {
+        let mut d = doc(&format!("https://lab.invalid:{port}/private-token"));
+        d.subscriptions[0].schedule.automatic = true;
+        if proxy {
+            d.nodes.push(Node {
+                id: "selected".into(),
+                subscription: None,
+                settings: NodeSettings::Socks {
+                    host: "selected.invalid".into(),
+                    port: 8080,
+                    auth: None,
+                },
+            });
+            d.subscriptions[0].schedule.route = Route::Node("selected".into());
+        }
+        d
+    }
+    struct Scratch(PathBuf);
+    impl Scratch {
+        fn init(d: Document, label: &str) -> (Self, Store) {
+            let path = PathBuf::from(format!(
+                "/tmp/minos-download-{}-{label}",
+                std::process::id()
+            ));
+            use std::os::unix::fs::DirBuilderExt;
+            std::fs::DirBuilder::new()
+                .mode(0o700)
+                .create(&path)
+                .unwrap();
+            let mut store = Store::open_for_test(&path).unwrap();
+            let r = store.stage(d, 0).unwrap();
+            store.confirm(r).unwrap();
+            (Self(path), store)
+        }
+    }
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            std::fs::remove_dir_all(&self.0).unwrap();
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "lab/test_download.py in unshare -n"]
+    async fn isolated_routes() {
+        use std::{io::Read, os::unix::fs::MetadataExt};
+        assert_ne!(std::fs::metadata("/proc/self").unwrap().uid(), 0);
+        let mut input = String::new();
+        std::io::stdin().read_to_string(&mut input).unwrap();
+        let (mode, ca) = input.split_once('\n').unwrap();
+        let proxy = !matches!(mode, "direct4" | "direct6" | "unmarked");
+        let v6 = matches!(mode, "direct6" | "socks6");
+        let (_tmp, mut store) = Scratch::init(configured(17943, proxy), "isolated");
+        let source = store.load().unwrap();
+        let mut c = controller(&source, mode);
+        let stale = c.stale.clone();
+        if v6 {
+            c.answer = ip("2606:4700:4700::1111");
+        }
+        if proxy {
+            c.socks = Some(
+                if v6 { "[::1]:17944" } else { "127.0.0.1:17944" }
+                    .parse()
+                    .unwrap(),
+            );
+        }
+        let client = Client::test_roots(ca.as_bytes()).unwrap();
+        let result = client
+            .subscription(
+                request(&source).unwrap(),
+                &mut store,
+                &mut c,
+                Duration::from_secs(1),
+            )
+            .await;
+        let action = match result {
+            Err(e) => Err(e),
+            Ok(review) => {
+                assert_eq!(review.changes().added, 1);
+                assert_eq!(review.candidate().revision, 2);
+                let grant = match mode {
+                    "check" => Grant::CheckOnly,
+                    "denied" => Grant::Automatic {
+                        accepted_insecure: &["unrelated"],
+                    },
+                    "socks6" => Grant::Reviewed {
+                        accepted_insecure: &[],
+                        allow_rotation: false,
+                        allow_random: false,
+                        allow_removals: false,
+                    },
+                    _ => Grant::Automatic {
+                        accepted_insecure: &[],
+                    },
+                };
+                if mode == "stale-review" {
+                    stale.set(true);
+                }
+                review.stage(grant, |candidate, deadline| {
+                    assert!(!matches!(mode, "check" | "denied" | "stale-review"));
+                    assert_eq!(candidate.revision, 2);
+                    if mode == "stale-stage" {
+                        stale.set(true);
+                    }
+                    if mode == "expired" {
+                        std::thread::sleep(
+                            deadline.saturating_duration_since(Instant::now())
+                                + Duration::from_millis(5),
+                        );
+                    }
+                    mode != "preflight"
+                })
+            }
+        };
+        let expected = match mode {
+            "direct4" | "direct6" | "socks4" | "socks6" => Ok(Some(2)),
+            "check" => Ok(None),
+            "denied" => Err(Error::Denied),
+            "preflight" => Err(Error::Preflight),
+            "stall" | "expired" => Err(Error::Timeout),
+            "malformed" => Err(Error::Invalid),
+            "short" => Err(Error::Framing),
+            "closed" => Err(Error::Transport),
+            _ => Err(Error::Route),
+        };
+        assert_eq!(action, expected);
+        assert_eq!(c.lookups, 1);
+        assert_eq!(
+            store.load().unwrap().revision,
+            if expected == Ok(Some(2)) { 2 } else { 1 }
+        );
+        drop(store);
+        let mut reopened = Store::open_for_test(&_tmp.0).unwrap();
+        assert_eq!(reopened.load().unwrap().revision, 1);
+        let next = reopened.stage(source, 1).unwrap();
+        assert_eq!(next, if expected == Ok(Some(2)) { 3 } else { 2 });
+    }
+    #[tokio::test]
+    async fn dedicated_proxy_cannot_overlap_user_listeners() {
+        let client = Client::system().unwrap();
+        for (bind, listener, blocked) in [
+            ("127.0.0.1", "127.0.0.1:10800", true),
+            ("::ffff:127.0.0.1", "127.0.0.1:10800", true),
+            ("::", "127.0.0.1:10800", true),
+            ("0.0.0.0", "[::1]:10800", true),
+            ("::1", "[::1]:10800", true),
+            ("::1", "127.0.0.1:10800", false),
+            ("127.0.0.1", "127.0.0.1:10801", false),
+            ("192.168.3.1", "127.0.0.1:10800", false),
+        ] {
+            let mut d = configured(443, true);
+            d.listeners[0].bind = ip(bind);
+            d.listeners[0].route = Route::Node("selected".into());
+            let mut c = controller(&d, "dns");
+            c.socks = Some(listener.parse().unwrap());
+            let result = client
+                .download(request(&d).unwrap(), &mut c, Duration::from_secs(3))
+                .await;
+            assert_eq!(
+                result.unwrap_err(),
+                if blocked {
+                    Error::Route
+                } else {
+                    Error::Transport
+                }
+            );
+            assert_eq!(c.lookups, usize::from(!blocked));
+        }
+    }
+    #[tokio::test]
+    async fn stale_or_invalid_paths_never_reach_a_socket() {
+        let client = Client::system().unwrap();
+        let direct = configured(443, false);
+        let proxied = configured(443, true);
+        for (d, mode, socks, n) in [
+            (&direct, "badmark", None, 0),
+            (&direct, "stale", None, 1),
+            (&direct, "dns", None, 1),
+            (&proxied, "missing", None, 0),
+            (&proxied, "remote", Some("192.0.2.1:8080"), 0),
+            (&proxied, "zero", Some("[::1]:0"), 0),
+            (&direct, "proxy", Some("127.0.0.1:1080"), 0),
+        ] {
+            let mut c = controller(d, mode);
+            c.socks = socks.map(|s| s.parse().unwrap());
+            if mode == "badmark" {
+                c.policy.socket = c.policy.trusted;
+            }
+            let result = client
+                .download(request(d).unwrap(), &mut c, Duration::from_secs(3))
+                .await;
+            assert_eq!(
+                result.unwrap_err(),
+                if mode == "dns" {
+                    Error::Transport
+                } else {
+                    Error::Route
+                }
+            );
+            assert_eq!(c.lookups, n);
+        }
+    }
+    #[tokio::test]
+    async fn stale_pending_or_update_jobs_cannot_download_a_subscription() {
+        let client = Client::system().unwrap();
+        let (_tmp, mut store) = Scratch::init(configured(443, false), "conflict");
+        let d = store.load().unwrap();
+        let mut forged = d.clone();
+
+        forged.subscriptions[0].hwid = None;
+        for (job, owner) in [
+            (request(&forged).unwrap(), &forged),
+            (
+                Request::update(&d, Component::Geoip, "https://lab.invalid", &[]).unwrap(),
+                &d,
+            ),
+        ] {
+            let mut c = controller(owner, "dns");
+            assert!(client
+                .subscription(job, &mut store, &mut c, Duration::from_secs(3))
+                .await
+                .is_err());
+            assert_eq!(c.lookups, 0);
+        }
+        let pending = store.stage(d.clone(), d.revision).unwrap();
+        let mut c = controller(&d, "dns");
+        assert!(client
+            .subscription(
+                request(&d).unwrap(),
+                &mut store,
+                &mut c,
+                Duration::from_secs(3)
+            )
+            .await
+            .is_err());
+        assert_eq!(c.lookups, 0);
+        assert_eq!(store.load().unwrap().revision, pending);
+    }
+}

@@ -26,6 +26,9 @@ use tokio::{
 /// Evidence and verified time must reflect the current lease on every call.
 #[allow(async_fn_in_trait)]
 pub trait Transport {
+    fn authorize(&self) -> Result<(), Error> {
+        Ok(())
+    }
     fn evidence(&self) -> Evidence<'_>;
     fn time_verified(&self) -> bool;
     async fn resolve(&mut self, host: &str, deadline: Instant) -> Result<Vec<IpAddr>, Error>;
@@ -59,6 +62,12 @@ pub struct Client(Arc<ClientConfig>);
 const MAX_ROOTS: usize = 2 << 20;
 static SLOTS: Semaphore = Semaphore::const_new(2);
 
+pub(super) fn deadline(timeout: Duration) -> Result<Instant, Error> {
+    if timeout.is_zero() || timeout > Duration::from_secs(60) {
+        return Err(Error::Timeout);
+    }
+    Ok(Instant::now() + timeout)
+}
 impl Client {
     /// Fixed local bundle. Load at controller initialization, outside the
     /// async download path. No URL, environment or per-job override.
@@ -107,16 +116,22 @@ impl Client {
         config.alpn_protocols = vec![b"http/1.1".to_vec()];
         Ok(Self(Arc::new(config)))
     }
+    #[cfg(any(test, debug_assertions))]
     pub async fn fetch<'a>(
         &self,
         request: Request<'a>,
         transport: &mut impl Transport,
         timeout: Duration,
     ) -> Result<Artifact<'a>, Error> {
-        if timeout.is_zero() || timeout > Duration::from_secs(60) {
-            return Err(Error::Timeout);
-        }
-        let deadline = Instant::now() + timeout;
+        self.fetch_until(request, transport, deadline(timeout)?)
+            .await
+    }
+    pub(super) async fn fetch_until<'a>(
+        &self,
+        request: Request<'a>,
+        transport: &mut impl Transport,
+        deadline: Instant,
+    ) -> Result<Artifact<'a>, Error> {
         let permit = SLOTS.try_acquire().map_err(|_| Error::Busy)?;
         let limit = match request.job {
             Job::Subscription(_) => 4 * 1024usize.pow(2).div_ceil(3) + 2,
@@ -155,6 +170,7 @@ impl Client {
             if !transport.time_verified() {
                 return Err(Error::Time);
             }
+            transport.authorize()?;
             request.check_lease(&transport.evidence())?;
             let host = &endpoint.origin.host;
             let name = ServerName::try_from(host.clone()).map_err(|_| Error::Url)?;
@@ -164,6 +180,7 @@ impl Client {
                 transport.resolve(host, budget.deadline).await?
             };
             budget.check()?;
+            transport.authorize()?;
             let target = request.pin(endpoint, transport.evidence(), &answers)?;
             if !transport.time_verified() {
                 return Err(Error::Time);
@@ -171,6 +188,7 @@ impl Client {
             budget.check()?;
             let mut socket = transport.dial(target, budget.deadline).await?;
             let recheck = || {
+                transport.authorize()?;
                 if !transport.time_verified() {
                     return Err(Error::Time);
                 }

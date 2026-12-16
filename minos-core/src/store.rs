@@ -280,15 +280,16 @@ impl Store {
     }
 
     pub fn stage(&mut self, candidate: Document, expected_revision: u64) -> Result<u64> {
-        self.stage_candidate(candidate, expected_revision, false)
+        self.stage_candidate(candidate, expected_revision, false, || true)
     }
 
     pub(crate) fn stage_refresh(
         &mut self,
         candidate: Document,
         expected_revision: u64,
+        admit: impl FnOnce() -> bool,
     ) -> Result<u64> {
-        self.stage_candidate(candidate, expected_revision, true)
+        self.stage_candidate(candidate, expected_revision, true, admit)
     }
 
     fn stage_candidate(
@@ -296,6 +297,7 @@ impl Store {
         mut candidate: Document,
         expected_revision: u64,
         refresh: bool,
+        admit: impl FnOnce() -> bool,
     ) -> Result<u64> {
         if self.poisoned {
             return Err(StoreError::Io);
@@ -314,6 +316,11 @@ impl Store {
             return Err(StoreError::Invalid);
         }
         let bytes = encode(&candidate)?;
+        // Last lease/deadline check before the first durable mutation.
+        // Once started, finish the existing crash-safe write sequence.
+        if !admit() {
+            return Err(StoreError::Conflict);
+        }
         self.publish(State { high, ..self.state })?;
         self.replace(SLOTS[usize::from(!self.state.slot)], &bytes)?;
         self.publish(State {

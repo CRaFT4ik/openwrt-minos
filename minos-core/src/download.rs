@@ -6,8 +6,18 @@ mod origin;
 mod request;
 #[cfg(target_os = "linux")]
 mod tls;
+#[cfg(all(target_os = "linux", any(test, debug_assertions)))]
+pub use tls::Transport;
 #[cfg(target_os = "linux")]
-pub use tls::{Artifact, Client, Transport};
+pub use tls::{Artifact, Client};
+#[cfg(target_os = "linux")]
+mod route;
+#[cfg(target_os = "linux")]
+mod subscription;
+#[cfg(target_os = "linux")]
+pub use route::{Controller, Lease, Path};
+#[cfg(target_os = "linux")]
+pub use subscription::{Grant, Review};
 
 pub use request::{Evidence, Hardware, Headers, Request};
 
@@ -32,4 +42,9 @@ pub enum Error {
     Framing,
     Status,
     Limit,
+    Conflict,
+    Denied,
+    Preflight,
+    Storage,
+    Invalid,
 }
