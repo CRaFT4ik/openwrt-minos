@@ -50,6 +50,7 @@ enum Blocker {
     Dynamic,
     Dsa,
     Bridge,
+    MacVisibility,
     Docker,
     Offload,
     Controls,
@@ -280,6 +281,9 @@ fn assess(input: &Input, inv: &Inventory, net: &Net, offload: Offload) -> Report
         }
         for source in &selector.sources {
             let Source::Ip(text) = source else {
+                // Link type alone cannot prove that the original client's
+                // Ethernet source reaches this rule on every eligible path.
+                issues.insert(Blocker::MacVisibility);
                 compatible = false;
                 continue;
             };
@@ -287,6 +291,7 @@ fn assess(input: &Input, inv: &Inventory, net: &Net, offload: Offload) -> Report
                 .parse::<IpNet>()
                 .or_else(|_| text.parse::<std::net::IpAddr>().map(IpNet::from))
             else {
+                issues.insert(Blocker::Lan);
                 compatible = false;
                 continue;
             };
