@@ -73,6 +73,13 @@ class Generated(unittest.TestCase):
                 else:
                     self.guarded(host, udp, "lan")
                     self.query(host, udp, dns.DIRECT, "router", port=5353)
+            if stage in ("live", "stop"):
+                # The engines still own these sockets until the final acknowledgment.
+                for address in ("192.0.2.1", "2001:db8:1::1"):
+                    with self.s.socket("lan", address) as sock:
+                        sock.settimeout(.18)
+                        with self.assertRaises(TimeoutError):
+                            sock.connect((address, 17992))
             if stage == "live":
                 if local:
                     with self.s.connect("router", "127.0.0.1", 10800) as sock:

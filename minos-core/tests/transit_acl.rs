@@ -196,7 +196,7 @@ fn requires_exact_origin_coverage_and_unique_ports() {
         extra.push(bad);
         assert!(!valid(&p, &a, true, extra));
     }
-    for port in [0, 1, 2] {
+    for port in [0, 1, 2, 53] {
         let mut duplicate = full();
         duplicate[2].1 = port;
         assert!(!valid(&p, &a, true, duplicate));
@@ -212,4 +212,37 @@ fn requires_exact_origin_coverage_and_unique_ports() {
     a.rules[0].enabled = true;
     a.rules[0].action = Access::Bypass;
     assert!(!valid(&p, &a, true, full()));
+}
+
+#[test]
+fn preparation_reserves_union_without_diversion() {
+    use minos_core::transit::{compile_reserved, Reservation};
+    let guard = |previous, candidate| {
+        compile_reserved(
+            &policy(),
+            &Inventory::default(),
+            None,
+            &acl(),
+            &Reservation {
+                previous,
+                candidate,
+                services: vec![10800],
+            },
+        )
+    };
+    let batch = guard(vec![17991, 17992], vec![17992, 17993])
+        .unwrap()
+        .nft_batch;
+    assert!(batch.contains("th dport { 17991, 17992, 17993 } drop"));
+    assert!(!batch.contains("tproxy"));
+    for bad in [
+        vec![0],
+        vec![53],
+        vec![10800],
+        vec![7, 7],
+        (1000..2027).collect(),
+    ] {
+        assert!(guard(bad.clone(), vec![]).is_err());
+        assert!(guard(vec![], bad).is_err());
+    }
 }

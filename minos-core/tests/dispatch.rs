@@ -274,7 +274,11 @@ fn engines() {
             pair = Some((transit, local));
             println!("PLAN {}", serde_json::to_string(&plan).unwrap());
         } else {
-            println!("PLAN {}", serde_json::to_string(prep.guarded()).unwrap());
+            let bound = prep.bind(synthetic_settings(), |_| None, &[]).unwrap();
+            println!(
+                "PLAN {}",
+                serde_json::to_string(bound.preparation()).unwrap()
+            );
         }
     }
     assert_eq!(lines.next().unwrap().unwrap(), "done");
@@ -358,4 +362,26 @@ fn all_approved_wildcards_conflict_with_specific_ipv6() {
     compile(&d, settings()).unwrap();
     d.listeners[1].bind = "127.0.0.1".parse().unwrap();
     assert!(d.validate().is_err());
+}
+
+#[test]
+fn previous_private_ports_must_not_overlap_candidate_services() {
+    let doc = imported();
+    let bind = |old: &[u16]| {
+        prepare(&doc).unwrap().bind_transition(
+            imported_settings(),
+            old,
+            |_| Some("127.0.0.1".parse().unwrap()),
+            &["n1", "n2", "n3", "n4", "n5", "n6", "n7"],
+        )
+    };
+    for service in [10800, 21553, 24000, 25000, 5053, 23000] {
+        assert!(bind(&[service]).is_err());
+    }
+    let bound = bind(&[17990, 17992]).unwrap();
+    assert!(bound
+        .preparation()
+        .nft_batch
+        .contains("17990, 17991, 17992"));
+    assert!(!bound.plan().nft_batch.contains("17990"));
 }

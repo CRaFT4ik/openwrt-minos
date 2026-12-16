@@ -46,6 +46,7 @@ pub struct Settings<'a> {
 
 pub struct Bound {
     ports: Vec<u16>,
+    preparation: Plan,
     plan: Plan,
     transit: Option<Candidate>,
     local: Option<Candidate>,
@@ -111,16 +112,33 @@ impl<'a> Prepared<'a> {
             guarded,
         })
     }
+    /// Cold guard only. No private sockets may exist or start under this plan.
     pub fn guarded(&self) -> &Plan {
         &self.guarded
     }
 
+    /// Cold start with no previous transparent sockets.
     pub fn bind(
+        self,
+        s: Settings,
+        resolve: impl FnMut(&str) -> Option<IpAddr>,
+        accepted_insecure: &[&str],
+    ) -> Result<Bound, Error> {
+        self.bind_transition(s, &[], resolve, accepted_insecure)
+    }
+
+    /// Supply all previous transparent ports. The controller must also check
+    /// previous services and host allocations against the candidate under lock.
+    pub fn bind_transition(
         mut self,
         s: Settings,
+        previous: &[u16],
         mut resolve: impl FnMut(&str) -> Option<IpAddr>,
         accepted_insecure: &[&str],
     ) -> Result<Bound, Error> {
+        if previous.len() > 1026 {
+            return Err(Error::Listener);
+        }
         let doc = self.doc;
         self.policy.router_vpn = doc.router_vpn;
         let plan = transit::compile_with_dispatch(
@@ -143,7 +161,7 @@ impl<'a> Prepared<'a> {
         };
         let transit_peer = s.local_fake.as_ref().map(|p| p.network);
         let local_peer = s.transit_fake.as_ref().map(|p| p.network);
-        let ports = s.transparent.iter().map(|b| b.port).collect();
+        let ports: Vec<_> = s.transparent.iter().map(|b| b.port).collect();
         let transit = if s.transparent.is_empty() {
             if s.transit_fake.is_some() {
                 return Err(Error::Dns);
@@ -212,7 +230,23 @@ impl<'a> Prepared<'a> {
             }
             reserved.extend(engine.ports());
         }
+        for port in &ports {
+            reserved.remove(port);
+        }
+        let preparation = transit::compile_reserved(
+            &self.policy,
+            &self.inventory,
+            self.capture.as_ref(),
+            &self.ordered,
+            &transit::Reservation {
+                previous: previous.to_vec(),
+                candidate: ports.clone(),
+                services: reserved.into_iter().collect(),
+            },
+        )
+        .map_err(|_| Error::Listener)?;
         Ok(Bound {
+            preparation,
             ports,
             plan,
             transit,
@@ -222,6 +256,12 @@ impl<'a> Prepared<'a> {
 }
 
 impl Bound {
+    /// Apply and verify before launch. Keep until previous sockets retire,
+    /// then reobserve and rebind for activation. Never replay stale RPDB deltas.
+    pub fn preparation(&self) -> &Plan {
+        &self.preparation
+    }
+
     pub fn transparent_ports(&self) -> impl Iterator<Item = u16> + '_ {
         self.ports.iter().copied()
     }

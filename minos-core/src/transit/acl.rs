@@ -218,6 +218,7 @@ pub(super) fn classify(batch: &mut String, p: &Policy, rules: &[Match]) {
 
 #[derive(Default)]
 pub(super) struct Dispatch<'a> {
+    pub private: BTreeSet<u16>,
     pub client: Option<u16>,
     pub router: Option<u16>,
     pub selected: std::collections::BTreeMap<&'a str, u16>,
@@ -238,9 +239,8 @@ impl<'a> Dispatch<'a> {
             return Err(Error::Listener);
         }
         let mut plan = Self::default();
-        let mut ports = BTreeSet::new();
         for b in bindings {
-            if b.port == 0 || !ports.insert(b.port) {
+            if matches!(b.port, 0 | 53) || !plan.private.insert(b.port) {
                 return Err(Error::Listener);
             }
             let previous = match &b.origin {

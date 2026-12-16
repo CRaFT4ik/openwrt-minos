@@ -305,6 +305,54 @@ pub fn compile_with_acl(
     compile_inner(p, observed, capture, Some(ordered), None)
 }
 
+/// Private allocations per generation and all other service ports from
+/// both snapshots. Include host services, probes, DNS, relays and user fronts.
+/// Verify exclusive ownership for both families and transports under lock,
+/// including ephemeral allocation and native firewall translations.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Reservation {
+    pub previous: Vec<u16>,
+    pub candidate: Vec<u16>,
+    pub services: Vec<u16>,
+}
+
+/// Install before starting sockets. Retain through failure and retirement.
+/// No active interception. Port reuse requires stopping the old owner first.
+pub fn compile_reserved(
+    p: &Policy,
+    observed: &Inventory,
+    capture: Option<&dns::Capture>,
+    ordered: &acl::Ordered,
+    reservation: &Reservation,
+) -> Result<Plan, Error> {
+    if p.transparent_port.is_some()
+        || p.router_vpn
+        || reservation.services.len() > u16::MAX as usize
+    {
+        return Err(Error::Listener);
+    }
+    let mut guard = acl::Dispatch::default();
+    for generation in [&reservation.previous, &reservation.candidate] {
+        if generation.len() > 1026 {
+            return Err(Error::Listener);
+        }
+        let unique: BTreeSet<_> = generation.iter().copied().collect();
+        if unique.len() != generation.len() || unique.contains(&0) || unique.contains(&53) {
+            return Err(Error::Listener);
+        }
+        guard.private.extend(unique);
+    }
+    if reservation
+        .services
+        .iter()
+        .any(|port| *port == 0 || guard.private.contains(port))
+    {
+        return Err(Error::Listener);
+    }
+    compile_inner(p, observed, capture, Some(ordered), Some(guard))
+}
+
 /// Bind exactly the active origins to controller-approved listeners. Before
 /// changing bindings, guard transit and retire old engine sockets. TPROXY
 /// can otherwise select established sockets ahead of the requested listener.
@@ -542,6 +590,17 @@ fn batch(
     acl::classify(&mut s, p, rules);
     if let Some(c) = capture {
         c.render(&mut s, p);
+    }
+    if !dispatch.private.is_empty() {
+        use std::fmt::Write;
+        let ports = dispatch
+            .private
+            .iter()
+            .map(u16::to_string)
+            .collect::<Vec<_>>()
+            .join(", ");
+        s.push_str("add chain inet minos private { type filter hook input priority -150; }\n");
+        writeln!(s, "add rule inet minos private meta mark & {:#x} == 0 meta l4proto {{ tcp, udp }} th dport {{ {ports} }} drop", p.intercept).unwrap();
     }
     if dispatch.client.is_some() || dispatch.router.is_some() {
         transparent(&mut s, p, rules, dispatch);

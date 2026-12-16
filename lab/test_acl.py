@@ -24,12 +24,14 @@ def rule(name, bridge=None, sources=(), ports=(), transport="both", action="bypa
     return dict(id=name, selector=selector, action=action, enabled=enabled)
 
 
-def configure(svc, policy, rules, l2=(), dispatch=None):
+def configure(svc, policy, rules, l2=(), dispatch=None, reservation=None):
     foreign = dict(reserved_bits=0, tables=[], rules=[])
     observed = dict(v4=foreign, v6=foreign, owned=svc.owned.rpdb if svc.owned else [],
                     nft=svc.owned.nft if svc.owned else "absent")
     request = dict(dispatch=dispatch, policy=dict(policy, bypass=[]), observed=observed, acl=dict(rules=rules, l2=l2),
                    capture=dict(ingress=["lan", "docker"], mode="forced", block_853=True))
+    if reservation:
+        request["reservation"] = reservation
     result = subprocess.run([os.environ["MINOS_TRANSIT_LAB"]], input=json.dumps(request),
                             text=True, capture_output=True, timeout=5)
     if result.returncode:
@@ -119,6 +121,57 @@ class OrderedAcl(unittest.TestCase):
         for binding in bindings:
             self.s.ready(core, "router", binding["port"])
         return core
+
+    def test_private_ports(self):
+        self.s.tmp = Path(self.s.stack.enter_context(tempfile.TemporaryDirectory()))
+        bindings = [dict(origin=origin, port=17991 + i)
+                    for i, origin in enumerate(["client", "router", dict(acl="first")])]
+        rules = [rule("first", "lan", action=PROTECT), rule("direct", "docker")]
+        core = self.start_origins(bindings)
+        for binding in bindings:
+            self.responder("wan", binding["port"])
+        # Positive control without the fence, each dedicated sink is reachable.
+        for host, udp in dns.CASES:
+            local = "2001:db8:1::1" if ":" in host else "192.0.2.1"
+            for i in range(3):
+                if udp:
+                    self.query(local, udp, 31 + i, port=17991 + i)
+                else:
+                    self.s.connect("lan", local, 17991 + i).close()
+        # Retire UDP reply sockets created during the unfenced control.
+        dns.stop(core)
+        config = json.loads((self.s.tmp / "router.json").read_text())
+        core = self.s.xray("router", config["inbounds"], config["outbounds"], config["routing"]["rules"])
+        self.s.ready(core, "router", 17991)
+        self.responder("router", 10800)
+        nft(self.s.net, """table inet admin {
+ chain input {
+  type filter hook input priority 0;
+  iifname "docker" meta l4proto { tcp, udp } th dport 10800 drop
+ }
+}
+""")
+        for active in (True, False):
+            if active:
+                configure(self.s, dict(self.policy, router_vpn=True), rules,
+                          dispatch=dict(client_vpn=True, transparent=bindings))
+            else:
+                configure(self.s, self.policy, rules, reservation=dict(
+                    previous=[17992], candidate=[17991, 17993], services=[10800]))
+            for host, udp in dns.CASES:
+                local = "2001:db8:1::1" if ":" in host else "192.0.2.1"
+                self.query(local, udp, dns.LOCAL, "lan", 10800)
+                self.query(local, udp, None, "docker", 10800)
+                for role, port, answer in [("lan", 17992, 33), ("docker", 17993, dns.DIRECT),
+                                           ("bypass", 17991, 31), ("router", 17992, 32)]:
+                    if not udp:
+                        with self.s.socket(role, local) as sock:
+                            sock.settimeout(.18)
+                            with self.assertRaises(TimeoutError):
+                                sock.connect((local, port))
+                    else:
+                        self.query(local, udp, None, role, port)
+                    self.query(host, udp, answer if active else dns.DIRECT, role, port)
 
     def test_origins(self):
         self.s.tmp = Path(self.s.stack.enter_context(tempfile.TemporaryDirectory()))

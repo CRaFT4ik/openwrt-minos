@@ -35,6 +35,7 @@ enum LabOrigin {
 struct Request {
     policy: Policy,
     dispatch: Option<Dispatch>,
+    reservation: Option<minos_core::transit::Reservation>,
     observed: Inventory,
     capture: Option<Capture>,
     acl: Option<Ordered>,
@@ -43,7 +44,18 @@ struct Request {
 fn main() -> Result<(), String> {
     let input: Request =
         serde_json::from_reader(std::io::stdin().lock()).map_err(|e| e.to_string())?;
-    let plan = if let Some(d) = input.dispatch {
+    let plan = if let Some(r) = input.reservation {
+        if input.dispatch.is_some() {
+            return Err("reservation requires inactive dispatch".into());
+        }
+        minos_core::transit::compile_reserved(
+            &input.policy,
+            &input.observed,
+            input.capture.as_ref(),
+            input.acl.as_ref().ok_or("reservation requires acl")?,
+            &r,
+        )
+    } else if let Some(d) = input.dispatch {
         let bindings: Vec<_> = d
             .transparent
             .into_iter()
