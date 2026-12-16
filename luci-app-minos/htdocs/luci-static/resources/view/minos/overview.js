@@ -149,6 +149,8 @@ function journal() {
 		}
 		finally {
 			pending = false;
+			if (current !== epoch)
+				refresh();
 		}
 	}
 	function reset() {
