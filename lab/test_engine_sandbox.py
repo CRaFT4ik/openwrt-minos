@@ -1,8 +1,9 @@
-"""Run under unshare -n as root, passing cargo test -p minos-core --lib --no-run's executable."""
+"""Run under unshare -n as root, passing minos-core lib and runtime test binaries."""
 import os
 import socket
 import subprocess
 import sys
+import tempfile
 import unittest
 
 
@@ -18,19 +19,37 @@ def inventory():
 
 @unittest.skipUnless(__name__ == "__main__", "requires explicit unshare -n driver")
 class Sandbox(unittest.TestCase):
-    def exercise(self, test, *prefix):
+    def exercise(self, test, *prefix, runtime=False):
         before = inventory()
         sentinel = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         try:
-            result = subprocess.run(
-                [*prefix, sys.argv[1], "--ignored", "--exact", f"xray::sandbox::tests::{test}"],
-                pass_fds=(sentinel.fileno(),), capture_output=True, timeout=10, text=True,
-                env={"MINOS_SYNTHETIC_SECRET": "sentinel", "PATH": "/invalid"})
-            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-            self.assertIn("1 passed", result.stdout)
+            with tempfile.TemporaryDirectory() as tmp, sentinel:
+                result = subprocess.run(
+                    [*prefix, sys.argv[2 if runtime else 1], "--ignored", "--exact",
+                     test if runtime else f"xray::sandbox::tests::{test}"],
+                    pass_fds=(sentinel.fileno(),), capture_output=True, timeout=25, text=True,
+                    env={"MINOS_TOOLS": os.environ["MINOS_TOOLS"], "LAB_TMP": tmp,
+                         "MINOS_SYNTHETIC_SECRET": "sentinel", "PATH": "/invalid"})
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertIn("1 passed", result.stdout)
         finally:
-            sentinel.close()
             self.assertEqual(inventory(), before)
+
+    @unittest.skipUnless(len(sys.argv) > 2, "pass runtime test executable as second argument")
+    def test_automatic(self):
+        self.exercise("automatic", runtime=True)
+
+    def test_qualifies(self):
+        self.exercise("qualifies")
+
+    def test_rejects_cone(self):
+        self.exercise("rejects_cone")
+
+    def test_lost_receipt(self):
+        self.exercise("lost_receipt")
+
+    def test_early_exit(self):
+        self.exercise("early_exit")
 
     def test_denied(self):
         self.exercise("denied", "/usr/bin/setpriv", "--bounding-set=-all", "--no-new-privs")

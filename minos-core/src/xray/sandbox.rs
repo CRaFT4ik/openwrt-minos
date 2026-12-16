@@ -7,6 +7,12 @@ use std::{
 };
 
 pub(super) enum Job {
+    Qualify(fs::File, std::path::PathBuf),
+    #[cfg(test)]
+    Unsafe(fs::File, std::path::PathBuf),
+    #[cfg(test)]
+    Loss(fs::File),
+    #[cfg(test)]
     Setup,
     #[cfg(test)]
     Fail,
@@ -48,6 +54,27 @@ pub(super) fn run(job: Job, deadline: Instant) -> io::Result<()> {
                 tool.execute(deadline)?;
             }
             match job {
+                Job::Qualify(binary, assets) => {
+                    let cmd = super::runtime::engine_command(&binary, &assets, false);
+                    qualify(cmd, deadline)
+                }
+                #[cfg(test)]
+                Job::Unsafe(binary, assets) => {
+                    let mut cmd = super::runtime::engine_command(&binary, &assets, false);
+                    cmd.env("XRAY_CONE_DISABLED", "false");
+                    qualify(cmd, deadline)
+                }
+                #[cfg(test)]
+                Job::Loss(binary) => {
+                    Tool::DropSecond.execute(deadline)?;
+                    let cmd = super::runtime::engine_command(
+                        &binary,
+                        std::path::Path::new("/tmp"),
+                        false,
+                    );
+                    qualify(cmd, deadline)
+                }
+                #[cfg(test)]
                 Job::Setup => Ok(()),
                 #[cfg(test)]
                 Job::Fail => Tool::First.execute(deadline), // duplicate address
@@ -79,6 +106,8 @@ enum Tool {
     Install,
     #[cfg(test)]
     Sleep,
+    #[cfg(test)]
+    DropSecond,
 }
 
 impl Tool {
@@ -115,6 +144,8 @@ impl Tool {
             Self::Check => (nft, &["-c", RULES]),
             Self::Install => (nft, &[RULES]),
             #[cfg(test)]
+            Self::DropSecond => (nft, &["add rule inet minos_probe pre udp dport 18009 drop"]),
+            #[cfg(test)]
             Self::Sleep => ("/bin/sleep", &["30"]),
         };
         let mut command = Command::new(program);
@@ -125,28 +156,7 @@ impl Tool {
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null());
-        let parent = std::process::id();
-        // SAFETY: only async-signal-safe Linux syscalls between fork and exec.
-        // CLOEXEC leaves Rust's exec-error pipe usable until exec succeeds.
-        unsafe {
-            command.pre_exec(move || {
-                if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL, 0, 0, 0) != 0
-                    || libc::syscall(
-                        libc::SYS_close_range,
-                        3u32,
-                        u32::MAX,
-                        libc::CLOSE_RANGE_CLOEXEC,
-                    ) != 0
-                {
-                    return Err(io::Error::last_os_error());
-                }
-                if libc::getppid() as u32 != parent {
-                    return Err(io::Error::from_raw_os_error(libc::ESRCH));
-                }
-                Ok(())
-            });
-        }
-        let mut process = Reap(command.spawn()?);
+        let mut process = spawn(command)?;
         #[cfg(test)]
         if matches!(self, Self::Sleep) {
             let path = format!("/proc/{}", process.0.id());
@@ -168,6 +178,7 @@ impl Tool {
                 );
             }
             assert_eq!(fs::read_link(format!("{path}/ns/net"))?, namespace()?);
+            tests::STARTED.store(true, std::sync::atomic::Ordering::SeqCst);
         }
         loop {
             let left = remaining(deadline)?;
@@ -181,6 +192,55 @@ impl Tool {
             thread::sleep(left.min(Duration::from_millis(5)));
         }
     }
+}
+
+fn qualify(mut cmd: Command, deadline: Instant) -> io::Result<()> {
+    use std::{
+        io::Write,
+        os::{fd::OwnedFd, unix::net::UnixStream},
+    };
+    let (mut writer, reader) = UnixStream::pair()?;
+    writer.set_nonblocking(true)?;
+    writer.write_all(&super::capability::config())?;
+    drop(writer);
+    cmd.current_dir("/")
+        .stdin(OwnedFd::from(reader))
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    remaining(deadline)?;
+    let mut process = spawn(cmd)?;
+    super::capability::prove(|| {
+        let left = remaining(deadline)?;
+        if process.0.try_wait()?.is_some() {
+            return Err(io::ErrorKind::BrokenPipe.into());
+        }
+        Ok(left)
+    })
+}
+
+fn spawn(mut command: Command) -> io::Result<Reap> {
+    let parent = std::process::id();
+    // SAFETY: only async-signal-safe Linux syscalls between fork and exec.
+    // CLOEXEC leaves Rust's exec-error pipe usable until exec succeeds.
+    unsafe {
+        command.pre_exec(move || {
+            if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL, 0, 0, 0) != 0
+                || libc::syscall(
+                    libc::SYS_close_range,
+                    3u32,
+                    u32::MAX,
+                    libc::CLOSE_RANGE_CLOEXEC,
+                ) != 0
+            {
+                return Err(io::Error::last_os_error());
+            }
+            if libc::getppid() as u32 != parent {
+                return Err(io::Error::from_raw_os_error(libc::ESRCH));
+            }
+            Ok(())
+        });
+    }
+    Ok(Reap(command.spawn()?))
 }
 
 fn remaining(deadline: Instant) -> io::Result<Duration> {
@@ -242,6 +302,12 @@ mod tests {
     #[test]
     #[ignore = "lab/test_engine_sandbox.py"]
     fn denied() {
+        use super::super::runtime::{Fault, Supervisor};
+        let candidate = Supervisor::new("/bin/true".into(), "/tmp".into(), None).unwrap();
+        assert!(matches!(
+            candidate.qualify_transparent_udp(),
+            Err(Fault::Uncertified)
+        ));
         assert_eq!(
             exercise(Job::Setup, Duration::from_secs(3))
                 .unwrap_err()
@@ -269,7 +335,73 @@ mod tests {
                 .kind(),
             io::ErrorKind::TimedOut
         );
+        assert!(STARTED.load(std::sync::atomic::Ordering::SeqCst));
         assert!(start.elapsed() < Duration::from_secs(2));
+        reaped();
+    }
+
+    pub(super) static STARTED: std::sync::atomic::AtomicBool =
+        std::sync::atomic::AtomicBool::new(false);
+
+    fn engine() -> std::path::PathBuf {
+        std::path::PathBuf::from(std::env::var_os("MINOS_TOOLS").unwrap()).join("xray-dist/xray")
+    }
+
+    #[test]
+    #[ignore = "lab/test_engine_sandbox.py"]
+    fn qualifies() {
+        super::super::runtime::Supervisor::new(engine(), "/tmp".into(), None)
+            .unwrap()
+            .qualify_transparent_udp()
+            .unwrap();
+        reaped();
+        exercise(
+            Job::Qualify(fs::File::open(engine()).unwrap(), "/tmp".into()),
+            Duration::from_secs(10),
+        )
+        .unwrap();
+        reaped();
+    }
+
+    #[test]
+    #[ignore = "lab/test_engine_sandbox.py"]
+    fn rejects_cone() {
+        let err = exercise(
+            Job::Unsafe(fs::File::open(engine()).unwrap(), "/tmp".into()),
+            Duration::from_secs(10),
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        reaped();
+    }
+
+    #[test]
+    #[ignore = "lab/test_engine_sandbox.py"]
+    fn lost_receipt() {
+        let start = Instant::now();
+        let err = exercise(
+            Job::Loss(fs::File::open(engine()).unwrap()),
+            Duration::from_secs(2),
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+        assert!(start.elapsed() < Duration::from_secs(3));
+        reaped();
+    }
+
+    #[test]
+    #[ignore = "lab/test_engine_sandbox.py"]
+    fn early_exit() {
+        let err = exercise(
+            Job::Qualify(fs::File::open("/bin/true").unwrap(), "/tmp".into()),
+            Duration::from_secs(3),
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::BrokenPipe);
+        reaped();
+    }
+
+    fn reaped() {
         // A timed-out process must be reaped, even if its spawning thread exited.
         assert_eq!(
             unsafe { libc::waitpid(-1, std::ptr::null_mut(), libc::WNOHANG) },

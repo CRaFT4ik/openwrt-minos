@@ -429,6 +429,21 @@ fn stamp(path: &Path) -> Result<Option<Stamp>, Fault> {
         _ => Err(Fault::Config),
     }
 }
+pub(super) fn engine_command(binary: &File, assets: &Path, test: bool) -> Command {
+    let mut cmd = Command::new(format!("/proc/self/fd/{}", binary.as_raw_fd()));
+    // A transparent UDP client can alternate direct and protected destinations
+    // on one source socket. Xray 26.11.9 otherwise reuses its first route.
+    cmd.env_clear()
+        .env("XRAY_LOCATION_ASSET", assets)
+        .env("XRAY_CONE_DISABLED", "true");
+    cmd.arg("run");
+    if test {
+        cmd.arg("-test");
+    }
+    cmd.args(["-config", "stdin:"]);
+    cmd
+}
+
 pub struct Supervisor {
     assets: PathBuf,
     files: Vec<(PathBuf, Option<Stamp>)>,
@@ -495,6 +510,23 @@ impl Supervisor {
         self.certified_udp = true;
         Ok(self)
     }
+    /// Test an already authenticated, immutable installation under the
+    /// installer lock. This does not authenticate code or promote an update.
+    /// Use a fresh supervisor, separate from the active generation.
+    pub fn qualify_transparent_udp(mut self) -> Result<Self, Fault> {
+        use super::sandbox::{run, Job};
+        let end = Instant::now() + Duration::from_secs(10);
+        self.unchanged()?;
+        let result = run(
+            Job::Qualify(self.binary.try_clone()?, self.assets.clone()),
+            end,
+        );
+        self.unchanged()?;
+        remaining(end)?;
+        result.map_err(|_| Fault::Uncertified)?;
+        self.certified_udp = true;
+        Ok(self)
+    }
     fn unchanged(&self) -> Result<(), Fault> {
         if stamp(&self.binary_path)
             .map_err(|_| Fault::Changed)?
@@ -516,17 +548,7 @@ impl Supervisor {
         if !self.certified_udp && c.sockets.iter().any(|socket| socket.udp) {
             return Err(Fault::Uncertified);
         }
-        let mut cmd = Command::new(format!("/proc/self/fd/{}", self.binary.as_raw_fd()));
-        // A transparent UDP client can alternate direct and protected destinations
-        // on one source socket. Xray 26.11.9 otherwise reuses its first route.
-        cmd.env_clear()
-            .env("XRAY_LOCATION_ASSET", &self.assets)
-            .env("XRAY_CONE_DISABLED", "true");
-        cmd.arg("run");
-        if test {
-            cmd.arg("-test");
-        }
-        cmd.args(["-config", "stdin:"]);
+        let cmd = engine_command(&self.binary, &self.assets, test);
         Process::launch(cmd, &c.input, end, false)
     }
     fn start(&mut self, mut c: Candidate, end: Instant) -> Result<(), Fault> {

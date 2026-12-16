@@ -130,6 +130,29 @@ fn rejects_wrong_digest() {
 }
 
 #[test]
+#[ignore = "lab/test_engine_sandbox.py with runtime test binary"]
+fn automatic() {
+    let path = PathBuf::from(std::env::var_os("MINOS_TOOLS").unwrap()).join("xray-dist/xray");
+    let assets = PathBuf::from(std::env::var_os("LAB_TMP").unwrap());
+    let installed = assets.join("xray");
+    fs::copy(path, &installed).unwrap();
+    let fresh = || Supervisor::new(installed.clone(), assets.clone(), None).unwrap();
+    let mut verified = fresh().qualify_transparent_udp().unwrap();
+    let apply = |s: &mut Supervisor| s.replace(candidate(22103, "ok").unwrap(), || true, || true);
+    // Missing synthetic GeoSite entry makes Xray preflight fail after the gate.
+    assert_eq!(apply(&mut verified), Err(Fault::Engine));
+    assert_eq!(apply(&mut fresh()), Err(Fault::Uncertified));
+    let other = assets.join("replacement");
+    fs::copy("/bin/true", &other).unwrap();
+    fs::rename(other, &installed).unwrap();
+    assert_eq!(apply(&mut verified), Err(Fault::Changed));
+    assert!(matches!(
+        fresh().qualify_transparent_udp(),
+        Err(Fault::Uncertified)
+    ));
+}
+
+#[test]
 fn classification() {
     for kill in [true, false] {
         assert_eq!(
@@ -211,7 +234,12 @@ fn supervised() {
         fs::copy("/usr/bin/true", &other).unwrap();
         fs::rename(other, &installed).unwrap();
     };
+    let pinned = fresh();
     swap();
+    assert!(matches!(
+        pinned.qualify_transparent_udp(),
+        Err(Fault::Changed)
+    ));
     assert!(matches!(
         s.with_transparent_udp(digest),
         Err(Fault::Changed)
