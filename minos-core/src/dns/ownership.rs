@@ -102,7 +102,7 @@ pub struct Evidence {
 }
 
 pub struct Plan {
-    generation: u64,
+    pub(super) generation: u64,
     pub changes: Vec<Change>,
     pub direct_exceptions: usize,
     required: Vec<SocketAddr>,

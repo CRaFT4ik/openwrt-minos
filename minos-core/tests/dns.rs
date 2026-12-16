@@ -103,6 +103,11 @@ fn automatic_handover_snapshots_domains_before_stale_restore() {
         ]
     );
     assert!(!plan.ready(&e));
+    let check = Check::new("probe.example", Answer::A([192, 0, 2, 1])).unwrap();
+    assert_eq!(
+        plan.probe(&check, std::time::Duration::ZERO).err(),
+        Some(ProbeError::Pending)
+    );
     i.automatic = false;
     assert_eq!(preflight(&r, &a, &i).err(), Some(Error::AmbiguousOwner));
 }
@@ -260,6 +265,16 @@ fn system_is_explicit_and_needs_observed_upstreams() {
     assert!(preflight(&Resolver::System, &a, &i).is_err());
     i.resolv_servers.push(i.primary);
     assert!(preflight(&Resolver::System, &a, &i).is_err());
+    i.active.servers.push(addr("192.0.2.2:53"));
+    i.persisted.servers.clone_from(&i.active.servers);
+    i.resolv_servers.insert(0, addr("192.0.2.1:53"));
+    assert_eq!(
+        preflight(&Resolver::System, &a, &i).err(),
+        Some(Error::UnsafeSystem)
+    );
+    i.active.no_resolv = true;
+    i.persisted.no_resolv = true;
+    assert!(preflight(&Resolver::System, &a, &i).is_ok());
 }
 #[test]
 fn reject_duplicate_acme_target() {
