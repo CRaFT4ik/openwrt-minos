@@ -216,9 +216,16 @@ function resolverPanel() {
 	return observation(node,message,list,resolver,(r,clear)=>{
 		if (!reasons.has(r.reason) || !intent.has(r.intent)) throw 'malformed';
 		if (r.state==='unavailable') return clear(reasons.get(r.reason) || 'Нет актуальных данных.');
-		if (!states.has(r.state) || !proxy.has(r.proxy) || !path.has(r.path) ||
-			![r.servers,r.listeners,r.exceptions,r.bootstrap,r.ecs].every(n=>Number.isSafeInteger(n) && n>=0 && n<=65536) ||
+		const count = (n,max)=>Number.isSafeInteger(n) && n>=0 && n<=max;
+		if (!states.has(r.state) || !proxy.has(r.proxy) || r.proxy==='unknown' || !path.has(r.path) ||
+			!count(r.servers,128) || !count(r.listeners,16) || !count(r.exceptions,4096) ||
+			!count(r.bootstrap,512) || !count(r.ecs,16) ||
+			(r.listeners>0)!==(r.proxy==='running') || (r.servers===0)!==(r.path==='unknown') ||
 			![r.no_resolv,r.automatic,r.backup,r.force_dns].every(b=>typeof b==='boolean')) throw 'malformed';
+		const aligned = r.intent==='system' && r.path==='system' ||
+			r.intent==='local' && r.path==='local' && r.no_resolv && r.servers===r.listeners;
+		if (r.state==='aligned' && (!aligned || r.reason!=='none' || r.automatic || r.backup || r.force_dns))
+			throw 'malformed';
 		const lines = [
 			'Профиль Minos · '+intent.get(r.intent),
 			'dnsmasq · '+path.get(r.path)+' · серверов '+r.servers,

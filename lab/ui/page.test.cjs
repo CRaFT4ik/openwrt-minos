@@ -148,7 +148,7 @@ async function resolverPanel(t) {
 	const p = await open(t,{width:320});
 	await p.evaluate(()=>{
 		window.dnsState = {revision:snapshot.revision,state:'aligned',intent:'local',path:'local',proxy:'running',
-			servers:3,listeners:3,exceptions:4,bootstrap:3,ecs:1,no_resolv:true,automatic:true,backup:true,force_dns:true,reason:'none'};
+			servers:3,listeners:3,exceptions:4,bootstrap:3,ecs:1,no_resolv:true,automatic:false,backup:false,force_dns:false,reason:'none'};
 		window.resolverReply = ()=>({result:dnsState});
 	});
 	return [p,p.locator('#minos-resolver')];
@@ -162,7 +162,10 @@ test('DNS inventory separates local configuration from transport and lists excep
 	assert.match(await section.innerText(),/Прямые исключения · 4/);
 	assert.match(await section.innerText(),/ECS · 1/);
 	assert.match(await section.innerText(),/подсети/);
+	await p.evaluate(()=>Object.assign(dnsState,{state:'unconfirmed',automatic:true,backup:true,reason:'ownership'}));
+	await poll(p);
 	assert.match(await section.innerText(),/резервная копия/);
+	assert.doesNotMatch(await section.innerText(),/Назначения совпадают/);
 	assert.ok(await section.evaluate(s=>s.scrollWidth<=s.clientWidth+1));
 	await p.evaluate(()=>Object.assign(dnsState,{state:'mismatch',proxy:'absent',path:'system',listeners:0,automatic:false,ecs:0,backup:false,force_dns:false}));
 	await poll(p);
@@ -176,7 +179,9 @@ test('DNS inventory suppresses placeholder and stale or malformed counts',async 
 	await section.locator('summary').click({timeout:1500});
 	await section.getByText(/несохранённые изменения/).waitFor({timeout:1500});
 	assert.doesNotMatch(await section.innerText(),/ECS|Запущен|Прямые исключения/);
-	for(const patch of [{revision:'99'},{proxy:'private.example'},{exceptions:-1},{ecs:1.5},{reason:'https://private.example'}]){
+	for(const patch of [{revision:'99'},{proxy:'private.example'},{exceptions:-1},{ecs:1.5},{reason:'https://private.example'},
+		{listeners:17},{servers:129},{exceptions:4097},{ecs:17},{bootstrap:513},{proxy:'absent'},{automatic:true},
+		{force_dns:true},{backup:true},{no_resolv:false},{servers:2},{intent:'tunnel'}]){
 		await p.evaluate(patch=>window.resolverReply=()=>({result:{...dnsState,state:'aligned',reason:'none',...patch}}),patch);
 		await poll(p);
 		assert.match(await section.innerText(),/Нет актуальных данных/);
