@@ -29,25 +29,25 @@
 
 **Files:** minos-core/src/xray/{mod,outbound,private}.rs, minos-core/src/lib.rs, minos-core/tests/xray.rs and lab fixtures.
 
-- [ ] Start with failed tests for VLESS REALITY Vision, SOCKS auth, direct, block, randomized and manual fingerprint override, IPv6 endpoint, fragment tlshello and rejection on missing bootstrap or invalid marks.
-- [ ] Create private, non-Debug configuration sink. Emit pinned server IP keeping SNI. Use generated distinct outbound tags, mark all outbound paths including specially handled fragment dialers. Use runtime endpoint input for real domain lookups. Preserve explicit insecure settings only with recorded acceptance.
-- [ ] Feed private config to actual Xray -test on stdin without writing or printing secrets. Verify via synthetic node round trip and rejection on mismatched credentials. Check no physical network traffic. Verify log controls.
-- [ ] Run fmt, clippy and tests. Commit.
+- [x] Start with failed tests for VLESS REALITY Vision, SOCKS auth, direct, block, randomized and manual fingerprint override, IPv6 endpoint, fragment tlshello and rejection on missing bootstrap or invalid marks.
+- [x] Create private, non-Debug configuration sink. Emit pinned server IP keeping SNI. Use generated distinct outbound tags, mark all outbound paths including specially handled fragment dialers. Use runtime endpoint input for real domain lookups. Preserve explicit insecure settings only with recorded acceptance.
+- [x] Feed private config to actual Xray -test on stdin without writing or printing secrets. Verify via synthetic node round trip and rejection on mismatched credentials. Check no physical network traffic. Verify log controls.
+- [x] Run fmt, clippy and tests. Commit.
 
 ### Task 2. Ordered shunts and inbound selection
 
 **Files:** minos-core/src/xray/{inbound,routing,mod}.rs, minos-core/tests/xray.rs, lab/test_xray_policy.py and local helpers.
 
-- [ ] Failing tests for overlapping shunt destinations, disabled binding, separate IP and domain branches, protocol and network filters, default delegation, explicit denial, private rules, absent tags and chained profiles.
-- [ ] Resolve profiles into bounded routing programs. Preserve order, source, selector, strategy, exclusions and matching semantics. Resolve each branch fully or fail validation. Bind authorized internal transparent sockets for selected profile/ACL via explicit inputs. Separate client and router traffic. Keep direct exceptions and WAN replies outside Xray.
-- [ ] Support mixed TCP and optional UDP and separate HTTP with the same credential semantics. Test mixed and HTTP-only ports on real Xray. Confirm authenticated and rejected flows via positive and negative origins. Exercise the active import profile with synthetic geo assets, comparing selected egress.
-- [ ] Run fmt, clippy and tests. Commit.
+- [x] Failing tests for overlapping shunt destinations, disabled binding, separate IP and domain branches, protocol and network filters, default delegation, explicit denial, private rules, absent tags and chained profiles.
+- [x] Resolve profiles into bounded routing programs. Preserve order, source, selector, strategy, exclusions and matching semantics. Resolve each branch fully or fail validation. Bind authorized internal transparent sockets for selected profile/ACL via explicit inputs. Separate client and router traffic. Keep direct exceptions and WAN replies outside Xray.
+- [x] Support mixed TCP and optional UDP and separate HTTP with the same credential semantics. Test mixed and HTTP-only ports on real Xray. Confirm authenticated and rejected flows via positive and negative origins. Exercise the active import profile with synthetic geo assets, comparing selected egress.
+- [x] Run fmt, clippy and tests. Commit.
 
 ### Task 3. Health and process handover
 
 **Files:** minos-core/src/xray/{runtime,probe,mod}.rs, minos-core/tests/runtime.rs, lab/test_xray_runtime.py.
 
-- [ ] Fail tests on occupied sockets, dead or unready process, live process with failing outbound, timeout, invalid candidate, stale probes and unsynchronized time. Exercise separately blocked and direct routes.
-- [ ] Add guarded private Xray preflight and supervised lifecycle adapter with bounded IO, strict timeout, owned PID handles and cleanup. Keep unrelated processes intact. Expose readiness facts to the external transaction controller. Never enable production routing from this adapter.
-- [ ] Verify traffic health for selected outbounds, backoff, monotonic deadlines, per-node failure and lossless policy rollback with synthetic endpoints. Test Kill Switch enabled and disabled selection, preserve explicit block decisions for live classification, document engine absence separately.
-- [ ] Run native and cross-arch checks, whole-branch review and retain pending integration gates before merging.
+- [x] Fail tests on occupied sockets, dead or unready process, live process with failing outbound, timeout, invalid candidate, stale probes and unsynchronized time. Exercise separately blocked and direct routes.
+- [x] Add guarded private Xray preflight and supervised lifecycle adapter with bounded IO, strict timeout, owned PID handles and cleanup. Keep unrelated processes intact. Expose readiness facts to the external transaction controller. Never enable production routing from this adapter.
+- [x] Verify traffic health for selected outbounds, backoff, monotonic deadlines, per-node failure and lossless policy rollback with synthetic endpoints. Test Kill Switch enabled and disabled selection, preserve explicit block decisions for live classification, document engine absence separately.
+- [x] Run native and cross-arch checks, whole-branch review and retain pending integration gates before merging.
