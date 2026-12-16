@@ -9,6 +9,9 @@ use std::{
     time::{Duration, Instant},
 };
 
+#[path = "extensions.rs"]
+pub mod extensions;
+
 const NFT: u16 = 10 << 8;
 const TABLE: u16 = 1;
 const CHAIN: u16 = 4;
@@ -27,6 +30,7 @@ fn word(bytes: &[u8]) -> u16 {
 fn datagram(
     mut data: &[u8],
     seq: u32,
+    family: u8,
     cmd: u16,
     mut visit: impl FnMut(&[u8]) -> Result<()>,
 ) -> Result<bool> {
@@ -55,7 +59,7 @@ fn datagram(
             // Kernel dumps can carry NLM_F_APPEND alongside MULTI.
             require(
                 (flags == 2 || (matches!(cmd, RULE | OBJECT | FLOW) && flags == 0x802))
-                    && data[16] == 1,
+                    && data[16] == family,
             )?;
         }
         visit(&data[20..len])?;
@@ -65,6 +69,7 @@ fn datagram(
 }
 
 struct Reader {
+    family: u8,
     socket: Socket,
     seq: u32,
     left: usize,
@@ -86,6 +91,7 @@ impl Reader {
             .set_write_timeout(Some(Duration::from_millis(300)))
             .map_err(|_| Io)?;
         Ok(Self {
+            family: 1,
             socket,
             seq: 0,
             left: MAX_BYTES * 2,
@@ -107,7 +113,7 @@ impl Reader {
         req[4..6].copy_from_slice(&(NFT + cmd).to_ne_bytes());
         req[6..8].copy_from_slice(&(if cmd == GEN { 1u16 } else { 0x301 }).to_ne_bytes());
         req[8..12].copy_from_slice(&self.seq.to_ne_bytes());
-        req[16] = 1; // NFPROTO_INET
+        req[16] = self.family;
         if let Some(name) = set {
             for (k, v) in [(1u16, NAME), (2, name)] {
                 req.extend_from_slice(&((v.len() + 4) as u16).to_ne_bytes());
@@ -147,7 +153,13 @@ impl Reader {
                     && from.nl_groups == 0,
             )?;
             self.left = self.left.checked_sub(n).ok_or(Limit)?;
-            if datagram(self.buf.get(..n).ok_or(Limit)?, self.seq, cmd, &mut visit)? {
+            if datagram(
+                self.buf.get(..n).ok_or(Limit)?,
+                self.seq,
+                self.family,
+                cmd,
+                &mut visit,
+            )? {
                 return Ok(());
             }
         }
@@ -336,6 +348,20 @@ pub(super) fn read(scope: Scope, saved: &[u8; 32]) -> Result<Identity> {
 mod tests {
     use super::*;
     #[test]
+    fn rule_dump_must_match_family_and_complete_without_interrupt() {
+        let mut rule = [0; 20];
+        rule[..4].copy_from_slice(&20u32.to_ne_bytes());
+        rule[4..6].copy_from_slice(&(NFT + RULE - 1).to_ne_bytes());
+        rule[6..8].copy_from_slice(&2u16.to_ne_bytes());
+        rule[8..12].copy_from_slice(&1u32.to_ne_bytes());
+        rule[16] = 10;
+        let parse = |data: &[u8], family| datagram(data, 1, family, RULE, |_| Ok(()));
+        assert_eq!(parse(&rule, 10), Ok(false));
+        assert!(parse(&rule, 2).is_err());
+        rule[6..8].copy_from_slice(&0x12u16.to_ne_bytes());
+        assert!(parse(&rule, 10).is_err());
+    }
+    #[test]
     fn foreign_flowtables_and_objects_only() {
         for cmd in [FLOW, OBJECT] {
             let mine = b"\x0a\0\x01\0minos\0\0\0";
@@ -368,7 +394,7 @@ mod tests {
         done[4..6].copy_from_slice(&3u16.to_ne_bytes());
         done[6..8].copy_from_slice(&2u16.to_ne_bytes());
         done[8..12].copy_from_slice(&1u32.to_ne_bytes());
-        let parse = |data: &[u8]| datagram(data, 1, RULE, |_| Ok(()));
+        let parse = |data: &[u8]| datagram(data, 1, 1, RULE, |_| Ok(()));
         assert_eq!(parse(&done), Ok(true));
         for n in 0..20 {
             assert_ne!(parse(&done[..n]), Ok(true));

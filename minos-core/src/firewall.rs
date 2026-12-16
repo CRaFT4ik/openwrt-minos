@@ -17,6 +17,7 @@ mod receipt;
 mod wire;
 pub(crate) use receipt::Seal;
 pub use receipt::{Controller, Receipt, RetirementController, Scope};
+pub use wire::extensions;
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Error {

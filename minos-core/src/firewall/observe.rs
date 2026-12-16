@@ -17,7 +17,7 @@ pub fn observe(policy: &Policy, active: Active<'_>) -> Result<Nft> {
 pub(crate) fn observe_mask(mask: u32, active: Active<'_>) -> Result<Nft> {
     assess_mask(mask, active, &list()?, &list()?)
 }
-fn list() -> Result<Vec<u8>> {
+pub(super) fn list() -> Result<Vec<u8>> {
     let mut nft = Command::new("/usr/sbin/nft");
     nft.args(["-nj", "list", "ruleset"])
         .env_clear()
