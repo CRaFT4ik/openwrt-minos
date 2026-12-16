@@ -27,6 +27,13 @@ fn main() {
             return;
         }
         "failure" => std::process::exit(5),
+        "contention" => {
+            fs::create_dir(root.join("ready")).unwrap();
+            while !root.join("release").exists() {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            std::process::exit(5);
+        }
         "timeout" => {
             std::thread::sleep(std::time::Duration::from_secs(8));
             return;

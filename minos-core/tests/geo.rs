@@ -411,6 +411,14 @@ mod exchange {
                 },
             });
         }
+        let mut store = (mode == "verify").then(|| {
+            let path = std::path::PathBuf::from(std::env::var_os("MINOS_GEO_FIXTURES").unwrap())
+                .join("paired-store");
+            let mut store = minos_core::store::Store::open_for_test(&path).unwrap();
+            doc.revision = store.stage(doc.clone(), 0).unwrap();
+            store.confirm(doc.revision).unwrap();
+            store
+        });
         let epoch = Cell::new(1);
         let mut ip = Lab {
             doc: &doc,
@@ -524,6 +532,32 @@ mod exchange {
                         assert_eq!(verified.release().tag(), "202612160935");
                         assert_eq!(verified.summary().geosite.records, 1);
                         verified.recheck().unwrap();
+                        let mut store = store.take().unwrap();
+                        let tools = tools.as_ref().unwrap();
+                        assert!(store.geo_current(tools, timeout).unwrap().is_none());
+                        assert!(store.geo_stage(&verified, 1).is_err());
+                        let trial = store.geo_stage(&verified, 0).unwrap().unwrap();
+                        assert_eq!(trial.generation(), 1);
+                        assert_eq!(trial.release(), verified.release());
+                        assert!(trial.directory().join("geoip.dat").is_file());
+                        assert!(trial.directory().join("geosite.dat").is_file());
+                        assert!(store.geo_current(tools, timeout).unwrap().is_none());
+                        assert!(store.geo_stage(&verified, 0).is_err());
+                        trial.recheck().unwrap();
+                        store.geo_confirm(&trial, &verified).unwrap();
+                        assert!(store.geo_confirm(&trial, &verified).is_err());
+                        assert!(store.geo_rollback(&trial).is_err());
+                        assert!(store.geo_stage(&verified, 1).unwrap().is_none());
+                        assert!(store.geo_restore(1, tools, timeout).is_err());
+                        drop(store);
+                        let path = std::path::PathBuf::from(
+                            std::env::var_os("MINOS_GEO_FIXTURES").unwrap(),
+                        )
+                        .join("paired-store");
+                        let store = minos_core::store::Store::open_for_test(&path).unwrap();
+                        let cold = store.geo_current(tools, timeout).unwrap().unwrap();
+                        assert_eq!(cold.directory(), trial.directory());
+                        assert_eq!(cold.summary(), verified.summary());
                         epoch.set(2);
                         assert!(verified.recheck().is_err());
                     }
@@ -641,12 +675,17 @@ mod tool_checks {
             };
             assert!(tools.inspect(&d, &ip, &site, limit).is_err(), "{mode}");
         }
-        fs::write(root.join("mode"), "timeout").unwrap();
+        fs::write(root.join("mode"), "contention").unwrap();
         std::thread::scope(|scope| {
-            let task = scope.spawn(|| tools.inspect(&d, &ip, &site, Duration::from_secs(1)));
-            std::thread::sleep(Duration::from_millis(100));
+            let task = scope.spawn(|| tools.inspect(&d, &ip, &site, budget));
+            let started = std::time::Instant::now();
+            while !root.join("ready").exists() {
+                assert!(started.elapsed() < budget && !task.is_finished());
+                std::thread::sleep(Duration::from_millis(5));
+            }
             assert_eq!(tools.inspect(&d, &ip, &site, budget), Err(Error::Busy));
-            assert_eq!(task.join().unwrap(), Err(Error::Timeout));
+            fs::create_dir(root.join("release")).unwrap();
+            assert_eq!(task.join().unwrap(), Err(Error::Tool));
         });
         fs::remove_file(root.join("mode")).unwrap();
         fs::set_permissions(&view, fs::Permissions::from_mode(0o777)).unwrap();

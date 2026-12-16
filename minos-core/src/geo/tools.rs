@@ -31,13 +31,13 @@ fn slot() -> Result<std::sync::MutexGuard<'static, ()>> {
     ACTIVE.try_lock().map_err(|_| Error::Busy)
 }
 
-fn deadline(budget: Duration) -> Result<Instant> {
+pub(super) fn deadline(budget: Duration) -> Result<Instant> {
     if budget.is_zero() || budget > Duration::from_secs(60) {
         return Err(Error::Timeout);
     }
     Ok(Instant::now() + budget)
 }
-fn remaining(end: Instant) -> Result<Duration> {
+pub(super) fn remaining(end: Instant) -> Result<Duration> {
     end.checked_duration_since(Instant::now())
         .ok_or(Error::Timeout)
 }
@@ -200,7 +200,7 @@ impl Tools {
             view: Binary::open(geoview, geoview_sha256)?,
         })
     }
-    fn check(&self) -> Result<()> {
+    pub(super) fn check(&self) -> Result<()> {
         self.xray.check()?;
         self.view.check()
     }
@@ -469,7 +469,8 @@ fn configuration(path: &Path, address: &str, mut rule: Value, hit: bool) -> Vec<
 /// Functional evidence stays attached to the original pair and pinned
 /// executables. It cannot be constructed from standalone inspection.
 pub struct Verified<'a, 's, 't, I, S> {
-    pair: Candidate<'a, 's, I, S>,
+    pub(super) pair: Candidate<'a, 's, I, S>,
+    pub(super) token: std::sync::Arc<()>,
     tools: &'t Tools,
 }
 impl<'a, 's, I: Controller, S: Controller> Candidate<'a, 's, I, S> {
@@ -482,7 +483,11 @@ impl<'a, 's, I: Controller, S: Controller> Candidate<'a, 's, I, S> {
         self.recheck()?;
         let (doc, ip, site, until) = self.originals();
         tools.inspect_until(doc, ip, site, end.min(until.into_std()))?;
-        let verified = Verified { pair: self, tools };
+        let verified = Verified {
+            pair: self,
+            tools,
+            token: std::sync::Arc::new(()),
+        };
         verified.recheck()?;
         remaining(end)?;
         Ok(verified)

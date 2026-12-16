@@ -62,6 +62,7 @@ pub struct Store {
     state: State,
     poisoned: bool,
     schedule_lock: std::sync::Arc<()>,
+    pub(crate) geo_pending: Option<u64>,
 }
 
 impl Drop for Store {
@@ -105,7 +106,7 @@ impl Store {
 
     /// Check the locked directory and confirmed selection on disk as well
     /// as the controller's in-memory view. Never schedule a staged graph.
-    pub(crate) fn schedule_source(&self) -> Result<(u64, Option<Vec<u8>>)> {
+    fn check_confirmed(&self) -> Result<()> {
         if self.poisoned || self.state.pending {
             return Err(StoreError::Conflict);
         }
@@ -124,6 +125,27 @@ impl Store {
         if state != self.state {
             return Err(StoreError::Conflict);
         }
+        Ok(())
+    }
+    pub(crate) fn geo_root(&self) -> Result<(&Path, &File, u32)> {
+        self.check_confirmed()?;
+        Ok((&self.root, &self.directory, self.uid))
+    }
+    pub(crate) fn geo_record(&self) -> Result<Option<Vec<u8>>> {
+        self.check_confirmed()?;
+        if self.exists("geo-state")? {
+            self.read("geo-state", 8192).map(Some)
+        } else {
+            Ok(None)
+        }
+    }
+    pub(crate) fn geo_publish(&mut self, bytes: &[u8]) -> Result<()> {
+        self.check_confirmed()?;
+        self.replace("geo-state", bytes)
+    }
+    pub(crate) fn schedule_source(&self) -> Result<(u64, Option<Vec<u8>>)> {
+        self.check_confirmed()?;
+        let state = self.state;
         let bytes = if state.confirmed == 0 {
             None
         } else {
@@ -194,6 +216,7 @@ impl Store {
             state: State::default(),
             poisoned: false,
             schedule_lock: std::sync::Arc::new(()),
+            geo_pending: None,
         };
         #[cfg(test)]
         if CUT.get() > 0 {
@@ -426,7 +449,7 @@ impl Store {
     }
 }
 
-fn sync(file: &File) -> Result<()> {
+pub(crate) fn sync(file: &File) -> Result<()> {
     file.sync_all()?;
     checkpoint();
     Ok(())
@@ -434,7 +457,7 @@ fn sync(file: &File) -> Result<()> {
 
 #[cfg(test)]
 thread_local! {
-    static CUT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(crate) static CUT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static INHERITED: std::cell::Cell<Option<File>> = const { std::cell::Cell::new(None) };
 }
 fn checkpoint() {

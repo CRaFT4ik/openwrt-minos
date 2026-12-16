@@ -6,6 +6,10 @@ use std::collections::BTreeMap;
 
 mod dat;
 #[cfg(target_os = "linux")]
+mod storage;
+#[cfg(target_os = "linux")]
+pub use storage::Selection;
+#[cfg(target_os = "linux")]
 mod tools;
 #[cfg(target_os = "linux")]
 pub use tools::{Query, Tools, Verified};
@@ -28,6 +32,8 @@ pub enum Error {
     Missing,
     Metadata,
     Tool,
+    Storage,
+    Space,
     Busy,
     Timeout,
     Conflict,

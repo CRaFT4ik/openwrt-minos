@@ -88,13 +88,17 @@ fn list<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Vec<Entry
     d.deserialize_seq(List)
 }
 
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq, serde::Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(super) struct Asset {
     id: u64,
     size: usize,
     digest: [u8; 32],
 }
 impl Asset {
+    pub(super) fn size(&self) -> usize {
+        self.size
+    }
     pub(super) fn verify(&self, bytes: &[u8]) -> Result<()> {
         if bytes.len() != self.size || Sha256::digest(bytes)[..] != self.digest {
             return Err(Error::Integrity);
@@ -119,7 +123,25 @@ impl std::fmt::Debug for Release {
             .finish_non_exhaustive()
     }
 }
+// Private checkpoint representation only. No public deserialization
+// or raw-byte constructor for an authenticated release.
+#[derive(serde::Serialize, Deserialize)]
+#[serde(remote = "Release", deny_unknown_fields)]
+pub(super) struct Stored {
+    id: u64,
+    tag: String,
+    ip: Asset,
+    site: Asset,
+}
 impl Release {
+    pub(super) fn valid(&self) -> bool {
+        self.id > 0
+            && timestamp(&self.tag)
+            && self.ip.id != self.site.id
+            && [&self.ip, &self.site]
+                .iter()
+                .all(|asset| asset.id > 0 && (1..=32 << 20).contains(&asset.size))
+    }
     pub fn tag(&self) -> &str {
         &self.tag
     }
