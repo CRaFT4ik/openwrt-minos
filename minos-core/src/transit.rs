@@ -118,7 +118,7 @@ impl Policy {
         value & !self.mask()
     }
 
-    pub(crate) fn validate(&self, router_port: Option<u16>) -> Result<(), Error> {
+    pub(crate) fn validate_policy(&self) -> Result<(), Error> {
         if self.mask().count_ones() != 3
             || ![self.intercept, self.trusted, self.socket]
                 .iter()
@@ -127,7 +127,7 @@ impl Policy {
             return Err(Error::Marks);
         }
         let mut names = BTreeSet::new();
-        if self.transparent_port == Some(0) || (self.router_vpn && router_port.is_none()) {
+        if self.transparent_port == Some(0) {
             return Err(Error::Listener);
         }
         for name in self.bypass.iter().chain(&self.wan) {
@@ -386,7 +386,10 @@ fn compile_inner(
         router: p.transparent_port,
         ..Default::default()
     });
-    p.validate(dispatch.router)?;
+    p.validate_policy()?;
+    if p.router_vpn && dispatch.router.is_none() {
+        return Err(Error::Listener);
+    }
     let rules = match ordered {
         Some(a) => a.normalize(p)?,
         None => vec![],

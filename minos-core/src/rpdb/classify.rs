@@ -4,6 +4,9 @@ use std::collections::{BTreeMap, BTreeSet};
 
 /// Reconstruct only from a trusted, version-matched generation. Indices
 /// denote successfully installed entries in the original cold plan.
+/// The dispatch coordinator may retain its base policy with router_vpn
+/// disabled. Enabling router diversion changes nft rules only. The transit
+/// compiler separately verifies the required listener for the active policy.
 pub struct Journal {
     mask: u32,
     links: BTreeMap<u32, String>,
@@ -75,7 +78,7 @@ impl Journal {
         {
             return Err(Error::Limit);
         }
-        p.validate(p.transparent_port).map_err(|_| Error::Journal)?;
+        p.validate_policy().map_err(|_| Error::Journal)?;
         let mut journal = Self {
             mask: p.mask(),
             links: BTreeMap::new(),

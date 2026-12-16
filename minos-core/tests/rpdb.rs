@@ -307,3 +307,57 @@ fn partial_loopback_and_anchor() {
     inv.links.insert(6, "lo".into());
     assert!(j.inspect(&inv).is_err());
 }
+
+#[test]
+fn coordinated_router_uses_base_routing_journal() {
+    use minos_core::{
+        transit::{self, acl::Ordered, compile, compile_with_dispatch},
+        xray::{Origin, Transparent},
+    };
+    let mut p = Policy {
+        router_vpn: true,
+        ..Default::default()
+    };
+    let acl = Ordered {
+        rules: vec![],
+        l2: vec![],
+    };
+    let observed = transit::Inventory::default();
+    let router = [Transparent {
+        origin: Origin::Router,
+        port: 23456,
+    }];
+    let plan = compile_with_dispatch(&p, &observed, None, &acl, false, &router, true).unwrap();
+    let base = Policy::default();
+    assert_eq!(plan.rpdb, compile(&base, &observed).unwrap().rpdb);
+    assert!(matches!(
+        compile(&p, &observed),
+        Err(transit::Error::Listener)
+    ));
+    assert!(matches!(
+        compile_with_dispatch(&p, &observed, None, &acl, false, &[], true),
+        Err(transit::Error::Listener)
+    ));
+    let active = installed();
+    for policy in [&p, &base] {
+        assert_eq!(
+            Journal::cold(policy)
+                .unwrap()
+                .inspect(&cold())
+                .unwrap()
+                .matched(),
+            0
+        );
+        let full = Journal::full(policy, &active.links).unwrap();
+        assert_eq!(full.inspect(&active).unwrap().matched(), plan.rpdb.len());
+        assert_eq!(
+            full.inspect(&cold()).unwrap().missing(),
+            (0..16).collect::<Vec<_>>()
+        );
+    }
+    p.transparent_port = Some(0);
+    assert!(Journal::cold(&p).is_err());
+    p.transparent_port = None;
+    p.wan.push("lo".into());
+    assert!(Journal::full(&p, &active.links).is_err());
+}
