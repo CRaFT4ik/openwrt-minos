@@ -193,6 +193,9 @@ impl<S: Environment> Adapter<S> {
         self.current(doc, ticket)?;
         let m = &mut self.machine;
         let s = &self.safety;
+        if let Some(r) = &mut m.running {
+            s.renew(doc, &mut r.engines)?;
+        }
         let pids = m.engine_pids(s)?;
         s.services(doc, m.running.is_some())?;
         let [client, router] = s.measure(doc, pids)?;

@@ -153,11 +153,24 @@ impl<'a> Prepared<'a> {
     /// Supply all previous transparent ports. The controller must also check
     /// previous services and host allocations against the candidate under lock.
     pub fn bind_transition(
+        self,
+        s: Settings,
+        previous: &[u16],
+        resolve: impl FnMut(&str) -> Option<IpAddr>,
+        accepted_insecure: &[&str],
+    ) -> Result<Bound, Error> {
+        self.bind_controller(s, previous, resolve, accepted_insecure, None)
+    }
+
+    /// Only explicit controller custody can authorize qualifying a stored
+    /// but not yet selected transport. Never infer this from a public draft.
+    pub(crate) fn bind_controller(
         mut self,
         s: Settings,
         previous: &[u16],
         mut resolve: impl FnMut(&str) -> Option<IpAddr>,
         accepted_insecure: &[&str],
+        qualification: Option<&crate::model::Health>,
     ) -> Result<Bound, Error> {
         if previous.len() > 1026 {
             return Err(Error::Listener);
@@ -212,8 +225,15 @@ impl<'a> Prepared<'a> {
                 xray::Binding::Loopback,
             )?;
             Some(
-                Candidate::new(config, &doc.health, s.probe_ip, s.transit_probe, &[])
-                    .map_err(|_| Error::Listener)?,
+                Candidate::qualified(
+                    config,
+                    &doc.health,
+                    s.probe_ip,
+                    s.transit_probe,
+                    &[],
+                    qualification,
+                )
+                .map_err(|_| Error::Listener)?,
             )
         };
         let local = if doc.listeners.iter().any(|l| l.enabled) {
@@ -231,12 +251,13 @@ impl<'a> Prepared<'a> {
                 first_probe: s.local_probe,
                 dual_stack: s.dual_stack,
             };
-            Some(engine.candidate(
+            Some(engine.candidate_for(
                 doc,
                 &self.policy,
                 &self.inventory,
                 pinned,
                 accepted_insecure,
+                qualification,
             )?)
         } else {
             if s.local_fake.is_some() {

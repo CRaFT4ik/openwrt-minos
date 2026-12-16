@@ -85,6 +85,7 @@ fn marker(path: &str) -> Result<(u64, u64)> {
 }
 
 struct Lease {
+    peer: Option<peer::Grant>,
     commission: Commission,
     ns: Identity,
     token: (u64, u64),
@@ -92,6 +93,9 @@ struct Lease {
 impl Exclusion for Lease {
     fn check(&self) -> Result<()> {
         require(self.ns == identity()? && marker(MARKER)? == self.token)?;
+        if let Some(grant) = self.peer {
+            grant.check()?;
+        }
         self.commission.check()
     }
 }
@@ -120,6 +124,7 @@ impl Guest {
             .ok_or_else(invalid)?;
         let guest = Self {
             lease: Lease {
+                peer: peer::Grant::acquire()?,
                 commission,
                 ns: identity()?,
                 token,
@@ -230,14 +235,14 @@ fn supervisor() -> Result<Supervisor> {
 impl Environment for Guest {
     fn custody(&self, state: &State, selected: &Document) -> Result<()> {
         self.lease.check()?;
-        require(supported(selected))?;
+        require(peer::admitted(selected, self.lease.peer.is_some()))?;
         for g in state.incumbent.iter().chain(&state.candidate) {
             self.lifetime(g)?;
         }
         Ok(())
     }
     fn plan(&self, d: &Document) -> Result<Plan> {
-        require(supported(d) && self.synced())?;
+        require(peer::admitted(d, self.lease.peer.is_some()) && self.synced())?;
         self.lease.check()?;
         Ok(Plan {
             epoch: self.lease.token.1,
@@ -254,6 +259,9 @@ impl Environment for Guest {
         if d.router_vpn && !confirmed.router_vpn {
             new_ports.push(17992);
         }
+        if confirmed.nodes.is_empty() && !d.nodes.is_empty() {
+            new_ports.extend([24000, 25000]);
+        }
         if !new_ports.is_empty() {
             vacant(&new_ports)?;
         }
@@ -263,22 +271,23 @@ impl Environment for Guest {
         let [Some(transit), Some(local)] = pids else {
             return Err(invalid());
         };
-        require(transit != local && supported(d))?;
+        require(transit != local && peer::admitted(d, self.lease.peer.is_some()))?;
         // Both supervisors attest the pinned binaries, live process handles and
         // exact listeners before and after this check. Verify the protocol too.
         for l in &d.listeners {
             proxy(l.port)?;
         }
-        // The ONLY transparent graph accepted here has no nodes, rules or
-        // exemptions, and a terminal Block. The adapter verifies its live
-        // kernel dispatch and exact owned process pair before publishing.
+        // With both probes current, the only possible profile is exact
+        // main with no rules and one terminal path. Both process handles
+        // and the kernel receipt are rechecked before publication.
+        let path = match d.profiles[0].fallback {
+            Path::Node(_) => Route::Vpn,
+            Path::Block => Route::Blocked,
+            _ => return Err(invalid()),
+        };
         Ok([
-            Some(Route::Blocked),
-            Some(if d.router_vpn {
-                Route::Blocked
-            } else {
-                Route::Direct
-            }),
+            Some(path),
+            Some(if d.router_vpn { path } else { Route::Direct }),
         ])
     }
 }
@@ -286,6 +295,7 @@ impl Safety for Guest {
     fn handoff(&self) -> Result<Option<Held>> {
         self.lease.check()?;
         let lease = Lease {
+            peer: self.lease.peer,
             ns: identity()?,
             commission: self.lease.commission,
             token: self.lease.token,
@@ -297,6 +307,9 @@ impl Safety for Guest {
     }
     fn quiesce(&self) -> Result<()> {
         self.lease.check()?;
+        if self.lease.peer.is_some() {
+            vacant(&[24000, 25000])?;
+        }
         vacant(&[10800, 10801, 10802, 17991, 17992])
     }
     fn services(&self, _: &Document, _: bool) -> Result<()> {
@@ -366,7 +379,7 @@ impl Safety for Guest {
         Ok(())
     }
     fn synced(&self) -> bool {
-        // The isolated lab supplies the UTC RTC. No TLS peers are admitted.
+        // The isolated lab supplies the UTC RTC for the commissioned peer.
         // Require a plausible epoch and reject a subsequent step or suspension.
         self.wall
             .duration_since(SystemTime::UNIX_EPOCH)
@@ -376,29 +389,19 @@ impl Safety for Guest {
             })
     }
     fn settings(&self, d: &Document) -> Result<dispatch::Settings<'_>> {
-        use crate::xray::{Origin, Transparent};
-        let mut transparent = vec![Transparent {
-            origin: Origin::Client,
-            port: 17991,
-        }];
-        if d.router_vpn {
-            transparent.push(Transparent {
-                origin: Origin::Router,
-                port: 17992,
-            });
+        Ok(peer::settings(d))
+    }
+    fn qualification(&self, doc: &Document) -> Option<crate::model::Health> {
+        (!doc.nodes.is_empty()).then(peer::health)
+    }
+    fn renew(&self, doc: &Document, engines: &mut [Supervisor; 2]) -> Result<()> {
+        if let [node] = doc.nodes.as_slice() {
+            self.lease.peer.ok_or_else(invalid)?.check()?;
+            for engine in engines {
+                verified(engine.renew_peer(&node.id, || self.synced()))?;
+            }
         }
-        Ok(dispatch::Settings {
-            loopback_isolated: true,
-            transparent,
-            resolver: (Ipv4Addr::LOCALHOST, 53).into(),
-            transit_fake: None,
-            local_fake: None,
-            first_private: 23000,
-            probe_ip: Ipv4Addr::LOCALHOST.into(),
-            transit_probe: 24000,
-            local_probe: 25000,
-            dual_stack: &[],
-        })
+        Ok(())
     }
     fn resolve(&self, _: &str) -> Option<std::net::IpAddr> {
         None
@@ -407,7 +410,13 @@ impl Safety for Guest {
         &[]
     }
     fn engines(&self) -> Result<(Supervisor, Supervisor)> {
-        let engine = || verified(supervisor()?.with_transparent_udp(HASH));
+        let engine = || {
+            let sup = match self.lease.peer {
+                Some(peer) => peer.supervisor()?,
+                None => supervisor()?,
+            };
+            verified(sup.with_transparent_udp(HASH))
+        };
         Ok((engine()?, engine()?))
     }
 }
@@ -500,3 +509,4 @@ mod tests {
         assert!(!localhost(&packet[..packet.len() - 1], &q));
     }
 }
+mod peer;

@@ -86,6 +86,12 @@ trait Safety {
     fn resolve(&self, name: &str) -> Option<std::net::IpAddr>;
     fn accepted_insecure(&self) -> &[&str];
     fn engines(&self) -> Result<(Supervisor, Supervisor)>;
+    fn qualification(&self, _: &Document) -> Option<crate::model::Health> {
+        None
+    }
+    fn renew(&self, _: &Document, _: &mut [Supervisor; 2]) -> Result<()> {
+        Ok(())
+    }
 }
 fn attach(log: &mut Log, s: &impl Safety) -> Result<()> {
     log.writer.check()?;
@@ -354,11 +360,23 @@ impl Machine {
         let plan = match stage {
             Stage::Guard => prepared.guarded(),
             Stage::Prepare(settings) => {
-                bound = verified(prepared.bind(settings, |n| s.resolve(n), s.accepted_insecure()))?;
+                bound = verified(prepared.bind_controller(
+                    settings,
+                    &[],
+                    |n| s.resolve(n),
+                    s.accepted_insecure(),
+                    s.qualification(doc).as_ref(),
+                ))?;
                 bound.preparation()
             }
             Stage::Launch(settings) => {
-                bound = verified(prepared.bind(settings, |n| s.resolve(n), s.accepted_insecure()))?;
+                bound = verified(prepared.bind_controller(
+                    settings,
+                    &[],
+                    |n| s.resolve(n),
+                    s.accepted_insecure(),
+                    s.qualification(doc).as_ref(),
+                ))?;
                 let needed = [bound.transit().is_some(), bound.local().is_some()];
                 let (a, b) = s.engines()?;
                 let (plan, a, b) = verified(bound.launch(

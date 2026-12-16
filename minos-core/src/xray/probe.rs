@@ -43,13 +43,51 @@ impl Probe {
         self.failures = 0;
         self.outcome = HealthState::Unknown;
     }
-    pub fn check(&mut self, url: &str, ca: Option<&Path>, deadline: Instant) -> Result<(), Fault> {
+    pub fn check(
+        &mut self,
+        url: &str,
+        ca: Option<&Path>,
+        ca_dir: Option<&Path>,
+        deadline: Instant,
+    ) -> Result<(), Fault> {
         let retry = self.interval * (1 << self.failures.saturating_sub(1).min(4));
         if self.last.is_some_and(|t| t.elapsed() < retry) {
             return Err(Fault::Backoff);
         }
+        self.measure(url, ca, ca_dir, deadline)
+    }
+    // A commissioned active path needs more frequent proof than the
+    // initial two-engine startup window. Never retry a failed probe here.
+    #[cfg(feature = "isolated-rescue")]
+    pub fn renew(&mut self, url: &str, ca: &Path, dir: &Path) -> Result<(), Fault> {
+        let now = Instant::now();
+        if self.state(now) != HealthState::Healthy {
+            return Err(Fault::Payload);
+        }
+        if self
+            .last
+            .is_some_and(|last| now.duration_since(last) < Duration::from_secs(4))
+        {
+            return Ok(());
+        }
+        self.measure(url, Some(ca), Some(dir), now + self.timeout)
+    }
+    fn measure(
+        &mut self,
+        url: &str,
+        ca: Option<&Path>,
+        ca_dir: Option<&Path>,
+        deadline: Instant,
+    ) -> Result<(), Fault> {
         let end = deadline.min(Instant::now() + self.timeout);
-        let result = payload(Command::new("/usr/bin/curl"), url, self.port, ca, end);
+        let result = payload(
+            Command::new("/usr/bin/curl"),
+            url,
+            self.port,
+            ca,
+            ca_dir,
+            end,
+        );
         self.record(result);
         result
     }
@@ -73,6 +111,7 @@ fn payload(
     url: &str,
     port: u16,
     ca: Option<&Path>,
+    ca_dir: Option<&Path>,
     end: Instant,
 ) -> Result<(), Fault> {
     cmd.env_clear();
@@ -99,6 +138,9 @@ fn payload(
     if let Some(path) = ca {
         cmd.arg("--cacert").arg(path);
     }
+    if let Some(dir) = ca_dir {
+        cmd.arg("--capath").arg(dir);
+    }
     let input = format!("url = \"{url}\"\n");
     // A nonzero exit may be local. Only a completed authenticated HTTP
     // exchange can provide negative evidence for native eligibility.
@@ -120,7 +162,9 @@ impl Plan {
         h: &Health,
         ip: IpAddr,
         first: u16,
+        qualification: Option<&Health>,
     ) -> Result<Self, Fault> {
+        let h = qualification.unwrap_or(h);
         let rules = c.config["routing"]["rules"]
             .as_array()
             .ok_or(Fault::Config)?;
@@ -130,7 +174,7 @@ impl Plan {
             .collect();
         let mut probes = BTreeMap::new();
         for (id, node) in &c.nodes {
-            if !selected.contains(node.tag.as_str()) {
+            if qualification.is_none() && !selected.contains(node.tag.as_str()) {
                 continue;
             }
             if probes.len() >= 64 {
@@ -217,6 +261,33 @@ impl Plan {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(feature = "isolated-rescue")]
+    #[test]
+    fn qualification_never_restamps_cached_or_expired_success() {
+        let interval = Duration::from_secs(60);
+        let mut p = Probe {
+            port: 0,
+            timeout: Duration::ZERO,
+            interval,
+            last: None,
+            failures: 0,
+            outcome: HealthState::Unknown,
+        };
+        let check = |p: &mut Probe| p.renew("", Path::new(""), Path::new(""));
+        assert_eq!(check(&mut p), Err(Fault::Payload));
+        p.record(Ok(()));
+        let last = p.last;
+        assert_eq!(check(&mut p), Ok(()));
+        assert_eq!(p.last, last);
+        p.last = Some(Instant::now() - interval);
+        assert_eq!(check(&mut p), Err(Fault::Payload));
+        p.record(Err(Fault::Helper));
+        assert_eq!(check(&mut p), Err(Fault::Payload));
+        assert_eq!(p.state(Instant::now()), HealthState::Unknown);
+        p.record(Err(Fault::Payload));
+        assert_eq!(check(&mut p), Err(Fault::Payload));
+        assert_eq!(p.state(Instant::now()), HealthState::Failed);
+    }
     #[test]
     fn spawn_error_is_unknown_even_after_failure() {
         let interval = Duration::from_secs(5);
@@ -237,12 +308,13 @@ mod tests {
             "https://origin.test/",
             1,
             None,
+            None,
             t + interval,
         );
         assert_eq!(result, Err(Fault::Helper));
         p.record(result);
         assert_eq!(p.state(Instant::now()), HealthState::Unknown);
         assert_eq!(p.failures, 2);
-        assert_eq!(p.check("", None, t + interval), Err(Fault::Backoff));
+        assert_eq!(p.check("", None, None, t + interval), Err(Fault::Backoff));
     }
 }

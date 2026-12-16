@@ -188,6 +188,17 @@ impl Local<'_> {
         resolve: impl FnMut(&str) -> Option<IpAddr>,
         accepted_insecure: &[&str],
     ) -> Result<Candidate, super::Error> {
+        self.candidate_for(doc, policy, inventory, resolve, accepted_insecure, None)
+    }
+    pub(crate) fn candidate_for(
+        &self,
+        doc: &crate::model::Document,
+        policy: &crate::transit::Policy,
+        inventory: &crate::transit::Inventory,
+        resolve: impl FnMut(&str) -> Option<IpAddr>,
+        accepted_insecure: &[&str],
+        qualification: Option<&Health>,
+    ) -> Result<Candidate, super::Error> {
         use super::{inbound, outbound, Error};
         if !self.inputs.transparent.is_empty() {
             return Err(Error::Unsupported);
@@ -213,12 +224,13 @@ impl Local<'_> {
                 dual_stack: self.dual_stack,
             }),
         )?;
-        let mut c = Candidate::new(
+        let mut c = Candidate::qualified(
             config,
             self.health,
             self.probe_ip,
             self.first_probe,
             self.dual_stack,
+            qualification,
         )
         .map_err(|_| Error::Listener)?;
         if fronts.len() > 4
@@ -253,13 +265,23 @@ impl Candidate {
     /// Xray expands IPv4 wildcards to dual stack. Require explicit firewall4
     /// approval for both families on each wildcard user listener.
     pub fn new(
-        mut config: PrivateConfig,
+        config: PrivateConfig,
         health: &Health,
         ip: IpAddr,
         first: u16,
         dual_stack: &[u16],
     ) -> Result<Self, Fault> {
-        let plan = Plan::install(&mut config, health, ip, first)?;
+        Self::qualified(config, health, ip, first, dual_stack, None)
+    }
+    pub(crate) fn qualified(
+        mut config: PrivateConfig,
+        health: &Health,
+        ip: IpAddr,
+        first: u16,
+        dual_stack: &[u16],
+        qualification: Option<&Health>,
+    ) -> Result<Self, Fault> {
+        let plan = Plan::install(&mut config, health, ip, first, qualification)?;
         let mut sockets = HashSet::new();
         let mut dynamic = HashSet::new();
         for inbound in config.config["inbounds"].as_array().ok_or(Fault::Config)? {
@@ -509,6 +531,7 @@ pub struct Supervisor {
     #[cfg(feature = "isolated-rescue")]
     parent_bound: bool,
     ca: Option<PathBuf>,
+    ca_dir: Option<PathBuf>,
     running: Option<Running>,
 }
 impl Supervisor {
@@ -549,6 +572,7 @@ impl Supervisor {
             files,
             binary,
             ca,
+            ca_dir: None,
             running: None,
         };
         supervisor.unchanged()?;
@@ -775,10 +799,36 @@ impl Supervisor {
     }
     fn poll(&mut self, id: &str, end: Instant) -> Result<(), Fault> {
         let plan = &mut self.running.as_mut().ok_or(Fault::Engine)?.candidate.plan;
-        plan.probes
-            .get_mut(id)
-            .ok_or(Fault::Config)?
-            .check(&plan.url, self.ca.as_deref(), end)
+        plan.probes.get_mut(id).ok_or(Fault::Config)?.check(
+            &plan.url,
+            self.ca.as_deref(),
+            self.ca_dir.as_deref(),
+            end,
+        )
+    }
+    #[cfg(feature = "isolated-rescue")]
+    pub(crate) fn isolated_ca_dir(mut self, empty: PathBuf) -> Self {
+        self.ca_dir = Some(empty);
+        self
+    }
+    #[cfg(feature = "isolated-rescue")]
+    pub(crate) fn renew_peer(
+        &mut self,
+        id: &str,
+        mut synced: impl FnMut() -> bool,
+    ) -> Result<(), Fault> {
+        self.live(synced())?;
+        let plan = &mut self.running.as_mut().ok_or(Fault::Engine)?.candidate.plan;
+        if plan.probes.len() != 1 {
+            return Err(Fault::Config);
+        }
+        plan.probes.get_mut(id).ok_or(Fault::Config)?.renew(
+            &plan.url,
+            self.ca.as_deref().ok_or(Fault::Config)?,
+            self.ca_dir.as_deref().ok_or(Fault::Config)?,
+        )?;
+        self.live(synced())?;
+        Ok(())
     }
     pub fn check(&mut self, id: &str, mut synced: impl FnMut() -> bool) -> Result<(), Fault> {
         self.live(synced())?;
