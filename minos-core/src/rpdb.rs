@@ -1,7 +1,9 @@
 //! Read-only Linux routing inventory. Reinspect under the controller lock.
 //! Even consecutive equal dumps cannot prove interface lifetime or atomicity.
 use std::{collections::BTreeMap, net::IpAddr};
+mod classify;
 mod netlink;
+pub use classify::{Evidence, Journal, Report};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Error {
@@ -9,17 +11,20 @@ pub enum Error {
     Limit,
     Invalid,
     Changed,
+    Conflict,
+    Journal,
+    Guard,
 }
 type Result<T> = std::result::Result<T, Error>;
 
-#[derive(Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Inventory {
     pub rules: Vec<Rule>,
     pub routes: Vec<Route>,
     pub links: BTreeMap<u32, String>,
 }
 
-#[derive(Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Rule {
     pub family: u8,
     pub table: u32,
@@ -39,7 +44,7 @@ pub struct Rule {
     pub tos: u8,
 }
 
-#[derive(Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Route {
     pub family: u8,
     pub table: u32,

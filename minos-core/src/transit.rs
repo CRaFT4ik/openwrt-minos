@@ -22,9 +22,9 @@ use std::net::IpAddr;
 pub mod acl;
 pub mod dns;
 
-const LOCAL: u32 = 21001;
-const INTERNAL: u32 = 21002;
-const RESUME: u32 = 100;
+pub(crate) const LOCAL: u32 = 21001;
+pub(crate) const INTERNAL: u32 = 21002;
+pub(crate) const RESUME: u32 = 100;
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -110,7 +110,7 @@ impl Default for Policy {
 }
 
 impl Policy {
-    fn mask(&self) -> u32 {
+    pub(crate) fn mask(&self) -> u32 {
         self.intercept | self.trusted | self.socket
     }
 
@@ -118,7 +118,7 @@ impl Policy {
         value & !self.mask()
     }
 
-    fn validate(&self, router_port: Option<u16>) -> Result<(), Error> {
+    pub(crate) fn validate(&self, router_port: Option<u16>) -> Result<(), Error> {
         if self.mask().count_ones() != 3
             || ![self.intercept, self.trusted, self.socket]
                 .iter()
@@ -469,51 +469,74 @@ fn argv(cmd: String) -> Vec<String> {
     cmd.split_ascii_whitespace().map(str::to_owned).collect()
 }
 
-fn commands(p: &Policy) -> Vec<Vec<String>> {
+pub(crate) enum Entry<'a> {
+    Resume,
+    Loopback,
+    Barrier,
+    Deny(u32),
+    LocalRoute,
+    Proxy(u32),
+    InternalRoute(&'a Link),
+    Internal,
+    Trusted(u32),
+}
+
+impl Entry<'_> {
+    pub(crate) fn command(&self, family: &str) -> Vec<String> {
+        use Entry::*;
+        let body = match self {
+            Resume => format!("rule add priority {RESUME} nop protocol 242"),
+            Loopback => format!("rule add priority 12 iif lo goto {RESUME} protocol 242"),
+            Barrier => return argv(prohibit(family)),
+            Deny(m) => format!("rule add priority 11 fwmark {m:#x}/{m:#x} prohibit protocol 242"),
+            LocalRoute => format!("route add local default dev lo table {LOCAL} proto 242"),
+            Proxy(m) => {
+                format!("rule add priority 10 fwmark {m:#x}/{m:#x} lookup {LOCAL} protocol 242")
+            }
+            InternalRoute(l) => format!(
+                "route add {}/{} dev {} table {INTERNAL} proto 242",
+                l.network, l.prefix, l.dev
+            ),
+            Internal => format!(
+                "rule add priority 14 lookup {INTERNAL} suppress_prefixlength 0 protocol 242"
+            ),
+            Trusted(m) => {
+                format!("rule add priority 13 fwmark {m:#x}/{m:#x} goto {RESUME} protocol 242")
+            }
+        };
+        argv(format!("ip {family} {body}"))
+    }
+}
+
+pub(crate) fn entries(p: &Policy) -> Vec<(&'static str, Entry<'_>)> {
+    use Entry::*;
     let mut out = vec![];
-    let mut add = |cmd| out.push(argv(cmd));
     // Install local continuation before terminal denial in each family.
-    // goto preserves later policy rules for ordinary router-originated packets.
-    for family in FAMILIES {
-        add(format!(
-            "ip {family} rule add priority {RESUME} nop protocol 242"
-        ));
-        add(format!(
-            "ip {family} rule add priority 12 iif lo goto {RESUME} protocol 242"
-        ));
+    for f in FAMILIES {
+        out.extend([(f, Resume), (f, Loopback)]);
         if p.kill_switch {
-            add(prohibit(family));
+            out.push((f, Barrier));
         }
     }
-    for family in FAMILIES {
-        let proxy = format!("fwmark {:#x}/{:#x}", p.intercept, p.intercept);
-        add(format!(
-            "ip {family} rule add priority 11 {proxy} prohibit protocol 242"
-        ));
-        add(format!(
-            "ip {family} route add local default dev lo table {LOCAL} proto 242"
-        ));
-        add(format!(
-            "ip {family} rule add priority 10 {proxy} lookup {LOCAL} protocol 242"
-        ));
+    for f in FAMILIES {
+        out.extend([
+            (f, Deny(p.intercept)),
+            (f, LocalRoute),
+            (f, Proxy(p.intercept)),
+        ]);
         for link in &p.internal {
-            if link.network.is_ipv4() == (family == "-4") {
-                add(format!(
-                    "ip {family} route add {}/{} dev {} table {INTERNAL} proto 242",
-                    link.network, link.prefix, link.dev
-                ));
+            if link.network.is_ipv4() == (f == "-4") {
+                out.push((f, InternalRoute(link)));
             }
         }
-        // Dedicated link routes. Loss of the link cannot fall through to main.
-        add(format!("ip {family} rule add priority 14 lookup {INTERNAL} suppress_prefixlength 0 protocol 242"));
-        add(format!(
-            "ip {family} rule add priority 13 fwmark {:#x}/{:#x} goto {RESUME} protocol 242",
-            p.trusted, p.trusted
-        ));
+        out.extend([(f, Internal), (f, Trusted(p.trusted))]);
     }
     out
 }
 
+fn commands(p: &Policy) -> Vec<Vec<String>> {
+    entries(p).into_iter().map(|(f, e)| e.command(f)).collect()
+}
 fn batch(
     p: &Policy,
     state: &Nft,

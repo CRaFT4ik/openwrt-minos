@@ -26,3 +26,36 @@ class RoutingInventory(unittest.TestCase):
         except subprocess.CalledProcessError as error:
             self.fail(error.stdout + error.stderr)
         self.assertIn("1 passed", result.stdout)
+
+    def test_journal(self):
+        net = self.enterContext(Topology())
+
+        def verify(stage):
+            try:
+                result = net.run("router", ["env", f"RPDB_STAGE={stage}",
+                                             os.environ["MINOS_RPDB_LAB"], "--ignored",
+                                             "--exact", "live_comparison"])
+            except subprocess.CalledProcessError as error:
+                self.fail(error.stdout + error.stderr)
+            self.assertIn("1 passed", result.stdout)
+
+        verify("cold")
+        for family, prefix in [("-4", "192.0.2.0/30"), ("-6", "2001:db8:1::/64")]:
+            for args in [
+                "rule add priority 100 nop protocol 242",
+                "rule add priority 12 iif lo goto 100 protocol 242",
+                "rule add priority 15 prohibit protocol 242",
+                "rule add priority 11 fwmark 0x1000000/0x1000000 prohibit protocol 242",
+                "route add local default dev lo table 21001 proto 242",
+                "rule add priority 10 fwmark 0x1000000/0x1000000 lookup 21001 protocol 242",
+                f"route add {prefix} dev lan table 21002 proto 242",
+                "rule add priority 14 lookup 21002 suppress_prefixlength 0 protocol 242",
+                "rule add priority 13 fwmark 0x2000000/0x2000000 goto 100 protocol 242",
+                "rule add priority 108 fwmark 2/255 lookup 119",
+            ]:
+                net.run("router", ["ip", family, *args.split()])
+        verify("active")
+        net.run("router", ["ip", "-6", "rule", "del", "priority", "15"])
+        verify("lost")
+        net.run("router", ["ip", "-6", "rule", "add", "priority", "15", "prohibit"])
+        verify("conflict")

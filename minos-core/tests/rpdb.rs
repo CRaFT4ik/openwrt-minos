@@ -39,3 +39,271 @@ fn mixed_inventory() {
         assert_eq!(route.metric, if f == 2 { None } else { Some(1024) });
     }
 }
+
+use minos_core::{
+    rpdb::{Error, Inventory, Journal, Route, Rule},
+    transit::Policy,
+};
+
+fn cold() -> Inventory {
+    let mut inv = Inventory {
+        links: [(1, "lo".into()), (4, "lan".into())].into(),
+        ..Default::default()
+    };
+    for family in [2, 10] {
+        inv.rules.push(Rule {
+            family,
+            action: 1,
+            table: 255,
+            protocol: if family == 2 { 2 } else { 0 },
+            ..Default::default()
+        });
+    }
+    inv
+}
+fn installed() -> Inventory {
+    let mut inv = cold();
+    for family in [2, 10] {
+        for (priority, action, table) in [
+            (10, 1, 21001),
+            (11, 8, 0),
+            (12, 2, 0),
+            (13, 2, 0),
+            (14, 1, 21002),
+            (15, 8, 0),
+            (100, 3, 0),
+        ] {
+            let mark = match priority {
+                10 | 11 => Some(1 << 24),
+                13 => Some(1 << 25),
+                _ => None,
+            };
+            inv.rules.push(Rule {
+                family,
+                priority,
+                action,
+                table,
+                protocol: 242,
+                mark,
+                mask: mark,
+                goto: (action == 2).then_some(100),
+                iif: (priority == 12).then(|| "lo".into()),
+                suppress: (priority == 14).then_some(0),
+                ..Default::default()
+            });
+        }
+        inv.routes.push(Route {
+            family,
+            table: 21001,
+            protocol: 242,
+            kind: 2,
+            scope: if family == 2 { 254 } else { 0 },
+            oif: Some(1),
+            metric: (family == 10).then_some(1024),
+            pref: (family == 10).then_some(0),
+            ..Default::default()
+        });
+    }
+    inv
+}
+#[test]
+fn journal_and_loss() {
+    let p = Policy::default();
+    let mut inv = installed();
+    let journal = Journal::full(&p, &inv.links).unwrap();
+    assert_eq!(journal.inspect(&inv).unwrap().matched(), 16);
+    assert!(Journal::cold(&p).unwrap().inspect(&inv).is_err());
+    inv.rules.retain(|r| r.family != 10 || r.priority != 15);
+    assert_eq!(journal.inspect(&inv).unwrap().missing(), &[5]);
+    let partial = Journal::partial(&p, &inv.links, &[0, 1, 2, 3, 4]).unwrap();
+    assert!(partial.inspect(&inv).is_err());
+    inv.rules.truncate(2);
+    inv.routes.clear();
+    assert_eq!(partial.inspect(&inv).unwrap().missing(), &[0, 1, 2, 3, 4]);
+    assert!(Journal::partial(&p, &inv.links, &[0, 0]).is_err());
+    assert!(Journal::partial(&p, &inv.links, &[16]).is_err());
+    assert!(Journal::cold(&Policy {
+        socket: 0,
+        ..Default::default()
+    })
+    .is_err());
+}
+#[test]
+fn exact_records() {
+    let j = Journal::full(&Policy::default(), &cold().links).unwrap();
+    for family in [2, 10] {
+        for (priority, change) in [
+            (0, (|r: &mut Rule| r.tos = 1) as fn(&mut Rule)),
+            (0, |r| r.mask = Some(0)),
+            (10, |r| r.mask = None),
+            (11, |r| r.protocol = 0),
+            (12, |r| r.goto = Some(101)),
+            (13, |r| r.flags = 2),
+            (14, |r| r.suppress = None),
+            (15, |r| r.action = 7),
+            (100, |r| r.unsupported = true),
+            (12, |r| r.iif = None),
+            (10, |r| r.priority = 99),
+        ] {
+            let mut inv = installed();
+            change(
+                inv.rules
+                    .iter_mut()
+                    .find(|r| r.priority == priority && r.family == family)
+                    .unwrap(),
+            );
+            assert_eq!(j.inspect(&inv).unwrap_err(), Error::Conflict);
+        }
+        for change in [
+            (|r: &mut Route| r.metric = Some(22)) as fn(&mut Route),
+            |r| r.scope = 42,
+            |r| r.oif = Some(4),
+            |r| r.unsupported = true,
+            |r| r.protocol = 0,
+            |r| r.flags = 1,
+            |r| r.dst = Some(("192.0.2.0".parse().unwrap(), 24)),
+        ] {
+            let mut inv = installed();
+            change(inv.routes.iter_mut().find(|r| r.family == family).unwrap());
+            assert!(j.inspect(&inv).is_err());
+        }
+    }
+    let mut inv = installed();
+    inv.links.insert(1, "other".into());
+    inv.links.insert(2, "lo".into());
+    assert!(j.inspect(&inv).is_err());
+    let mut inv = installed();
+    inv.routes.push(installed().routes.remove(0));
+    assert!(j.inspect(&inv).is_err());
+}
+#[test]
+fn foreign_rules() {
+    let j = Journal::cold(&Policy::default()).unwrap();
+    let mut inv = cold();
+    inv.routes.push(Route {
+        family: 10,
+        table: 254,
+        unsupported: true,
+        ..Default::default()
+    });
+    inv.rules.push(Rule {
+        family: 10,
+        priority: 108,
+        action: 1,
+        table: 119,
+        mark: Some(2),
+        mask: Some(255),
+        ..Default::default()
+    });
+    assert_eq!(j.inspect(&inv).unwrap().matched(), 0);
+    for change in [
+        (|r: &mut Rule| r.table = 21001) as fn(&mut Rule),
+        |r| r.mask = None,
+        |r| {
+            r.mark = None;
+            r.mask = Some(1 << 24)
+        },
+        |r| r.mask = Some(0),
+        |r| r.unsupported = true,
+        |r| {
+            r.flags = 2;
+            r.priority = 1
+        },
+        |r| {
+            r.action = 2;
+            r.table = 0;
+            r.goto = Some(100)
+        },
+    ] {
+        let mut changed = inv.clone();
+        change(changed.rules.last_mut().unwrap());
+        assert!(j.inspect(&changed).is_err());
+    }
+    inv.rules.push(cold().rules.remove(1));
+    assert!(j.inspect(&inv).is_err());
+    inv.rules.truncate(1);
+    assert!(j.inspect(&inv).is_err());
+}
+
+#[test]
+#[ignore = "only inside lab/test_rpdb.py"]
+fn live_comparison() {
+    use minos_core::{
+        rpdb::Evidence,
+        transit::{compile, Nft},
+    };
+    let inv = observe().unwrap();
+    let p:Policy=serde_json::from_str(r#"{"internal":[{"dev":"lan","network":"192.0.2.0","prefix":30},{"dev":"lan","network":"2001:db8:1::","prefix":64}]}"#).unwrap();
+    let evidence = |nft| Evidence {
+        nft,
+        reserved_bits: 2,
+        lifetime_verified: true,
+    };
+    let stage = std::env::var("RPDB_STAGE").unwrap();
+    let cold = Journal::cold(&p).unwrap();
+    if stage == "cold" {
+        let inventory = cold.reinspect_under_lock(evidence(Nft::Absent)).unwrap();
+        assert_eq!(compile(&p, &inventory).unwrap().rpdb.len(), 18);
+        return;
+    }
+    assert!(cold.inspect(&inv).is_err());
+    let j = Journal::full(&p, &inv.links).unwrap();
+    if stage == "conflict" {
+        assert_eq!(
+            j.reinspect_under_lock(evidence(Nft::OwnedGuarded))
+                .unwrap_err(),
+            Error::Conflict
+        );
+        return;
+    }
+    let missing = usize::from(stage == "lost");
+    assert_eq!(j.inspect(&inv).unwrap().matched(), 18 - missing);
+    for e in [
+        evidence(Nft::Foreign),
+        Evidence {
+            reserved_bits: 1 << 26,
+            ..evidence(Nft::OwnedGuarded)
+        },
+        Evidence {
+            lifetime_verified: false,
+            ..evidence(Nft::OwnedGuarded)
+        },
+    ] {
+        assert_eq!(j.reinspect_under_lock(e).unwrap_err(), Error::Conflict);
+    }
+    if missing != 0 {
+        assert_eq!(
+            j.reinspect_under_lock(evidence(Nft::Owned)).unwrap_err(),
+            Error::Guard
+        );
+    }
+    let inventory = j.reinspect_under_lock(evidence(Nft::OwnedGuarded)).unwrap();
+    assert!(inventory
+        .v4
+        .rules
+        .iter()
+        .any(|r| r.priority == 108 && r.mask == 255));
+    let repair = compile(&p, &inventory).unwrap();
+    assert_eq!(repair.rpdb.len(), missing);
+    if missing != 0 {
+        assert_eq!(
+            repair.rpdb[0].join(" "),
+            "ip -6 rule add priority 15 prohibit protocol 242"
+        );
+    }
+}
+
+#[test]
+fn partial_loopback_and_anchor() {
+    let mut inv = installed();
+    let j = Journal::partial(&Policy::default(), &inv.links, &[0, 1]).unwrap();
+    inv.rules
+        .retain(|r| r.priority == 0 || (r.family == 2 && matches!(r.priority, 12 | 100)));
+    inv.routes.clear();
+    assert_eq!(j.inspect(&inv).unwrap().matched(), 2);
+    inv.rules.retain(|r| r.priority != 100);
+    assert_eq!(j.inspect(&inv).unwrap().missing(), &[0]);
+    inv.links.insert(1, "retired".into());
+    inv.links.insert(6, "lo".into());
+    assert!(j.inspect(&inv).is_err());
+}
