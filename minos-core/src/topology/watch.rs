@@ -154,6 +154,24 @@ pub struct Evidence {
     watch: Option<Watch>,
 }
 impl Evidence {
+    // The expected RTM_NEWLINK invalidates our queue. Only the trusted
+    // writer's exclusion can bridge this transition. Preserve the original
+    // process, namespace and deadline checks through postflight.
+    pub(super) fn finish_change(
+        mut self,
+        current: &Inventory,
+        changes: impl Iterator<Item = (u32, u32)>,
+    ) -> Result<()> {
+        self.watch.take().ok_or(Changed)?.scope.check()?;
+        for (index, group) in changes {
+            self.inventory.links.get_mut(&index).ok_or(Changed)?.group = group;
+        }
+        if self.inventory != *current || boottime()? >= self.expires {
+            return Err(Changed);
+        }
+        Ok(())
+    }
+
     /// Historical data only. Call reobserve immediately before authorization.
     pub fn inventory(&self) -> &Inventory {
         &self.inventory

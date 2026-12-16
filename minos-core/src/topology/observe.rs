@@ -11,7 +11,7 @@ use Error::{Invalid, Io, Limit};
 
 // Linux openat2 rejects symlinks in every path component, including proc
 // magic links. Do not fall back to following links on unsupported kernels.
-fn scalar(path: &Path) -> Result<u8> {
+pub(super) fn open_plain(path: &Path) -> Result<Option<File>> {
     let path = CString::new(path.as_os_str().as_encoded_bytes()).map_err(|_| Invalid)?;
     let how = [
         (libc::O_RDONLY | libc::O_NONBLOCK | libc::O_CLOEXEC) as u64,
@@ -29,6 +29,9 @@ fn scalar(path: &Path) -> Result<u8> {
             std::mem::size_of_val(&how),
         );
         if raw < 0 {
+            if std::io::Error::last_os_error().kind() == std::io::ErrorKind::NotFound {
+                return Ok(None);
+            }
             return Err(Io);
         }
         File::from_raw_fd(raw as _)
@@ -36,6 +39,11 @@ fn scalar(path: &Path) -> Result<u8> {
     if !file.metadata().map_err(|_| Io)?.is_file() {
         return Err(Invalid);
     }
+    Ok(Some(file))
+}
+
+fn scalar(path: &Path) -> Result<u8> {
+    let file = open_plain(path)?.ok_or(Io)?;
     let mut buf = Vec::new();
     file.take(3).read_to_end(&mut buf).map_err(|_| Io)?;
     match buf.as_slice() {

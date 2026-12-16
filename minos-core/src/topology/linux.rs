@@ -141,6 +141,7 @@ fn link(data: &[u8]) -> Result<(u32, Link)> {
         return Err(Invalid);
     }
     let mut dev = Link {
+        group: 0,
         name: String::new(),
         kind: None,
         hardware_type: half(&data[2..]),
@@ -156,7 +157,7 @@ fn link(data: &[u8]) -> Result<(u32, Link)> {
         hardware_address: Vec::new(),
         tx_queues: None,
     };
-    let (mut info, mut hook, mut carrier) = (None, None, None);
+    let (mut info, mut hook, mut carrier, mut group) = (None, None, None, None);
     attributes(attrs, |k, v| {
         match k {
             1 if v.len() <= 32 => dev.hardware_address = v.to_owned(),
@@ -166,6 +167,7 @@ fn link(data: &[u8]) -> Result<(u32, Link)> {
             10 => dev.master = Some(index(v)?),
             16 => dev.operstate = byte(v)?,
             18 => info = Some(v),
+            27 => group = Some(word(v)?), // IFLA_GROUP
             31 => dev.tx_queues = Some(word(v)?),
             33 => carrier = Some(boolean(v)?),
             37 => dev.peer_netns = Some(word(v)? as i32),
@@ -183,7 +185,6 @@ fn link(data: &[u8]) -> Result<(u32, Link)> {
             | 21
             | 23
             | 26
-            | 27
             | 30
             | 32
             | 34..=36
@@ -212,6 +213,7 @@ fn link(data: &[u8]) -> Result<(u32, Link)> {
     {
         return Err(Invalid);
     }
+    dev.group = group.ok_or(Invalid)?;
     dev.carrier = carrier.ok_or(Invalid)?;
     xdp(hook.ok_or(Invalid)?)?;
     if let Some(info) = info {
@@ -411,14 +413,37 @@ mod tests {
             assert!(qdisc(&[q.clone(), attr.to_vec()].concat()).is_err())
         }
     }
-    #[test]
-    fn repeated_empty_bridge_padding_is_not_duplicate_authority() {
+    fn link_fixture() -> Vec<u8> {
         let mut dev = vec![0; 16];
         dev[4] = 1;
         dev.extend([
             7, 0, 3, 0, b'b', b'r', 0, 0, 9, 0, 6, 0, b'n', b'o', b'o', b'p', 0, 0, 0, 0, 5, 0, 16,
             0, 0, 0, 0, 0, 5, 0, 33, 0, 0, 0, 0, 0, 12, 0, 43, 0, 5, 0, 2, 0, 0, 0, 0, 0,
         ]);
+        dev
+    }
+
+    #[test]
+    fn group_required_exactly_once() {
+        let mut dev = link_fixture();
+        assert!(link(&dev).is_err());
+        for attr in [[5, 0, 27, 0, 0, 0, 0, 0], [8, 0, 27, 128, 0, 0, 0, 0]] {
+            assert!(link(&[dev.clone(), attr.to_vec()].concat()).is_err());
+        }
+        let zero = [8, 0, 27, 0, 0, 0, 0, 0];
+        dev.extend(zero);
+        assert!(link(&dev).is_ok());
+        let mut changed = dev.clone();
+        *changed.last_mut().unwrap() = 1;
+        assert!(link(&dev).unwrap() != link(&changed).unwrap());
+        dev.extend(zero);
+        assert!(link(&dev).is_err());
+    }
+
+    #[test]
+    fn repeated_empty_bridge_padding_is_not_duplicate_authority() {
+        let mut dev = link_fixture();
+        dev.extend([8, 0, 27, 0, 0, 0, 0, 0]);
         dev.extend([
             36, 0, 18, 0, 11, 0, 1, 0, b'b', b'r', b'i', b'd', b'g', b'e', 0, 0, 20, 0, 2, 0, 4, 0,
             40, 0, 5, 0, 7, 0, 1, 0, 0, 0, 4, 0, 40, 0,
@@ -473,6 +498,7 @@ mod tests {
 
     fn port() -> Link {
         Link {
+            group: 0,
             name: "port".into(),
             kind: None,
             hardware_type: 1,

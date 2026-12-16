@@ -3,6 +3,7 @@
 //! Use Watch for link, address and TC notifications. The caller owns policy
 //! validation, fencing and independent producer checks (including TCX, BPF
 //! links and legacy packet filters).
+pub mod groups;
 mod linux;
 mod observe;
 mod watch;
@@ -35,6 +36,7 @@ pub struct Qdisc {
 
 #[derive(PartialEq, Eq)]
 pub struct Link {
+    pub group: u32,
     pub name: String,
     pub hardware_type: u16,
     pub kind: Option<String>,
