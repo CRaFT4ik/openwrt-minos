@@ -160,6 +160,10 @@ def main(mode):
                 "outbounds": [{"protocol": "freedom", "sendThrough": f"127.0.0.{i+2}",
                                "settings": {"redirect": f"{LOCAL}:{ORIGIN}"}}]}
             stack.enter_context(serve(node, port))
+        if mode == "direct_udp":
+            stack.enter_context(serve(config, 10801))
+            udp_proxy()
+            return
         stack.enter_context(serve(config, 10800))
         origin = stack.enter_context(socket.create_server(("0.0.0.0", ORIGIN)))
         if mode == "imported":
@@ -167,7 +171,6 @@ def main(mode):
                                ("ad0.test", None), ("blocked0.test", 4), ("lookup.test", 1),
                                ("default.test", 4), ("canary20.invalid", 4)]:
                 check(origin, 10800, name, peer)
-            udp_proxy()
             check(origin, 10801, "default.test", 1)
             check(origin, 10802, "default.test", 1, http=True)
         elif mode == "authenticated":

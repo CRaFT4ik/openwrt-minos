@@ -113,6 +113,9 @@ pub(super) fn install(
             return Err(Error::Listener);
         }
         ports.insert(l.port);
+        if l.kind == ListenerKind::MixedUdp {
+            program.check_udp(&l.route, i.fake.is_some())?;
+        }
         program.add(listener(l)?, &l.route)?;
     }
     for t in &i.transparent {

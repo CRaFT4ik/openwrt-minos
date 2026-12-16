@@ -70,7 +70,7 @@ pub(super) struct Program<'a> {
     strategy: Option<Strategy>,
     nested: HashMap<&'a str, String>,
     remaining: usize,
-    fake: bool,
+    fake: Option<bool>,
 }
 impl<'a> Program<'a> {
     pub fn new(doc: &'a Document, config: &'a mut PrivateConfig) -> Self {
@@ -82,7 +82,7 @@ impl<'a> Program<'a> {
             strategy: None,
             nested: HashMap::new(),
             remaining: 8 << 20,
-            fake: false,
+            fake: None,
         }
     }
     fn profile(&self, r: &Route) -> Result<Option<&'a Profile>, Error> {
@@ -107,6 +107,22 @@ impl<'a> Program<'a> {
             .find(|p| p.id == *id)
             .map(Some)
             .ok_or(Error::Document)
+    }
+    /// Xray selects one outbound for the entire SOCKS UDP association.
+    /// Only unconditional routes are safe, including through shunt aliases.
+    pub fn check_udp(&self, route: &Route, pool: bool) -> Result<(), Error> {
+        if pool {
+            return Err(Error::UdpIsolationRequired);
+        }
+        let mut next = route;
+        // Document validation has already ruled out cycles.
+        while let Some(p) = self.profile(next)? {
+            if p.fake_dns || p.bindings.iter().any(|b| b.enabled) {
+                return Err(Error::UdpIsolationRequired);
+            }
+            next = &p.fallback;
+        }
+        Ok(())
     }
     fn redirect(&mut self) -> String {
         let outs = self.config.config["outbounds"].as_array_mut().unwrap();
@@ -159,7 +175,14 @@ impl<'a> Program<'a> {
         {
             return Err(Error::Unsupported);
         }
-        self.fake |= p.fake_dns;
+        // Xray's FakeDNS pool changes destination handling engine-wide.
+        if self
+            .fake
+            .replace(p.fake_dns)
+            .is_some_and(|previous| previous != p.fake_dns)
+        {
+            return Err(Error::Dns);
+        }
         let mut tags = vec![tag.to_owned()];
         let fallback = self.target(&p.fallback, Some(p))?;
         let mut prior_ip = false;
@@ -240,7 +263,7 @@ impl<'a> Program<'a> {
         Ok(())
     }
     pub fn finish(mut self, i: &Inputs) -> Result<(), Error> {
-        if self.fake != i.fake.is_some() {
+        if self.fake.unwrap_or(false) != i.fake.is_some() {
             return Err(Error::Dns);
         }
         if let Some(pool) = &i.fake {

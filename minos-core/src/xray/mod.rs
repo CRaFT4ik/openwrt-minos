@@ -17,6 +17,7 @@ pub enum Error {
     Insecure,
     Write,
     Listener,
+    UdpIsolationRequired,
     Dns,
     Unsupported,
     Limit,
@@ -32,7 +33,14 @@ pub fn compile(
     accepted_insecure: &[&str],
     inputs: &Inputs,
 ) -> Result<PrivateConfig, Error> {
-    let mut config = compile_outbounds(doc, policy, inventory, resolve, accepted_insecure)?;
+    let mut config = outbound::compile(
+        doc,
+        policy,
+        inventory,
+        resolve,
+        inputs.fake.as_ref().map(|pool| pool.network),
+        accepted_insecure,
+    )?;
     inbound::install(doc, policy, inputs, &mut config)?;
     Ok(config)
 }

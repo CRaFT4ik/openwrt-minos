@@ -305,10 +305,18 @@ mod snapshot;
 fn imported() -> Document {
     use minos_core::import::*;
     let data = serde_json::to_vec(&snapshot::fixture()).unwrap();
-    let mut d = preview(Snapshot::decode(&data).unwrap())
+    preview(Snapshot::decode(&data).unwrap())
         .unwrap()
         .into_candidate()
-        .unwrap();
+        .unwrap()
+}
+fn tcp_variant() -> Document {
+    let mut d = imported();
+    for l in &mut d.listeners {
+        if l.kind == ListenerKind::MixedUdp {
+            l.kind = ListenerKind::Mixed;
+        }
+    }
     // Substitute observable loopback SOCKS nodes for the opaque transports.
     for node in &mut d.nodes {
         if !matches!(node.settings, NodeSettings::Shunt { .. }) {
@@ -342,7 +350,12 @@ fn probe(d: &Document, i: &Inputs, mode: &str) {
 #[test]
 #[ignore = "isolated loopback namespace, CAP_NET_RAW and MINOS_TOOLS"]
 fn real_xray_policy() {
-    let mut d = imported();
+    let mut direct = Document::default();
+    direct.listeners[0].route = Route::Direct;
+    direct.listeners[0].kind = ListenerKind::MixedUdp;
+    direct.listeners[0].port = 10801;
+    probe(&direct, &inputs(), "direct_udp");
+    let mut d = tcp_variant();
     let mut i = inputs();
     assert!(policy(&d, &i).is_err());
     i.fake = Some(FakePool {
@@ -355,9 +368,6 @@ fn real_xray_policy() {
             username: "lab".into(),
             password: "fixture".into(),
         });
-        if l.kind == ListenerKind::MixedUdp {
-            l.kind = ListenerKind::Mixed;
-        }
     }
     probe(&d, &i, "authenticated");
     let mut d = ordered();
@@ -395,19 +405,28 @@ fn real_xray_policy() {
 
 #[test]
 fn unsafe_udp_and_fake_answers_are_not_enabled() {
-    let mut d = imported();
+    let mut d = tcp_variant();
     let mut i = inputs();
     i.fake = Some(FakePool {
         network: "198.18.0.0/16".parse().unwrap(),
         size: 4096,
     });
     assert!(policy(&d, &i).is_ok());
+    d.listeners[0].kind = ListenerKind::MixedUdp;
     d.listeners[0].auth = Some(Auth {
         username: "test".into(),
         password: "fixture".into(),
     });
-    assert!(matches!(policy(&d, &i), Err(Error::Unsupported)));
-    d.listeners[0].auth = None;
+    assert!(matches!(policy(&d, &i), Err(Error::UdpIsolationRequired)));
+    let mut direct = Document::default();
+    direct.listeners[0].kind = ListenerKind::MixedUdp;
+    direct.listeners[0].route = Route::Direct;
+    direct.listeners[0].auth = d.listeners[0].auth.take();
+    assert!(matches!(
+        policy(&direct, &inputs()),
+        Err(Error::Unsupported)
+    ));
+    d.listeners[0].kind = ListenerKind::Mixed;
     let active = d.profiles[0]
         .bindings
         .iter_mut()
@@ -463,7 +482,7 @@ fn conflicts_and_nonrepresentable_chains() {
 
 #[test]
 fn isolated_pool_cannot_overlap_transit() {
-    let d = imported();
+    let d = tcp_variant();
     let mut i = inputs();
     i.fake = Some(FakePool {
         network: "198.18.0.0/16".parse().unwrap(),
@@ -501,4 +520,88 @@ fn no_protocol_match_after_loopback_dispatch() {
         .exclude_domains
         .push(Domain::Full("excluded.test".into()));
     assert!(matches!(policy(&d, &inputs()), Err(Error::Unsupported)));
+}
+
+#[test]
+fn association_cannot_bypass_destination_policy() {
+    let mut d = ordered();
+    d.listeners[0].kind = ListenerKind::MixedUdp;
+    assert!(matches!(
+        policy(&d, &inputs()),
+        Err(Error::UdpIsolationRequired)
+    ));
+    let bindings = std::mem::take(&mut d.profiles[0].bindings);
+    d.profiles[1].bindings = bindings;
+    assert!(matches!(
+        policy(&d, &inputs()),
+        Err(Error::UdpIsolationRequired)
+    ));
+    d.profiles[1].bindings.clear();
+    assert!(policy(&d, &inputs()).is_ok());
+    let mut i = inputs();
+    i.fake = Some(FakePool {
+        network: "198.18.0.0/16".parse().unwrap(),
+        size: 4096,
+    });
+    let mut variant = tcp_variant();
+    variant.listeners[1].kind = ListenerKind::MixedUdp;
+    assert!(matches!(
+        policy(&variant, &i),
+        Err(Error::UdpIsolationRequired)
+    ));
+    let original = imported();
+    let result = compile(
+        &original,
+        &Policy::default(),
+        &Inventory::default(),
+        |_| Some("127.0.0.1".parse().unwrap()),
+        &["n1", "n2", "n3", "n4", "n5", "n6", "n7"],
+        &i,
+    );
+    assert!(matches!(result, Err(Error::UdpIsolationRequired)));
+    assert_eq!(original.listeners[0].kind, ListenerKind::MixedUdp);
+}
+
+#[test]
+fn shared_pool_cannot_change_other_profiles_or_reach_node_dials() {
+    let mut i = inputs();
+    i.fake = Some(FakePool {
+        network: "198.18.0.0/16".parse().unwrap(),
+        size: 4096,
+    });
+    let mut d = fixture();
+    d.profiles[0].fake_dns = true;
+    let build_with = |d: &Document, ip: &str| {
+        compile(
+            d,
+            &Policy::default(),
+            &Inventory::default(),
+            |_| Some(ip.parse().unwrap()),
+            &[],
+            &i,
+        )
+    };
+    assert!(matches!(
+        build_with(&d, "::ffff:198.18.2.1"),
+        Err(Error::Dns)
+    ));
+    assert!(build_with(&d, "127.0.0.1").is_ok());
+    if let NodeSettings::Socks { host, .. } = &mut d.nodes[1].settings {
+        *host = "198.18.0.1".into();
+    }
+    assert!(matches!(build_with(&d, "127.0.0.1"), Err(Error::Dns)));
+    d.nodes.clear();
+    let mut other = d.profiles[0].clone();
+    other.id = "other".into();
+    other.fake_dns = false;
+    d.profiles.push(other);
+    let mut l = d.listeners[0].clone();
+    l.id = "other".into();
+    l.port = 11002;
+    l.route = Route::Profile("other".into());
+    d.listeners.push(l);
+    for _ in 0..2 {
+        assert!(matches!(policy(&d, &i), Err(Error::Dns)));
+        d.listeners.reverse();
+    }
 }

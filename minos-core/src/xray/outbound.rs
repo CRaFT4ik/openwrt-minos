@@ -13,7 +13,18 @@ pub fn compile_outbounds(
     doc: &Document,
     policy: &transit::Policy,
     inventory: &transit::Inventory,
+    resolve: impl FnMut(&str) -> Option<IpAddr>,
+    accepted_insecure: &[&str],
+) -> Result<PrivateConfig, Error> {
+    compile(doc, policy, inventory, resolve, None, accepted_insecure)
+}
+
+pub(super) fn compile(
+    doc: &Document,
+    policy: &transit::Policy,
+    inventory: &transit::Inventory,
     mut resolve: impl FnMut(&str) -> Option<IpAddr>,
+    reserved: Option<ipnet::Ipv4Net>,
     accepted_insecure: &[&str],
 ) -> Result<PrivateConfig, Error> {
     doc.validate().map_err(|_| Error::Document)?;
@@ -34,6 +45,11 @@ pub fn compile_outbounds(
             .to_canonical();
         if ip.is_multicast() || ip.is_unspecified() || ip == std::net::Ipv4Addr::BROADCAST {
             return Err(Error::Endpoint);
+        }
+        if let IpAddr::V4(addr) = ip {
+            if reserved.is_some_and(|net| net.contains(&addr)) {
+                return Err(Error::Dns);
+            }
         }
         Ok(ip)
     };
