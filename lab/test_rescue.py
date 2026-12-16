@@ -54,6 +54,26 @@ class Rescue(unittest.TestCase):
         # Its owner record cannot be transferred to the router namespace.
         self.denied()
 
+    def test_watcher_cannot_issue_or_restore_boot_authority(self):
+        old = self.state()
+        self.guard("no-gate")
+        self.assertEqual(self.state(), old)
+        self.guard("install")
+        self.guard("no-gate")
+        self.guard("fixture-admit")
+        self.command(f"ip -4 rule del {RULE}")
+        self.command(f"ip -6 rule del {RULE}")
+        self.guard("maintain")
+        self.guard("verify")
+        self.command("nft delete table inet minos_rescue")
+        self.guard("maintain")
+        self.guard("verify")
+        self.guard("fixture-withdraw")
+        self.command("nft delete table inet minos_rescue")
+        old = self.state()
+        self.guard("no-gate")
+        self.assertEqual(self.state(), old)
+
     def test_interrupted(self):
         self.guard("cut-nft")
         self.guard("invalid")

@@ -1,7 +1,7 @@
 //! Boot and fenced-transition L3 transit stop. Neither local input nor
 //! local output is a forwarding path. This deliberately makes no steady
 //! state ACL, DNS, proxy, bridge or uplink readiness claim.
-//! Only private integration tests call this module until startup is wired.
+//! Startup admission is available only in the isolated lab build.
 use crate::{
     firewall, rpdb, topology,
     transaction::{exchange, identity, Identity, Pair, Writer},
@@ -48,6 +48,28 @@ pub(crate) fn barrier(family: u8) -> rpdb::Rule {
     }
 }
 
+// Only for the boot barrier. inspect() separately requires disabled
+// broadcast and multicast forwarding. Carrier state does not change
+// delivery of these kernel route kinds into a unicast forwarding path.
+fn local(r: &rpdb::Route) -> bool {
+    if rpdb::safe_local_route(r) {
+        return true;
+    }
+    const RTNH_F_LINKDOWN: u32 = 16;
+    r.flags == RTNH_F_LINKDOWN
+        && r.protocol == 2
+        && r.oif.is_some()
+        && matches!(
+            (r.family, r.kind, r.dst),
+            (2, 3, Some((std::net::IpAddr::V4(_), 32)))
+                | (10, 5, Some((std::net::IpAddr::V6(_), 8)))
+        )
+        && rpdb::safe_local_route(&rpdb::Route {
+            flags: 0,
+            ..r.clone()
+        })
+}
+
 fn routes(inv: &rpdb::Inventory) -> Result<[bool; 2]> {
     require(inv.links.get(&1).is_some_and(|s| s == "lo"))?;
     let mut present = [false; 2];
@@ -80,7 +102,7 @@ fn routes(inv: &rpdb::Inventory) -> Result<[bool; 2]> {
         require(found)?;
     }
     for r in &inv.routes {
-        require(r.protocol != PROTOCOL && (r.table != 255 || rpdb::safe_local_route(r)))?;
+        require(r.protocol != PROTOCOL && (r.table != 255 || local(r)))?;
     }
     Ok(present)
 }
@@ -93,6 +115,9 @@ struct Owner {
     handles: Option<[u64; 2]>,
     // Written before submitting a rule. No adoption on first contact.
     claimed: [bool; 2],
+    #[cfg(any(test, feature = "isolated-rescue"))]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    gate: Option<startup::Gate>,
 }
 impl Owner {
     fn marker(&self) -> String {
@@ -183,8 +208,7 @@ pub(crate) struct Guard {
     writer: Writer,
     record: Pair,
 }
-// The early service will become the first non-test caller.
-#[cfg_attr(not(test), allow(dead_code))]
+#[cfg_attr(not(any(test, feature = "isolated-rescue")), allow(dead_code))]
 impl Guard {
     pub(crate) fn acquire() -> Result<Self> {
         Self::new(Writer::rescue()?)
@@ -270,6 +294,8 @@ impl Guard {
                 nonce: nonce()?,
                 handles: None,
                 claimed: [false; 2],
+                #[cfg(any(test, feature = "isolated-rescue"))]
+                gate: None,
             },
         };
         if live.handles.is_none() {
@@ -309,5 +335,7 @@ impl Guard {
     }
 }
 
+#[cfg(any(test, feature = "isolated-rescue"))]
+pub mod startup;
 #[cfg(test)]
 mod tests;

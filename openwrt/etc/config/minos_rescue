@@ -1,0 +1,3 @@
+config rescue 'main'
+	option enabled '0'
+	option profile 'isolated-eth1-v1'

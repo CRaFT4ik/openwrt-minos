@@ -4,6 +4,14 @@ version = "0.1.0"
 edition = "2021"
 default-run = "minos-cli"
 
+[features]
+isolated-rescue = ["minos-core/isolated-rescue"]
+
+[[bin]]
+name = "minos-rescue"
+path = "src/bin/minos-rescue.rs"
+required-features = ["isolated-rescue"]
+
 [dependencies]
 minos-core = { path = "../minos-core" }
 serde_json = "1"

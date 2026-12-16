@@ -1,0 +1,496 @@
+//! Standalone startup for a physically disconnected, explicitly commissioned
+//! test image. This build asserts independent custody and absence of bypasses
+//! for the lifetime of the guest. No board is commissioned by a profile name.
+use super::*;
+use sha2::{Digest, Sha256};
+use std::{net::Ipv4Addr, path::Path, thread};
+
+const PROFILE: &str = "isolated-eth1-v1";
+const CONFIG: [&str; 3] = ["minos_rescue", "network", "firewall"];
+const READ: &str = r#"
+import { cursor } from 'uci';
+let out={ network:[], minos_rescue:[], defaults:[] };
+function clean(name) {
+ let changes=cursor().changes(name);
+ if (type(changes)!='object'||length(keys(changes))) exit(2);
+}
+for (let name in ['minos_rescue','network','firewall']) {
+ clean(name);
+ let c=cursor();
+ if (!c.load(name)) exit(2);
+ c.foreach(name,null,function(s) {
+  if (name!='firewall') push(out[name],s);
+  else if (s['.type']=='defaults') push(out.defaults,s);
+ });
+ clean(name);
+}
+printf('%J',out);
+"#;
+
+fn stamp() -> Result<[u8; 32]> {
+    let mut hash = Sha256::new();
+    for dir in ["/etc", "/etc/config"] {
+        let m = fs::symlink_metadata(dir)?;
+        require(m.is_dir() && m.uid() == 0 && m.mode() & 0o022 == 0)?;
+    }
+    for name in CONFIG {
+        let path = Path::new("/etc/config").join(name);
+        let m = fs::symlink_metadata(&path)?;
+        require(
+            m.is_file()
+                && m.uid() == 0
+                && m.nlink() == 1
+                && m.mode() & 0o022 == 0
+                && (name != "minos_rescue" || m.mode() & 0o7777 == 0o600)
+                && m.len() > 0
+                && m.len() <= 256 * 1024,
+        )?;
+        match fs::symlink_metadata(Path::new("/tmp/.uci").join(name)) {
+            Ok(m) => require(m.is_file() && m.len() == 0)?,
+            Err(e) if e.kind() == ErrorKind::NotFound => (),
+            Err(e) => return Err(e),
+        }
+        let bytes = fs::read(path)?;
+        require(bytes.len() as u64 == m.len())?;
+        hash.update(m.len().to_be_bytes());
+        hash.update(bytes);
+    }
+    Ok(hash.finalize().into())
+}
+
+/// Errors describe a fixed stage only. Never expose input, paths or child output.
+#[derive(Clone, Copy, Debug)]
+pub enum Stage {
+    Owner,
+    Files,
+    Uci,
+    Profile,
+    Topology,
+    Guard,
+    Network,
+    Uplink,
+    Dispatch,
+}
+fn run(f: fn(&mut Stage) -> Result<()>) -> std::result::Result<(), Stage> {
+    let mut stage = Stage::Owner;
+    f(&mut stage).map_err(|_| stage)
+}
+fn config(stage: &mut Stage) -> Result<[u8; 32]> {
+    *stage = Stage::Files;
+    let before = stamp()?;
+    *stage = Stage::Uci;
+    let mut cmd = Command::new("/usr/bin/ucode");
+    cmd.env_clear().current_dir("/").args(["-e", READ]);
+    let bytes = exchange(cmd, b"", Duration::from_secs(3)).map_err(|_| invalid())?;
+    require(bytes.len() <= 65536)?;
+    *stage = Stage::Profile;
+    validate(&serde_json::from_slice(&bytes)?)?;
+    require(stamp()? == before)?;
+    Ok(before)
+}
+
+fn one(v: &Value) -> Result<&Value> {
+    let [single] = v.as_array().ok_or_else(invalid)?.as_slice() else {
+        return Err(invalid());
+    };
+    Ok(single)
+}
+fn text(v: &Value) -> Result<&str> {
+    if v.is_array() { one(v)? } else { v }
+        .as_str()
+        .ok_or_else(invalid)
+}
+fn fields(s: &Value, allowed: &[&str]) -> Result<()> {
+    require(s.as_object().ok_or_else(invalid)?.keys().all(|k| {
+        matches!(k.as_str(), ".type" | ".name" | ".anonymous" | ".index")
+            || allowed.contains(&k.as_str())
+    }))
+}
+fn addresses(s: &Value) -> Result<(ipnet::Ipv4Net, ipnet::Ipv6Net)> {
+    let v4 = if s[".name"] == "wan" {
+        let host = text(&s["ipaddr"])?
+            .parse::<Ipv4Addr>()
+            .map_err(|_| invalid())?;
+        let mask = text(&s["netmask"])?
+            .parse::<Ipv4Addr>()
+            .map_err(|_| invalid())?;
+        ipnet::Ipv4Net::with_netmask(host, mask).map_err(|_| invalid())?
+    } else {
+        text(&s["ipaddr"])?
+            .parse::<ipnet::Ipv4Net>()
+            .map_err(|_| invalid())?
+    };
+    let v6 = text(&s["ip6addr"])?
+        .parse::<ipnet::Ipv6Net>()
+        .map_err(|_| invalid())?;
+    require(
+        (1..=30).contains(&v4.prefix_len())
+            && v4.addr() != v4.network()
+            && v4.addr() != v4.broadcast()
+            && !v4.addr().is_multicast()
+            && !v4.addr().is_loopback()
+            && (1..=126).contains(&v6.prefix_len())
+            && v6.addr() != v6.network()
+            && !v6.addr().is_multicast()
+            && !v6.addr().is_loopback()
+            && v6.addr().to_ipv4().is_none(),
+    )?;
+    Ok((v4, v6))
+}
+fn validate(v: &Value) -> Result<()> {
+    let setting = one(&v["minos_rescue"])?;
+    fields(setting, &["profile", "enabled"])?;
+    require(
+        setting[".type"] == "rescue"
+            && setting[".name"] == "main"
+            && setting["enabled"] == "1"
+            && setting["profile"] == PROFILE,
+    )?;
+    let defaults = one(&v["defaults"])?;
+    for key in ["flow_offloading", "flow_offloading_hw"] {
+        require(defaults.get(key).is_none_or(|v| v == "0"))?;
+    }
+    let (mut lan, mut wan) = (None, None);
+    let mut seen = [false; 5];
+    for s in v["network"].as_array().ok_or_else(invalid)? {
+        let kind = s[".type"].as_str().ok_or_else(invalid)?;
+        let name = s[".name"].as_str().ok_or_else(invalid)?;
+        if kind == "interface" {
+            require(s["proto"] == "static")?;
+        }
+        let index = match (kind, name) {
+            ("interface", "loopback") => {
+                fields(s, &["device", "proto", "ipaddr"])?;
+                require(s["device"] == "lo" && text(&s["ipaddr"])? == "127.0.0.1/8")?;
+                0
+            }
+            ("interface", "lan") => {
+                fields(s, &["device", "proto", "ipaddr", "ip6addr"])?;
+                require(s["device"] == "br-lan")?;
+                lan = Some(addresses(s)?);
+                1
+            }
+            ("interface", "wan") => {
+                fields(
+                    s,
+                    &["device", "proto", "ipaddr", "netmask", "ip6addr", "auto"],
+                )?;
+                require(s["device"] == "eth1" && s["auto"] == "0")?;
+                wan = Some(addresses(s)?);
+                2
+            }
+            ("device", _) => {
+                fields(s, &["type", "name", "ports", "stp", "priority"])?;
+                require(
+                    s["type"] == "bridge" && s["name"] == "br-lan" && text(&s["ports"])? == "eth0",
+                )?;
+                3
+            }
+            ("globals", "globals") => {
+                fields(s, &["dhcp_default_duid", "ula_prefix"])?;
+                4
+            }
+            _ => return Err(invalid()),
+        };
+        require(!seen[index])?;
+        seen[index] = true;
+    }
+    let (l4, l6) = lan.ok_or_else(invalid)?;
+    let (w4, w6) = wan.ok_or_else(invalid)?;
+    require(
+        seen[..4].iter().all(|v| *v)
+            && !l4.contains(&w4.addr())
+            && !w4.contains(&l4.addr())
+            && !l6.contains(&w6.addr())
+            && !w6.contains(&l6.addr()),
+    )
+}
+
+#[derive(Deserialize)]
+struct Dump {
+    interface: Vec<Interface>,
+}
+#[derive(Deserialize)]
+struct Interface {
+    interface: String,
+    up: bool,
+    pending: bool,
+    available: bool,
+    autostart: bool,
+    dynamic: bool,
+    device: String,
+    proto: String,
+    l3_device: Option<String>,
+}
+fn ready_to_start(bytes: &[u8]) -> Result<()> {
+    let dump: Dump = serde_json::from_slice(bytes)?;
+    require(dump.interface.len() == 3)?;
+    for (name, device) in [("loopback", "lo"), ("lan", "br-lan"), ("wan", "eth1")] {
+        let i = dump
+            .interface
+            .iter()
+            .find(|i| i.interface == name)
+            .ok_or_else(invalid)?;
+        require(
+            !i.dynamic
+                && i.proto == "static"
+                && i.device == device
+                && i.l3_device.as_ref().is_none_or(|d| d == device),
+        )?;
+        match name {
+            "wan" => require(
+                i.available && !i.pending && !i.up && !i.autostart && i.l3_device.is_none(),
+            )?,
+            "loopback" => require(i.available && !i.pending && i.up && i.l3_device.is_some())?,
+            _ => (), // LAN carrier and LAN readiness never authorize WAN.
+        }
+    }
+    Ok(())
+}
+
+#[derive(Serialize, Deserialize, PartialEq, Eq, Clone, Copy)]
+#[serde(deny_unknown_fields)]
+struct Generation {
+    pid: u32,
+    start: u64,
+}
+
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Gate {
+    config: [u8; 32],
+    ports: [u32; 2],
+    requested: Option<Generation>,
+}
+
+fn ubus(args: &[&str], writer: Option<&Writer>) -> Result<Vec<u8>> {
+    let mut cmd = Command::new("/bin/ubus");
+    cmd.env_clear()
+        .current_dir("/")
+        .args(["-t", "2", "call"])
+        .args(args);
+    if let Some(writer) = writer {
+        writer.inherit(&mut cmd)?;
+    }
+    let bytes = exchange(cmd, b"", Duration::from_secs(3)).map_err(|_| invalid())?;
+    require(bytes.len() <= 65536)?;
+    Ok(bytes)
+}
+fn generation() -> Result<Generation> {
+    let service: Value =
+        serde_json::from_slice(&ubus(&["service", "list", r#"{"name":"network"}"#], None)?)?;
+    let instances = &service["network"]["instances"];
+    let item = &instances["instance1"];
+    require(
+        instances.as_object().is_some_and(|o| o.len() == 1)
+            && item["running"] == true
+            && item["command"][0] == "/sbin/netifd",
+    )?;
+    let pid = u32::try_from(item["pid"].as_u64().ok_or_else(invalid)?).map_err(|_| invalid())?;
+    require(pid > 1 && fs::read_link(format!("/proc/{pid}/exe"))? == Path::new("/sbin/netifd"))?;
+    let stat = fs::read_to_string(format!("/proc/{pid}/stat"))?;
+    let (_, fields) = stat.rsplit_once(") ").ok_or_else(invalid)?;
+    let start = fields
+        .split_ascii_whitespace()
+        .nth(19)
+        .ok_or_else(invalid)?
+        .parse()
+        .map_err(|_| invalid())?;
+    Ok(Generation { pid, start })
+}
+
+fn ports(net: &topology::Inventory, cold: bool) -> Result<[u32; 2]> {
+    let mut ports = [0; 2];
+    let bridge = net
+        .links
+        .iter()
+        .find(|(_, l)| l.name == "br-lan")
+        .map(|(id, _)| *id);
+    for (&id, link) in &net.links {
+        let index = match link.name.as_str() {
+            "lo" if id == 1 => continue,
+            "eth0" => 0,
+            "eth1" => 1,
+            "br-lan"
+                if !cold && link.kind.as_deref() == Some("bridge") && link.master.is_none() =>
+            {
+                continue
+            }
+            _ => return Err(invalid()),
+        };
+        require(
+            link.hardware_type == 1
+                && link.kind.is_none()
+                && (link.master.is_none() || (index == 0 && link.master == bridge))
+                && (!cold || link.flags & 1 == 0),
+        )?;
+        ports[index] = id;
+    }
+    require(!ports.contains(&0))?;
+    Ok(ports)
+}
+
+// This type exists only in the isolated image build. Continuous physical
+// custody and service exclusion remain external test fixture obligations.
+struct Lease(Identity);
+impl Exclusion for Lease {
+    fn check(&self) -> Result<()> {
+        require(self.0 == identity()?)
+    }
+}
+
+/// Establish protection before netifd. A missing or unsuccessful boot hook
+/// leaves no authorization for a later watcher to start the uplink.
+pub fn early() -> std::result::Result<(), Stage> {
+    run(commission)
+}
+fn commission(stage: &mut Stage) -> Result<()> {
+    let mut guard = Guard::acquire()?;
+    let lease = Lease(identity()?);
+    require(guard.record.load::<Owner>()?.is_none())?;
+    let config = config(stage)?;
+    *stage = Stage::Topology;
+    let observed = topology::Watch::subscribe()
+        .and_then(|w| w.acquire())
+        .map_err(|_| invalid())?;
+    let ports = ports(observed.inventory(), true)?;
+    *stage = Stage::Guard;
+    guard.install(&lease)?;
+    *stage = Stage::Owner;
+    let mut owner = guard
+        .record
+        .load_inner::<Owner>(false)?
+        .ok_or_else(invalid)?;
+    require(owner.gate.is_none())?;
+    *stage = Stage::Topology;
+    let mut observed = observed;
+    observed.reobserve().map_err(|_| invalid())?;
+    *stage = Stage::Files;
+    require(stamp()? == config)?;
+    *stage = Stage::Owner;
+    guard.check(&lease, Some(&owner))?;
+    owner.gate = Some(Gate {
+        config,
+        ports,
+        requested: None,
+    });
+    guard.record.save(&owner)
+}
+
+fn request(
+    before: Generation,
+    after: Generation,
+    prior: Option<Generation>,
+    reserve: impl FnOnce() -> Result<()>,
+    dispatch: impl FnOnce() -> Result<()>,
+) -> Result<()> {
+    require(before == after && prior != Some(after))?;
+    reserve()?;
+    dispatch()
+}
+
+fn maintain(guard: &mut Guard, lease: &Lease) -> Result<Gate> {
+    let owner = guard.record.load::<Owner>()?.ok_or_else(invalid)?;
+    guard.check(lease, Some(&owner))?;
+    // A watcher must never mint boot authority or act on a released record.
+    let gate = owner.gate.ok_or_else(invalid)?;
+    if guard.verify(lease).is_err() {
+        guard.check(lease, Some(&owner))?;
+        guard.install(lease)?;
+    }
+    Ok(gate)
+}
+
+fn tick(stage: &mut Stage) -> Result<()> {
+    let mut guard = Guard::acquire()?;
+    let lease = Lease(identity()?);
+    *stage = Stage::Guard;
+    let gate = maintain(&mut guard, &lease)?;
+    *stage = Stage::Network;
+    let before = generation()?;
+    if gate.requested == Some(before) {
+        return Ok(());
+    }
+    *stage = Stage::Files;
+    require(stamp()? == gate.config)?;
+    *stage = Stage::Uplink;
+    ready_to_start(&ubus(&["network.interface", "dump"], None)?)?;
+    *stage = Stage::Topology;
+    let mut watch = topology::Watch::subscribe()
+        .and_then(|w| w.acquire())
+        .map_err(|_| invalid())?;
+    require(ports(watch.inventory(), false)? == gate.ports)?;
+    *stage = Stage::Guard;
+    guard.verify(&lease)?;
+    *stage = Stage::Owner;
+    let mut owner = guard
+        .record
+        .load_inner::<Owner>(false)?
+        .ok_or_else(invalid)?;
+    require(owner.gate == Some(gate))?;
+    *stage = Stage::Uplink;
+    ready_to_start(&ubus(&["network.interface", "dump"], None)?)?;
+    let after = generation()?;
+    let writer = &guard.writer;
+    let record = &mut guard.record;
+    // Reserve once before a side effect. A timeout, ifdown or process
+    // restart cannot replay the up request for this netifd incarnation.
+    *stage = Stage::Dispatch;
+    request(
+        before,
+        after,
+        gate.requested,
+        || {
+            watch.reobserve().map_err(|_| invalid())?;
+            require(stamp()? == gate.config)?;
+            owner.gate = Some(Gate {
+                requested: Some(after),
+                ..gate
+            });
+            record.save(&owner)
+        },
+        || {
+            require(generation()? == after)?;
+            writer.check()?;
+            ubus(&["network.interface.wan", "up"], Some(writer)).map(drop)
+        },
+    )
+}
+
+/// Keep the guard independently of the ordinary service. A failed
+/// observation grants nothing. Retry only from fresh evidence.
+pub fn watch(mut report: impl FnMut(Stage)) -> ! {
+    let mut last: Option<std::time::Instant> = None;
+    loop {
+        if let Err(stage) = run(tick) {
+            if last.is_none_or(|t| t.elapsed() >= Duration::from_secs(30)) {
+                report(stage);
+                last = Some(std::time::Instant::now());
+            }
+        }
+        thread::sleep(Duration::from_secs(1));
+    }
+}
+
+/// A point-in-time check only, never permission to start or release.
+pub fn verify() -> std::result::Result<(), Stage> {
+    run(|stage| {
+        let start = std::time::Instant::now();
+        let mut guard = loop {
+            match Guard::acquire() {
+                Err(e)
+                    if e.kind() == ErrorKind::WouldBlock
+                        && start.elapsed() < Duration::from_secs(3) =>
+                {
+                    thread::sleep(Duration::from_millis(50))
+                }
+                result => break result?,
+            }
+        };
+        *stage = Stage::Guard;
+        guard.verify(&Lease(identity()?))
+    })
+}
+
+#[cfg(test)]
+pub(super) mod tests;

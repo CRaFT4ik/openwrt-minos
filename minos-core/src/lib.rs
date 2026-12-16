@@ -13,6 +13,8 @@ mod private;
 pub mod relay;
 #[cfg(target_os = "linux")]
 mod rescue;
+#[cfg(all(target_os = "linux", any(test, feature = "isolated-rescue")))]
+pub use rescue::startup as isolated_rescue;
 #[cfg(target_os = "linux")]
 pub mod rpdb;
 pub mod schedule;

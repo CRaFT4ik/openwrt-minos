@@ -33,6 +33,9 @@ fn kernel() {
             guard.verify(&lab).unwrap();
         }
         "verify" => guard.verify(&lab).unwrap(),
+        "no-gate" | "fixture-admit" | "fixture-withdraw" | "maintain" => {
+            startup::tests::exercise(&mut guard, &lab.0);
+        }
         "invalid" => assert!(guard.verify(&lab).is_err()),
         "denied" | "untrusted" => assert!(guard.install(&lab).is_err()),
         "cut-nft" | "cut-v4" => {
@@ -101,4 +104,63 @@ fn reserved_rule_cannot_match_weaker_or_duplicate_forms() {
     }
     inv.rules.push(rule);
     assert!(routes(&inv).is_err());
+}
+
+#[test]
+fn disconnected_carrier_does_not_weaken_local_table_check() {
+    let mut inv = rpdb::Inventory::default();
+    inv.links.insert(1, "lo".into());
+    for family in FAMILIES {
+        inv.rules.push(rpdb::Rule {
+            family,
+            table: 255,
+            action: 1,
+            protocol: 2,
+            ..Default::default()
+        });
+    }
+    for (family, kind, host, prefix) in [(2, 3, "192.0.2.255", 32), (10, 5, "ff00::", 8)] {
+        let r = rpdb::Route {
+            family,
+            table: 255,
+            protocol: 2,
+            flags: 16,
+            kind,
+            oif: Some(3),
+            dst: Some((host.parse().unwrap(), prefix)),
+            ..Default::default()
+        };
+        inv.routes = vec![r.clone()];
+        assert!(!rpdb::safe_local_route(&r));
+        assert!(routes(&inv).is_ok());
+        for bad in [
+            rpdb::Route {
+                kind: 1,
+                ..r.clone()
+            },
+            rpdb::Route {
+                kind: 2,
+                ..r.clone()
+            },
+            rpdb::Route {
+                unsupported: true,
+                ..r.clone()
+            },
+            rpdb::Route {
+                flags: 17,
+                ..r.clone()
+            },
+            rpdb::Route {
+                protocol: 4,
+                ..r.clone()
+            },
+            rpdb::Route {
+                dst: None,
+                ..r.clone()
+            },
+        ] {
+            inv.routes = vec![bad];
+            assert!(routes(&inv).is_err());
+        }
+    }
 }
