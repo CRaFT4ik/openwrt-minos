@@ -37,6 +37,19 @@ function describe(item) {
 		routeName(item.route), item.authenticated ? 'С авторизацией' : 'Без авторизации'].join(' · ');
 }
 
+function canonicalBind(value) {
+	if (!value.includes(':')) return value;
+	if (!/^[a-f0-9:.]+$/i.test(value)) throw 'invalid';
+	const address = new URL('http://[' + value + ']/').hostname.slice(1,-1);
+	// Rust displays IPv4-mapped addresses with the last four octets in decimal.
+	const mapped = /^::ffff:([a-f0-9]+):([a-f0-9]+)$/.exec(address);
+	if (!mapped) return address;
+	return '::ffff:' + mapped.slice(1).flatMap(group => {
+		const n = parseInt(group,16);
+		return [n >> 8,n & 255];
+	}).join('.');
+}
+
 function fields(section, current, refs) {
 	const form = E('div', { 'class':'minos-fields' });
 	function field(label, el, hint) {
@@ -72,7 +85,7 @@ function fields(section, current, refs) {
 			'Без авторизации. Ограничьте входящие подключения через firewall4.'));
 		return [form, () => {
 			if (!/^\d{1,5}$/.test(port.value) || +port.value < 1 || +port.value > 65535 || !route.value) throw 'invalid';
-			return {...base(),kind:kind.value,bind:bind.value.trim(),port:Number(port.value),
+			return {...base(),kind:kind.value,bind:canonicalBind(bind.value.trim()),port:Number(port.value),
 				route:JSON.parse(route.value),authenticated:current?.authenticated ?? false};
 		}];
 	}
@@ -124,7 +137,7 @@ return baseclass.extend({
 		const body = E('div');
 		const tools = E('div',{'class':'minos-tools'});
 		const node = E('section',{id:'minos-access'},[tools,message,body]);
-		let epoch = 0, section, base, state, pending = false, approval, expiry, fresh = 0;
+		let epoch = 0, section, base, state, pending = false, approval, expiry, fresh = 0, reconciliation;
 		const tabs = [['acls','Правила доступа'],['listeners','Локальные прокси']];
 		const freshForApply = () => state?.canApply && state.revision === base && Date.now() < fresh && !document.hidden;
 		function invalidate() {
@@ -151,7 +164,15 @@ return baseclass.extend({
 		function update(data,until) {
 			state = data;
 			fresh = until;
-			if (pending || !section) return;
+			// A permission lookup is still cancellable. Only a dispatched
+			// submit must wait for reconciliation before processing updates.
+			if ((pending && !approval) || !section) return;
+			if (reconciliation && state && state.revision !== reconciliation.before) {
+				const notice = state.revision === reconciliation.after ? 'Настройки применены.' :
+					'Результат неизвестен. Сверьте сохранённые настройки перед следующей правкой.';
+				open(section,notice);
+				return;
+			}
 			if (base && state && state.revision !== base) {
 				invalidate();
 				base = null;
@@ -180,6 +201,7 @@ return baseclass.extend({
 		}
 		async function open(key,notice='') {
 			if (pending) return;
+			reconciliation = null;
 			invalidate();
 			const ticket = epoch;
 			section = key;
@@ -261,7 +283,7 @@ return baseclass.extend({
 					E('label',{},[agree,text(' Подтверждаю изменение доступа')]),
 					E('div',{'class':'minos-tools'},[apply,button('Отменить',()=>open(section))]));
 				if (!freshForApply()) body.append(E('p',{},'Для применения нужны подтверждённые данные службы.'));
-				expiry = window.setTimeout(()=>{if (ticket === epoch && !pending) {invalidate();fail('expired_edit');}},30000);
+				expiry = window.setTimeout(()=>{if (ticket === epoch && approval) {invalidate();fail('expired_edit');}},30000);
 			} catch (error) { if (ticket === epoch) fail(error); }
 			finally { body.inert = false; }
 		}
@@ -269,7 +291,7 @@ return baseclass.extend({
 			if (!agree.checked || pending || ticket !== epoch || !approval || !freshForApply()) return;
 			pending = true;
 			body.inert = true;
-			const id = approval;
+			const id = approval, before = base;
 			let attempted = false;
 			try {
 				await api.authorize();
@@ -279,17 +301,18 @@ return baseclass.extend({
 				const answer = await api.submit({version:1,base_revision:base,edit_id:id,acknowledge_access:true});
 				if (typeof answer.revision !== 'string' || !/^\d+$/.test(answer.revision) ||
 					BigInt(answer.revision) !== BigInt(base)+1n) throw 'uncertain';
-				invalidate();
-				base = null;
-				message.textContent = 'Изменения применены. Обновляем настройки…';
-				await api.refresh();
-				if (state?.revision !== answer.revision) throw 'uncertain';
-				pending = false;
-				await open(section,'Настройки применены.');
+				reconciliation = {before,after:answer.revision};
+				message.textContent = 'Обновляем сохранённые настройки…';
 			} catch (error) {
-				invalidate(); base = null;
-				fail(attempted && !['denied','conflict','expired_edit'].includes(error) ? 'uncertain' : error);
+				if (attempted && !['denied','conflict','expired_edit'].includes(error)) {
+					reconciliation = {before};
+					fail('uncertain');
+				}
+				else fail(error);
 			} finally { pending = false; body.inert = false; }
+			invalidate();
+			base = null;
+			if (reconciliation) await api.refresh();
 		}
 		for (const [key,label] of tabs) {
 			const b = button(label,()=>open(key));

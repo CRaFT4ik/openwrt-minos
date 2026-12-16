@@ -192,6 +192,55 @@ test('access-panel refuses unscoped bypass and preserves the form',async t=>{
 	assert.equal(await p.evaluate(()=>change.index),1);
 });
 
+test('access-panel reconciles a lost delete reply without replay or claiming success',async t=>{
+	const [p,area] = await accessPanel(t);
+	await area.getByText('Правила доступа',{exact:true}).click();
+	await area.getByRole('button',{name:'Удалить'}).click();
+	await area.getByRole('checkbox',{name:/Подтверждаю/}).check();
+	await p.evaluate(()=>{
+		const next = accessReply;
+		window.accessReply = (method,body) => {
+			const result = next(method,body);
+			if (method === 'submit') {
+				data.acls=[];
+				throw new Error('lost');
+			}
+			return result;
+		};
+	});
+	await area.getByRole('button',{name:'Применить'}).click();
+	await poll(p);
+	await area.getByText('Записей пока нет.').waitFor();
+	assert.match(await area.innerText(),/неизвестен/);
+	assert.equal(await p.evaluate(()=>calls.filter(c=>c.method==='submit').length),1);
+});
+
+for (const mode of ['partial','offline']) test('access-panel revokes pending approval across '+mode+' status',async t=>{
+	const [p,area] = await accessPanel(t,{width:350});
+	await area.getByText('Правила доступа',{exact:true}).click();
+	await area.getByRole('button',{name:'Удалить'}).click();
+	await area.getByRole('checkbox',{name:/Подтверждаю/}).check();
+	await p.evaluate(()=>window.pauseAccess=true);
+	await area.getByRole('button',{name:'Применить'}).click();
+	await p.waitForFunction(()=>window.resumeAccess);
+	await poll(p,mode);
+	await poll(p);
+	await p.evaluate(()=>window.resumeAccess());
+	await p.evaluate(()=>new Promise(r=>requestAnimationFrame(r)));
+	assert.equal(await p.evaluate(()=>calls.filter(c=>c.method==='submit').length),0);
+	assert.equal(await area.getByRole('checkbox',{name:/Подтверждаю/}).count(),0);
+});
+
+test('access-panel normalizes an expanded IPv6 loopback before review',async t=>{
+	const [p,area] = await accessPanel(t);
+	await area.getByText('Локальные прокси',{exact:true}).click();
+	await area.getByRole('button',{name:'Изменить'}).click();
+	await area.getByLabel('Адрес прослушивания').fill('0:0:0:0:0:0:0:1');
+	await area.getByRole('button',{name:'Проверить'}).click();
+	await area.getByRole('checkbox',{name:/Подтверждаю/}).waitFor();
+	assert.equal(await p.evaluate(()=>change.value.bind),'::1');
+});
+
 test('access-panel read-only can page but cannot mutate',async t=>{
 	const [p,area]=await accessPanel(t,{missing:'submit'});
 	await p.evaluate(()=>data.acls.push({...data.acls[0],id:'second'}));
