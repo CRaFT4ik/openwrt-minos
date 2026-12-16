@@ -16,5 +16,5 @@
 
 **Files:** minos-core/src/draft*, minos-core/src/service*, minos-cli/src/rpc.rs, luci-app-minos, lab/ui, service tests and docs/luci.md.
 
-- [ ] Verify change/remove and reference validation, DNS options, absent tools and read-only views. Exercise schedules with weekdays, routes and disabled jobs, no private endpoint loss or leakage. Test Rust, browser and ARM.
-- [ ] Add forms, service operations and scenario instructions. Distinguish DNS dependencies and planning from active state. Independent QA and review.
+- [x] Verify change/remove and reference validation, DNS options, absent tools and read-only views. Exercise schedules with weekdays, routes and disabled jobs, no private endpoint loss or leakage. Test Rust, browser and ARM.
+- [x] Add forms, service operations and scenario instructions. Distinguish DNS dependencies and planning from active state. Independent QA and review.

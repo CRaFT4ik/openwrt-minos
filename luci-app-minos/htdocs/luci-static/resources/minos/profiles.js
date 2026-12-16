@@ -34,11 +34,14 @@ function schedule(section,current,refs,ctx) {
 	const check = checkbox(ctx,'Проверять обновления',s.check);
 	const automatic = checkbox(ctx,'Применять автоматически',s.automatic);
 	function sync() {
-		automatic.disabled = !check.checked;
-		if (!check.checked) automatic.checked = false;
+		automatic.disabled = !check.checked && !automatic.checked;
 	}
 	sync();
-	check.addEventListener('change',sync);
+	check.addEventListener('change',()=>{
+		if (!check.checked) automatic.checked = false;
+		sync();
+	});
+	automatic.addEventListener('change',sync);
 	const day = select('День недели',days,s.weekday);
 	const at = field('Время на роутере',E('input',{type:'time',value:time(s)}));
 	const options = ['direct',...refs.nodes.map(n=>({node:n.id}))];
@@ -46,6 +49,7 @@ function schedule(section,current,refs,ctx) {
 	const route = routeSelect(ctx,'Маршрут загрузки',s.route,options);
 	form.append(E('p',{},'Для загрузки выберите прямой маршрут или отдельный узел. При недоступности узла прямой маршрут автоматически не подставляется.'));
 	return () => {
+		if (!check.checked && automatic.checked) throw 'dormant';
 		if (!/^\d\d:\d\d$/.test(at.value) || !route.value || !id.value || !day.value) throw 'invalid';
 		const [hour,minute] = at.value.split(':').map(Number);
 		return {id:id.value,schedule:{check:check.checked,automatic:automatic.checked,weekday:day.value,
@@ -91,6 +95,7 @@ function dns(current,refs,ctx) {
 		'Одна строка на домен. Например, lab.example 192.0.2.1 2001:db8::1');
 	hosts.value = (current?.hosts ?? []).map(h=>[h.domain,...h.addresses].join(' ')).join('\n');
 	function address(value) {
+		if (r.dnsmasq?.local_doh.includes(value) || r.tunnel_tcp?.upstream === value) return value;
 		const match = /^(?:\[([a-f\d:.]+)\]|([\d.]+)):(\d{1,5})$/i.exec(value.trim());
 		if (!match || +match[3]<1 || +match[3]>65535) throw 'invalid';
 		return (match[1]?'['+canonicalBind(match[1])+']':match[2])+':'+Number(match[3]);
@@ -123,7 +128,8 @@ return baseclass.extend({
 	},
 	describe(item,routeName) {
 		const s = item.schedule;
-		if (s) return [s.check ? (s.automatic?'Проверять и применять':'Только проверять') : 'Проверки выключены',
+		if (s) return [s.check ? 'Проверки включены' : 'Проверки выключены',
+			s.automatic ? 'автоприменение разрешено' : 'автоприменение выключено',
 			new Map(days).get(s.weekday),time(s),routeName(s.route)].join(' · ');
 		const r = item.resolver;
 		return [r==='system' ? 'Системный DNS' : r.dnsmasq ? 'dnsmasq · '+r.dnsmasq.local_doh.join(', ') :

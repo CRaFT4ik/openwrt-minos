@@ -209,6 +209,33 @@ test('sources-panel erases private URL after rejected review',async t=>{
 	assert.equal(await p.evaluate(()=>document.body.innerHTML.includes('fixture-marker')),false);
 });
 
+test('profiles-panel requires explicit resolution of a dormant automatic flag',async t=>{
+	const [p,area] = await accessPanel(t);
+	await p.evaluate(()=>data.subscription_schedules[0].schedule.check=false);
+	await area.getByText('Подписки',{exact:true}).click();
+	await area.getByRole('button',{name:'Изменить'}).click();
+	assert.ok(await area.getByLabel('Применять автоматически').isChecked());
+	await area.getByRole('button',{name:'Проверить',exact:true}).click();
+	await area.getByText(/Снимите флажок/).waitFor();
+	assert.ok(!await p.evaluate(()=>window.change));
+	await area.getByLabel('Применять автоматически').uncheck();
+	await area.getByRole('button',{name:'Проверить',exact:true}).click();
+	await area.getByRole('checkbox',{name:/Подтверждаю/}).waitFor();
+	assert.match(await area.getByText(/^Сейчас ·/).innerText(),/автоприменение разрешено/);
+	assert.match(await area.getByText(/^После применения ·/).innerText(),/автоприменение выключено/);
+});
+
+test('profiles-panel preserves a stored scoped IPv6 socket on unrelated edits',async t=>{
+	const [p,area] = await accessPanel(t);
+	await p.evaluate(()=>data.dns_profiles[0].resolver={dnsmasq:{local_doh:['[::1%2]:5053']}});
+	await area.getByText('Профили DNS',{exact:true}).click();
+	await area.getByRole('button',{name:'Изменить'}).click();
+	await area.getByLabel('FakeDNS',{exact:true}).check();
+	await area.getByRole('button',{name:'Проверить'}).click();
+	await area.getByRole('checkbox',{name:/Подтверждаю/}).waitFor();
+	assert.deepEqual(await p.evaluate(()=>change.value.resolver),{dnsmasq:{local_doh:['[::1%2]:5053']}});
+});
+
 test('profiles-panel DNS selects the three loopback proxies and preserves host records',async t=>{
 	const [p,area] = await accessPanel(t,{width:320});
 	await area.getByText('Профили DNS',{exact:true}).click();
