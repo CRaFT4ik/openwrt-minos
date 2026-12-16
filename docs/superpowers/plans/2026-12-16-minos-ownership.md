@@ -16,5 +16,5 @@
 
 **Files:** minos-core/src/dns, minos-core/src/transaction, lab, docs/luci.md.
 
-- [ ] Test ownership transfer using recorded synthetic OpenWrt state with automatic proxy, stopped proxy, absent package and system mode, no-resolv with local providers, domain exceptions and external resolver changes. Real guest observation must agree after restart, reboot, conflicts and recovery.
-- [ ] Implement transaction, validation and recovery with a scoped authority. Restrict execution to the isolated lab pending platform commissioning. Targeted tests, review and independent guest checks before merge.
+- [x] Test ownership transfer using recorded synthetic OpenWrt state with automatic proxy, stopped proxy, absent package and system mode, no-resolv with local providers, domain exceptions and external resolver changes. Real guest observation must agree after restart, reboot, conflicts and recovery.
+- [x] Implement transaction, validation and recovery with a scoped authority. Restrict execution to the isolated lab pending platform commissioning. Targeted tests, review and independent guest checks before merge.
