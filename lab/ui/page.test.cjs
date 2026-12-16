@@ -66,6 +66,7 @@ async function open(t, { width = 1100, missing = '', mode = '', secure = false }
 			if (method === 'events') return window.eventReply();
 			if (method === 'jobs') return window.jobsReply(JSON.parse(args[0]));
 			if (method === 'site') return window.siteReply();
+			if (method === 'resolver') return window.resolverReply();
 			if (window.accessReply && ['catalog','review','submit','cancel'].includes(method))
 				return accessReply(method,JSON.parse(args.at(-1)));
 			if (object === 'session' && method === 'access') {
@@ -142,6 +143,46 @@ async function accessPanel(t, options) {
 	});
 	return [p,p.locator('#minos-access')];
 }
+
+async function resolverPanel(t) {
+	const p = await open(t,{width:320});
+	await p.evaluate(()=>{
+		window.dnsState = {revision:snapshot.revision,state:'aligned',intent:'local',path:'local',proxy:'running',
+			servers:3,listeners:3,exceptions:4,bootstrap:3,ecs:1,no_resolv:true,automatic:true,backup:true,force_dns:true,reason:'none'};
+		window.resolverReply = ()=>({result:dnsState});
+	});
+	return [p,p.locator('#minos-resolver')];
+}
+
+test('DNS inventory separates local configuration from transport and lists exceptions',async t=>{
+	const [p,section]=await resolverPanel(t);
+	assert.equal(await p.evaluate(()=>calls.filter(c=>c.method==='resolver').length),0);
+	await section.locator('summary').click({timeout:1500});
+	await section.getByText(/Назначения совпадают/).waitFor({timeout:1500});
+	assert.match(await section.innerText(),/Прямые исключения · 4/);
+	assert.match(await section.innerText(),/ECS · 1/);
+	assert.match(await section.innerText(),/подсети/);
+	assert.match(await section.innerText(),/резервная копия/);
+	assert.ok(await section.evaluate(s=>s.scrollWidth<=s.clientWidth+1));
+	await p.evaluate(()=>Object.assign(dnsState,{state:'mismatch',proxy:'absent',path:'system',listeners:0,automatic:false,ecs:0,backup:false,force_dns:false}));
+	await poll(p);
+	assert.match(await section.innerText(),/не установлен/);
+	assert.doesNotMatch(await section.innerText(),/Назначения совпадают|ECS · 1/);
+});
+
+test('DNS inventory suppresses placeholder and stale or malformed counts',async t=>{
+	const [p,section]=await resolverPanel(t);
+	await p.evaluate(()=>Object.assign(dnsState,{state:'unavailable',reason:'pending'}));
+	await section.locator('summary').click({timeout:1500});
+	await section.getByText(/несохранённые изменения/).waitFor({timeout:1500});
+	assert.doesNotMatch(await section.innerText(),/ECS|Запущен|Прямые исключения/);
+	for(const patch of [{revision:'99'},{proxy:'private.example'},{exceptions:-1},{ecs:1.5},{reason:'https://private.example'}]){
+		await p.evaluate(patch=>window.resolverReply=()=>({result:{...dnsState,state:'aligned',reason:'none',...patch}}),patch);
+		await poll(p);
+		assert.match(await section.innerText(),/Нет актуальных данных/);
+		assert.doesNotMatch(await section.innerText(),/private.example|Прямые исключения/);
+	}
+});
 
 async function sitePanel(t) {
 	const p = await open(t,{width:320});
