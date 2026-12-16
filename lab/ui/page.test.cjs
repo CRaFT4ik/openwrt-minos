@@ -168,6 +168,19 @@ test('scheduled feed results load on demand and distinguish changes from deploym
 	await section.getByText('office',{exact:true}).waitFor({state:'detached'});
 });
 
+test('scheduled feed shows automatic activation and separates unsafe proposals',async t=>{
+	const [p,section]=await jobsPanel(t);
+	await section.locator('summary').click();
+	await section.getByText('Есть изменения',{exact:true}).waitFor();
+	for (const [state,label] of [['activated','Обновление применено'],['review_required','Требуется подтверждение']]) {
+		await p.evaluate(state=>{job.state=state;},state);
+		await poll(p);
+		await section.getByText(label,{exact:true}).waitFor({timeout:2000});
+		assert.ok(await section.evaluate(s=>s.scrollWidth<=s.clientWidth+1));
+	}
+	assert.doesNotMatch(await section.innerText(),/Обновление применено/);
+});
+
 test('scheduled feed drops mixed revision pages and malformed private fields',async t=>{
 	const [p,section]=await jobsPanel(t);
 	await p.evaluate(()=>{
