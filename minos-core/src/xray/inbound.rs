@@ -1,0 +1,129 @@
+use super::{routing::Program, Error, PrivateConfig};
+use crate::{model::*, transit};
+use serde_json::{json, Value};
+use std::{collections::HashSet, net::SocketAddr};
+
+#[derive(Debug, Eq, Hash, PartialEq)]
+pub enum Origin {
+    Client,
+    Router,
+    /// ID of a protected ACL already selected by the kernel, including
+    /// interface, source, network, ports and priority.
+    Acl(String),
+}
+
+pub struct Transparent {
+    pub origin: Origin,
+    pub port: u16,
+}
+
+/// Reserved exclusively for this engine by the DNS controller.
+pub struct FakePool {
+    pub network: ipnet::Ipv4Net,
+    pub size: u16,
+}
+
+pub struct Inputs {
+    /// Controlled UDP resolver. Must never forward back to this engine.
+    pub resolver: SocketAddr,
+    pub transparent: Vec<Transparent>,
+    pub fake: Option<FakePool>,
+}
+
+fn listener(l: &Listener) -> Result<Value, Error> {
+    // A second socket sharing an authenticated client's IP can inject
+    // datagrams during UDP ASSOCIATE, even from a different source port.
+    if l.kind == ListenerKind::MixedUdp && l.auth.is_some() {
+        return Err(Error::Unsupported);
+    }
+    let http = l.kind == ListenerKind::Http;
+    let mut settings = if http {
+        json!({})
+    } else {
+        json!({"udp":l.kind==ListenerKind::MixedUdp,"auth":if l.auth.is_some(){"password"}else{"noauth"}})
+    };
+    if let Some(a) = &l.auth {
+        if a.username.0.contains(':') {
+            return Err(Error::Listener);
+        }
+        settings["accounts"] = json!([{"user":a.username.0,"pass":a.password.0}]);
+    }
+    Ok(
+        json!({"listen":l.bind,"port":l.port,"protocol":if http{"http"}else{"mixed"},"settings":settings}),
+    )
+}
+
+fn selection<'a>(doc: &'a Document, o: &Origin) -> Result<&'a str, Error> {
+    match o {
+        Origin::Client if doc.client_vpn => Ok(&doc.default_profile),
+        Origin::Router if doc.router_vpn => Ok(&doc.default_profile),
+        Origin::Acl(id) if doc.client_vpn => {
+            let a = doc
+                .acls
+                .iter()
+                .find(|a| a.enabled && &a.id == id)
+                .ok_or(Error::Listener)?;
+            match &a.action {
+                Access::Protect { profile, dns } if dns == &doc.default_dns => Ok(profile),
+                _ => Err(Error::Unsupported),
+            }
+        }
+        _ => Err(Error::Listener),
+    }
+}
+
+pub(super) fn install(
+    doc: &Document,
+    policy: &transit::Policy,
+    i: &Inputs,
+    c: &mut PrivateConfig,
+) -> Result<(), Error> {
+    // The existing one-port diversion can only select the default client.
+    // A caller preparing distinct router / ACL sockets must supply separate
+    // kernel dispatch before activating them.
+    if policy.router_vpn {
+        return Err(Error::Unsupported);
+    }
+    if policy.transparent_port.is_some_and(|port| {
+        !i.transparent
+            .iter()
+            .any(|t| t.origin == Origin::Client && t.port == port)
+    }) {
+        return Err(Error::Listener);
+    }
+    if let Some(pool) = &i.fake {
+        for link in &policy.internal {
+            if let std::net::IpAddr::V4(addr) = link.network {
+                let net = ipnet::Ipv4Net::new(addr, link.prefix).map_err(|_| Error::Transit)?;
+                if net.contains(&pool.network) || pool.network.contains(&net) {
+                    return Err(Error::Dns);
+                }
+            }
+        }
+    }
+    let dns = i.resolver;
+    if !dns.ip().is_loopback() || dns.port() == 0 {
+        return Err(Error::Dns);
+    }
+    let mut ports = HashSet::from([dns.port()]);
+    let mut origins = HashSet::new();
+    let mut program = Program::new(doc, c);
+    for l in doc.listeners.iter().filter(|l| l.enabled) {
+        if l.port == dns.port() {
+            return Err(Error::Listener);
+        }
+        ports.insert(l.port);
+        program.add(listener(l)?, &l.route)?;
+    }
+    for t in &i.transparent {
+        if t.port == 0 || !ports.insert(t.port) || !origins.insert(&t.origin) {
+            return Err(Error::Listener);
+        }
+        let profile = selection(doc, &t.origin)?;
+        let socket = json!({"listen":"::","port":t.port,"protocol":"dokodemo-door",
+            "settings":{"network":"tcp,udp","followRedirect":true},
+            "streamSettings":{"sockopt":{"tproxy":"tproxy","mark":policy.socket}}});
+        program.add(socket, &Route::Profile(profile.to_owned()))?;
+    }
+    program.finish(i)
+}
