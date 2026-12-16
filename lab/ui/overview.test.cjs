@@ -312,6 +312,7 @@ for (const [theme, width, edit] of [['light', 1120, true], ['dark', 320, false]]
 		assert.equal(await guide.evaluate(el => el.open && document.activeElement === el.firstElementChild), true);
 		const text = await guide.innerText();
 		assert.match(text, /При включении Kill Switch.*Защита действует.*при отключении.*Защита отключена/);
+		assert.match(text, /Защита не установлена.*прямой выход.*Приостановите.*журнал/);
 		for (const expected of [/VPN для клиентов/, /Kill Switch/, /VPN для роутера/, /SSH/, /Сейчас/, /Нет данных/, /Проверить изменения/, /Подтвердить/, /LuCI/, /подписк/])
 			assert.match(text, expected);
 		assert.doesNotMatch(text, /fw4 |\/etc\/|sysupgrade|service restart/);

@@ -20,5 +20,5 @@
 
 **Files:** docs/superpowers/specs/2026-12-16-minos-design.md, docs/luci.md, lab/ui/overview.test.cjs, luci-app-minos/htdocs/luci-static/resources/minos/overview.{js,css}
 
-- [ ] Add failing desktop and mobile tests for opening help without changes, state preservation over polling and availability in read-only mode.
-- [ ] Provide the scenario guide in Russian, update the spec and attach current scenarios to the overview. Run the full browser suite, inspect screenshots, obtain QA and independent review before integration.
+- [x] Add failing desktop and mobile tests for opening help without changes, state preservation over polling and availability in read-only mode.
+- [x] Provide the scenario guide in Russian, update the spec and attach current scenarios to the overview. Run the full browser suite, inspect screenshots, obtain QA and independent review before integration.
