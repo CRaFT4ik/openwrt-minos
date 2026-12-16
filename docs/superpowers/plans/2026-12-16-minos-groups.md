@@ -26,12 +26,12 @@
 
 **Files:** minos-core/src/topology/{linux,observe,groups}.rs, minos-core/src/topology.rs, minos-core/src/{rpdb,firewall}/*.rs, minos-core/tests/groups.rs, lab/test_groups.py
 
-- [ ] Red tests for absent and malformed attributes, inconsistent groups and silent collisions, assignment scope, stale sessions and group consumer conflicts across both families. Include actual foreign nft and ip rules.
-- [ ] Implement device group inventory, consumer checks, non-reusable typed reservations, exact bounded independent per-link assignment intent for a future executor and verified admission following change. Do not make a generic link setter. Test real namespaces and ARM. Commit.
+- [x] Red tests for absent and malformed attributes, inconsistent groups and silent collisions, assignment scope, stale sessions and group consumer conflicts across both families. Include actual foreign nft and ip rules.
+- [x] Implement device group inventory, consumer checks, non-reusable typed reservations, exact bounded independent per-link assignment intent for a future executor and verified admission following change. Do not make a generic link setter. Test real namespaces and ARM. Commit.
 
 ### Task 2. Require link groups for protected installation
 
 **Files:** minos-core/src/{dispatch,topology,transit}.rs, minos-core/src/transit/{acl,dns}.rs, minos-core/src/firewall/receipt.rs, minos-core/tests/pinned.rs, lab/test_pinned.py
 
-- [ ] Red tests with both families, same name, same index and matching address on recreated devices. Check stale ingress and egress, WAN provenance, spoofed client, forwarding, DNS, publication, ACL and intentional disarm. Ensure previous-generation marks cannot qualify. Keep the existing independent route and firewall protections and prior tests.
-- [ ] Bind verified group to continuous evidence. Require meta iifgroup and oifgroup for privileged paths in addition to name and index. No optional weaker trusted production path. Respect prerouting FIB expressions, where output group is unavailable, through a verified egress gate. Include receipt verification, firmware behavior, service obligations, remaining limitations. Test ARM and request whole-branch review.
+- [x] Red tests with both families, same name, same index and matching address on recreated devices. Check stale ingress and egress, WAN provenance, spoofed client, forwarding, DNS, publication, ACL and intentional disarm. Ensure previous-generation marks cannot qualify. Keep the existing independent route and firewall protections and prior tests.
+- [x] Bind verified group to continuous evidence. Require meta iifgroup and oifgroup for privileged paths in addition to name and index. No optional weaker trusted production path. Respect prerouting FIB expressions, where output group is unavailable, through a verified egress gate. Include receipt verification, firmware behavior, service obligations, remaining limitations. Test ARM and request whole-branch review.
