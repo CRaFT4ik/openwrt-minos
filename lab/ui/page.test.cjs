@@ -67,6 +67,8 @@ async function open(t, { width = 1100, missing = '', mode = '', secure = false }
 			if (method === 'jobs') return window.jobsReply(JSON.parse(args[0]));
 			if (method === 'site') return window.siteReply();
 			if (method === 'resolver') return window.resolverReply();
+			if (method === 'recovery') return window.retryReport?.() || {error:'unavailable'};
+			if (method === 'reconnect') return window.retryWrite(JSON.parse(args[1]));
 			if (window.accessReply && ['catalog','review','submit','cancel'].includes(method))
 				return accessReply(method,JSON.parse(args.at(-1)));
 			if (object === 'session' && method === 'access') {
@@ -143,6 +145,82 @@ async function accessPanel(t, options) {
 	});
 	return [p,p.locator('#minos-access')];
 }
+
+async function recoveryPanel(t,missing='') {
+	const p = await open(t,{width:320,missing});
+	await p.evaluate(()=>{
+		snapshot.runtime=null;
+		window.outage={revision:snapshot.revision,state:'exhausted',cause:'peer',direct:true,
+			seconds:0,attempt:5,ticket:'5'.repeat(32)};
+		window.retryReport=()=>({result:structuredClone(outage)});
+		window.retryWrite=()=>({result:{queued:true}});
+	});
+	await poll(p);
+	return [p,p.locator('#minos-recovery')];
+}
+
+test('recovery action never replays after lost response or double click',async t=>{
+	const [p,section]=await recoveryPanel(t);
+	const retry=section.getByRole('button',{name:'Повторить подключение'});
+	await retry.waitFor({timeout:1500});
+	assert.match(await section.innerText(),/прямой прокси/i);
+	await p.evaluate(()=>{window.retryWrite=()=>{throw new Error('private');};});
+	await retry.evaluate(b=>{b.click();b.click();});
+	await section.getByText(/Результат неизвестен/).waitFor();
+	await poll(p);
+	assert.equal(await retry.isEnabled(),false);
+	const writes=await p.evaluate(()=>calls.filter(c=>c.method==='reconnect'));
+	assert.equal(writes.length,1);
+	assert.deepEqual(JSON.parse(writes[0].args[1]),{revision,ticket:'5'.repeat(32)});
+	assert.doesNotMatch(await section.innerText(),/private|55555555/);
+});
+
+test('recovery action handles read-only, cooldown and a new observed generation',async t=>{
+	const [p,section]=await recoveryPanel(t,'reconnect');
+	await section.getByText(/Автоматические попытки/).waitFor({timeout:1500});
+	assert.equal(await section.locator('button:enabled').count(),0);
+	await p.evaluate(()=>Object.assign(outage,{state:'waiting',attempt:2,seconds:8,ticket:null,direct:false}));
+	await poll(p);
+	assert.match(await section.innerText(),/2 из 5/);
+	assert.doesNotMatch(await section.innerText(),/прямой прокси/i);
+	await p.evaluate(()=>{snapshot.revision='12';});
+	await poll(p);
+	assert.equal(await section.isVisible(),false);
+});
+
+test('recovery action rechecks permission and ignores delayed authorization after recovery',async t=>{
+	const [p,section]=await recoveryPanel(t);
+	const retry=section.getByRole('button',{name:'Повторить подключение'});
+	await retry.waitFor();
+	await p.evaluate(()=>{
+		const original=rpcCall;
+		window.rpcCall=(o,args)=>o.method==='access' && args[2]==='reconnect' ?
+			new Promise(resolve=>window.releaseRetry=()=>resolve({access:true})) : original(o,args);
+	});
+	await retry.click();
+	await p.waitForFunction(()=>window.releaseRetry!=null);
+	await p.evaluate(()=>{snapshot.runtime={client_vpn:'vpn',router_vpn:'direct',kill_switch:'active'};});
+	await poll(p);
+	await p.evaluate(()=>releaseRetry());
+	await p.waitForTimeout(80);
+	assert.equal(await p.evaluate(()=>calls.filter(c=>c.method==='reconnect').length),0);
+	assert.equal(await section.isVisible(),false);
+});
+
+test('recovery action separates acknowledgement from successful recovery',async t=>{
+	const [p,section]=await recoveryPanel(t);
+	const retry=section.getByRole('button',{name:'Повторить подключение'});
+	await retry.click({timeout:1500});
+	await section.getByText(/Попытка поставлена в очередь/).waitFor();
+	assert.doesNotMatch(await section.innerText(),/VPN подключён/);
+	await p.evaluate(()=>Object.assign(outage,{ticket:null,seconds:42}));
+	await poll(p);
+	assert.match(await section.innerText(),/42 с/);
+	assert.equal(await section.locator('button:enabled').count(),0);
+	await p.evaluate(()=>{snapshot.runtime={client_vpn:'vpn',router_vpn:'direct',kill_switch:'active'};});
+	await poll(p);
+	assert.equal(await section.isVisible(),false);
+});
 
 async function resolverPanel(t) {
 	const p = await open(t,{width:320});
