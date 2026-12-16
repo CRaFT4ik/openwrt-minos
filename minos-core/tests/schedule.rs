@@ -398,6 +398,102 @@ mod jobs {
         d
     }
     #[test]
+    fn pending_observes_intermediate_disable_and_preserves_unaffected_eligibility() {
+        let c = local("UTC0");
+        let mut s = Scheduler::default();
+        let mut d = document(3);
+        d.subscriptions[0].schedule = plan(Daily, 23, 59);
+        let first = Jobs::new(&d).unwrap();
+        let claim = s.poll(&first, &c, tick(DUE - 60)).unwrap().unwrap();
+        let pending = s.pending().unwrap();
+        let mut off = d.clone();
+        off.revision = 2;
+        off.subscriptions[1].schedule.check = false;
+        let second = Jobs::new(&off).unwrap();
+        assert!(s.poll(&second, &c, tick(DUE - 30)).unwrap().is_none());
+        let seq = s.generation();
+        assert!(s.poll(&second, &c, tick(DUE)).unwrap().is_none());
+        assert_eq!(s.generation(), seq);
+        let mut on = d.clone();
+        on.revision = 3;
+        let third = Jobs::new(&on).unwrap();
+        let now = tick(DUE + 30);
+        assert!(s.poll(&third, &c, now).unwrap().is_none());
+        assert_eq!(s.pending().unwrap().generation, pending.generation);
+        assert_eq!(s.pending().unwrap().revision, 1);
+        assert_eq!(s.authorize(&third, &c, now, &claim), Err(Error::Stale));
+        s.recover(&third, &c, now, pending.generation, Recovery::AbandonCheck)
+            .unwrap();
+        let next = s.poll(&third, &c, now).unwrap().unwrap();
+        assert_eq!(next.target_in(&third).unwrap(), Target::Subscription(2));
+        s.complete(&third, &c, now, &next, Outcome::Success)
+            .unwrap();
+        assert!(s.poll(&third, &c, now).unwrap().is_none());
+        assert_eq!(seq, pending.generation + 1);
+    }
+    #[test]
+    fn pending_disable_cancels_only_the_affected_retry() {
+        let c = local("UTC0");
+        let mut s = Scheduler::default();
+        let d = document(3);
+        let first = Jobs::new(&d).unwrap();
+        let now = tick(DUE);
+        let mut retry = vec![];
+        for _ in 0..2 {
+            let claim = s.poll(&first, &c, now).unwrap().unwrap();
+            retry.push(claim.target_in(&first).unwrap());
+            s.complete(&first, &c, now, &claim, Outcome::Transient)
+                .unwrap();
+        }
+        let _pending = s.poll(&first, &c, now).unwrap().unwrap();
+        let generation = s.pending().unwrap().generation;
+        let mut off = d.clone();
+        off.revision += 1;
+        let Target::Subscription(index) = retry[0] else {
+            panic!()
+        };
+        off.subscriptions[index].schedule.check = false;
+        assert!(s
+            .poll(&Jobs::new(&off).unwrap(), &c, tick(DUE + 5))
+            .unwrap()
+            .is_none());
+        let mut on = d.clone();
+        on.revision += 2;
+        let restored = Jobs::new(&on).unwrap();
+        let later = tick(DUE + 55);
+        assert!(s.poll(&restored, &c, later).unwrap().is_none());
+        assert_eq!(
+            s.recover(&restored, &c, later, s.generation(), Recovery::AbandonCheck),
+            Err(Error::Stale)
+        );
+        s.recover(&restored, &c, later, generation, Recovery::AbandonCheck)
+            .unwrap();
+        let ready = tick(DUE + 60);
+        let surviving = s.poll(&restored, &c, ready).unwrap().unwrap();
+        assert_eq!(surviving.attempt(), 2);
+        assert_eq!(surviving.target_in(&restored).unwrap(), retry[1]);
+        s.complete(&restored, &c, ready, &surviving, Outcome::Success)
+            .unwrap();
+        assert!(s.poll(&restored, &c, ready).unwrap().is_none());
+    }
+    #[test]
+    fn observing_a_later_revision_invalidates_all_old_authority() {
+        let c = local("UTC0");
+        let mut s = Scheduler::default();
+        let d = document(1);
+        let first = Jobs::new(&d).unwrap();
+        let now = tick(DUE);
+        let claim = s.poll(&first, &c, now).unwrap().unwrap();
+        let mut later = d.clone();
+        later.revision += 1;
+        let second = Jobs::new(&later).unwrap();
+        assert!(s.poll(&second, &c, now).unwrap().is_none());
+        for graph in [&first, &second] {
+            assert_eq!(s.authorize(graph, &c, now, &claim), Err(Error::Stale));
+        }
+        assert!(s.poll(&first, &c, now).is_err());
+    }
+    #[test]
     fn register_future_only_catch_up_latest_and_preserve_across_edits() {
         let mut d = document(1);
         let mut s = Scheduler::default();

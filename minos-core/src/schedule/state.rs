@@ -53,6 +53,9 @@ pub struct Status {
 
 #[derive(Clone, Copy, Debug, serde::Serialize)]
 pub struct Pending {
+    /// Generation of the checking or activation decision. Subsequent
+    /// configuration observations can advance Scheduler::generation
+    /// without changing this evidence.
     pub generation: u64,
     pub revision: u64,
     pub activating: bool,
@@ -191,6 +194,7 @@ impl Book {
     }
 }
 struct Active {
+    pending: Pending,
     key: Key,
     epoch: u64,
     zone: u64,
@@ -215,12 +219,7 @@ impl Scheduler {
         self.generation
     }
     pub fn pending(&self) -> Option<Pending> {
-        let active = self.active.as_ref()?;
-        Some(Pending {
-            generation: self.generation,
-            revision: self.book.revision,
-            activating: self.book.rows[&active.key].phase == Phase::Activating,
-        })
+        Some(self.active.as_ref()?.pending)
     }
     fn validate(&self, jobs: &Jobs<'_>, calendar: &Calendar, tick: Tick) -> Result<(), Error> {
         calendar.validate(tick.clock)?;
@@ -254,11 +253,18 @@ impl Scheduler {
         tick: Tick,
     ) -> Result<Option<Claim>, Error> {
         self.validate(jobs, calendar, tick)?;
-        if self.active.is_some() {
-            return Ok(None);
-        }
         let now = tick.clock.unix;
         let projected = self.projection(jobs, now);
+        if self.active.is_some() {
+            // An intermediate disable or removal must survive a later
+            // restoration of the original job while work is pending.
+            if let Some(next) = projected {
+                self.advance()?;
+                self.book = next;
+                self.token = None;
+            }
+            return Ok(None);
+        }
         let book = projected.as_ref().unwrap_or(&self.book);
         // Start after the last grant, wrapping once. A large ready
         // roster requires only one calendar conversion per claim.
@@ -294,6 +300,11 @@ impl Scheduler {
         row.claim(latest, now);
         self.cursor = Some(key);
         self.active = Some(Active {
+            pending: Pending {
+                generation: self.generation,
+                revision: jobs.revision,
+                activating: false,
+            },
             key,
             epoch: tick.epoch,
             zone: tick.clock.zone_generation,
@@ -325,6 +336,7 @@ impl Scheduler {
             .token
             .as_ref()
             .is_some_and(|token| Arc::ptr_eq(token, &claim.token))
+            || claim.snapshot != jobs.snapshot
             || jobs.snapshot != self.book.snapshot
             || tick.epoch != active.epoch
             || tick.clock.zone_generation != active.zone
@@ -369,6 +381,9 @@ impl Scheduler {
             return Err(Error::Denied);
         }
         self.advance()?;
+        let active = self.active.as_mut().expect("authorized claim");
+        active.pending.generation = self.generation;
+        active.pending.activating = true;
         self.book.rows.get_mut(&key).expect("active job").phase = Phase::Activating;
         Ok(())
     }
@@ -400,9 +415,13 @@ impl Scheduler {
     }
     fn finish(&mut self, key: Key, phase: Phase, retry_at: Option<i64>) -> Result<(), Error> {
         self.advance()?;
-        let row = self.book.rows.get_mut(&key).expect("active job");
-        row.phase = phase;
-        row.retry_at = retry_at;
+        // A removed or replaced job has no matching attempt to finish.
+        if let Some(row) = self.book.rows.get_mut(&key) {
+            if matches!(row.phase, Phase::Checking | Phase::Activating) {
+                row.phase = phase;
+                row.retry_at = retry_at;
+            }
+        }
         self.active = None;
         self.token = None;
         Ok(())
@@ -423,14 +442,15 @@ impl Scheduler {
         outcome: Recovery,
     ) -> Result<(), Error> {
         self.validate(jobs, calendar, tick)?;
-        if expected_generation != self.generation {
+        let active = self.active.as_ref().ok_or(Error::Stale)?;
+        if expected_generation != active.pending.generation {
             return Err(Error::Stale);
         }
-        let key = self.active.as_ref().ok_or(Error::Stale)?.key;
-        let phase = match (self.book.rows[&key].phase, outcome) {
-            (Phase::Checking, Recovery::AbandonCheck) => Phase::Abandoned,
-            (Phase::Activating, Recovery::Applied) => Phase::Succeeded,
-            (Phase::Activating, Recovery::NotApplied) => Phase::Abandoned,
+        let key = active.key;
+        let phase = match (active.pending.activating, outcome) {
+            (false, Recovery::AbandonCheck) => Phase::Abandoned,
+            (true, Recovery::Applied) => Phase::Succeeded,
+            (true, Recovery::NotApplied) => Phase::Abandoned,
             _ => return Err(Error::Denied),
         };
         self.finish(key, phase, None)?;
@@ -446,7 +466,7 @@ impl Scheduler {
         tick: Tick,
     ) -> Result<Vec<Status>, Error> {
         self.validate(jobs, calendar, tick)?;
-        if self.active.is_some() && self.book.snapshot != jobs.snapshot {
+        if self.pending().is_some_and(|p| p.revision != jobs.revision) {
             return Err(Error::Stale);
         }
         let projected = self.projection(jobs, tick.clock.unix);
