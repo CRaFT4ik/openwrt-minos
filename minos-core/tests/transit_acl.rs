@@ -139,3 +139,77 @@ fn transport_exceptions_never_create_rpdb_trust_or_merge_legacy_exceptions() {
     });
     assert!(!valid(&p, &a));
 }
+
+#[test]
+fn predicate_budget_is_independent_of_alternative_count() {
+    let mut a = acl();
+    let selector = &mut a.rules[0].selector;
+    selector.ports = (10000..10512)
+        .step_by(2)
+        .map(|start| Range { start, end: start })
+        .collect();
+    selector.sources = vec![Source::Ip("192.0.2.2".into()); 256];
+    assert!(valid(&policy(), &a));
+    a.rules[0]
+        .selector
+        .sources
+        .resize(384, Source::Ip("192.0.2.2".into()));
+    assert!(!valid(&policy(), &a));
+}
+
+#[test]
+fn requires_exact_origin_coverage_and_unique_ports() {
+    use minos_core::{
+        transit::compile_with_dispatch,
+        xray::{Origin::*, Transparent},
+    };
+    let mut a = acl();
+    a.rules[0].action = Access::Protect {
+        profile: "p".into(),
+        dns: "shared".into(),
+    };
+    let mut p = policy();
+    p.router_vpn = true;
+    let valid = |p: &Policy, a: &Ordered, clients, pairs: Vec<_>| {
+        let bindings: Vec<_> = pairs
+            .into_iter()
+            .map(|(origin, port)| Transparent { origin, port })
+            .collect();
+        compile_with_dispatch(p, &Inventory::default(), None, a, clients, &bindings).is_ok()
+    };
+    let full = || vec![(Client, 1), (Router, 2), (Acl("client".into()), 3)];
+    assert!(valid(&p, &a, true, full()));
+    assert!(valid(&p, &a, false, vec![(Router, 2)]));
+    assert!(!valid(&p, &a, false, full()));
+    for index in 0..3 {
+        let mut missing = full();
+        missing.remove(index);
+        assert!(!valid(&p, &a, true, missing));
+    }
+    for bad in [
+        (Client, 4),
+        (Router, 4),
+        (Acl("client".into()), 4),
+        (Acl("unknown".into()), 4),
+    ] {
+        let mut extra = full();
+        extra.push(bad);
+        assert!(!valid(&p, &a, true, extra));
+    }
+    for port in [0, 1, 2] {
+        let mut duplicate = full();
+        duplicate[2].1 = port;
+        assert!(!valid(&p, &a, true, duplicate));
+    }
+    p.transparent_port = Some(7);
+    assert!(!valid(&p, &a, true, full()));
+    p.transparent_port = None;
+    a.rules.push(a.rules[0].clone());
+    assert!(!valid(&p, &a, true, full()));
+    a.rules.pop();
+    a.rules[0].enabled = false;
+    assert!(!valid(&p, &a, true, full()));
+    a.rules[0].enabled = true;
+    a.rules[0].action = Access::Bypass;
+    assert!(!valid(&p, &a, true, full()));
+}

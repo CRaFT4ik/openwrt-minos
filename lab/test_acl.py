@@ -1,13 +1,19 @@
 """Exercise ACL decisions with an independent WAN tap and real DNS exchanges."""
+import errno
 import json
 import os
+from pathlib import Path
 import secrets
+import socket
+import tempfile
 import subprocess
 import time
 import unittest
 
 from lab import test_dns_capture as dns
-from lab.test_guard import apply
+from lab.test_guard import apply, nft
+from lab.services import ECHO, PORT
+from lab.test_transit import PUBLISHED
 
 PROTECT = {"protect": {"profile": "private", "dns": "shared"}}
 
@@ -18,11 +24,11 @@ def rule(name, bridge=None, sources=(), ports=(), transport="both", action="bypa
     return dict(id=name, selector=selector, action=action, enabled=enabled)
 
 
-def configure(svc, policy, rules, l2=()):
+def configure(svc, policy, rules, l2=(), dispatch=None):
     foreign = dict(reserved_bits=0, tables=[], rules=[])
     observed = dict(v4=foreign, v6=foreign, owned=svc.owned.rpdb if svc.owned else [],
                     nft=svc.owned.nft if svc.owned else "absent")
-    request = dict(policy=dict(policy, bypass=[]), observed=observed, acl=dict(rules=rules, l2=l2),
+    request = dict(dispatch=dispatch, policy=dict(policy, bypass=[]), observed=observed, acl=dict(rules=rules, l2=l2),
                    capture=dict(ingress=["lan", "docker"], mode="forced", block_853=True))
     result = subprocess.run([os.environ["MINOS_TRANSIT_LAB"]], input=json.dumps(request),
                             text=True, capture_output=True, timeout=5)
@@ -86,3 +92,81 @@ class OrderedAcl(unittest.TestCase):
             self.query(host, udp, dns.DIRECT if udp else None, port=5353)
             self.query(host, udp, dns.DIRECT, "docker", port=853)
             self.query(host, udp, None, "bypass", port=5353)
+
+    def guarded(self, host, udp, role):
+        before = len(self.tap.syns)
+        try:
+            self.query(host, udp, None, role, port=5353)
+        except OSError as exc:
+            self.assertIn(exc.errno, (errno.EHOSTUNREACH, errno.EACCES, errno.ENETUNREACH))
+            self.assertFalse(any(syn[2:4] == (host, 5353) for syn in self.tap.syns[before:]))
+
+    def start_origins(self, bindings):
+        inbound, outbound, routing = [], [], []
+        for binding, answer in zip(bindings, [31, 32, 33], strict=True):
+            tag = str(answer)
+            port = 18000 + answer
+            proc = self.s.launch("router", "python3", "-c", dns.RESPONDER, str(port), tag)
+            self.s.ready(proc, "router", port)
+            inbound.append(dict(protocol="dokodemo-door", tag=tag, port=binding["port"],
+                                listen="::", settings=dict(network="tcp,udp", followRedirect=True),
+                                streamSettings=dict(sockopt=dict(tproxy="tproxy"))))
+            outbound.append(dict(protocol="freedom", tag=tag, streamSettings=dict(
+                sockopt=dict(mark=1 << 26)), settings=dict(
+                    finalRules=[dict(action="allow")], redirect=f"127.0.0.1:{port}")))
+            routing.append(dict(type="field", inboundTag=[tag], outboundTag=tag))
+        core = self.s.xray("router", inbound, outbound, routing)
+        for binding in bindings:
+            self.s.ready(core, "router", binding["port"])
+        return core
+
+    def test_origins(self):
+        self.s.tmp = Path(self.s.stack.enter_context(tempfile.TemporaryDirectory()))
+        ssh = self.s.ssh()
+        self.s.check_ssh(ssh)
+        client = dict(origin="client", port=17991)
+        router = dict(origin="router", port=17992)
+        selected = dict(origin=dict(acl="first"), port=17993)
+        core = self.start_origins([client, router, selected])
+        self.s.ready(self.s.launch("docker", "python3", "-c", ECHO, str(PORT)), "docker", PORT)
+        nft(self.s.net, PUBLISHED)
+        rules = [rule("dns", "lan", ports=[(53, 53)], transport="udp"),
+                 rule("first", "lan", action=PROTECT), rule("later", "lan")]
+        for clients, local, kill in [(True, True, True), (False, True, True),
+                                     (True, False, False), (True, True, True)]:
+            ports = ([client, selected] if clients else []) + ([router] if local else [])
+            configure(self.s, dict(self.policy, router_vpn=local, kill_switch=kill), rules,
+                      dispatch=dict(client_vpn=clients, transparent=ports))
+            self.s.check_ssh(ssh)
+            self.s.check_ssh(self.s.ssh())
+            with self.s.connect("wan", "198.51.100.1", 18444) as published:
+                published.sendall(b"ok")
+                self.assertEqual(published.recv(2, socket.MSG_WAITALL), b"ok")
+            for host, udp in dns.CASES:
+                self.query(host, udp, dns.DIRECT if udp else dns.LOCAL)
+                if clients:
+                    self.query(host, udp, 33, port=5353)
+                    self.query(host, udp, 31, "docker", port=5353)
+                else:
+                    self.guarded(host, udp, "lan")
+                    self.guarded(host, udp, "docker")
+                self.query(host, udp, 32 if local else dns.DIRECT, "router", port=5353)
+                with self.s.socket("router", host, udp) as marked:
+                    marked.setsockopt(socket.SOL_SOCKET, socket.SO_MARK, (1 << 26) | 8)
+                    marked.connect((host, 5353))
+                    self.query(host, udp, dns.DIRECT, "router", port=5353, existing=marked)
+        # A missing selected socket must never fall back to the healthy default.
+        configure(self.s, self.policy, rules, dispatch=dict(
+            client_vpn=True, transparent=[client, dict(selected, port=17994)]))
+        for host, udp in dns.CASES:
+            self.query(host, udp, None, port=5353)
+            self.query(host, udp, 31, "docker", port=5353)
+        dns.stop(core)
+        for host, udp in dns.CASES:
+            self.query(host, udp, None, port=5353)
+            self.query(host, udp, None, "docker", port=5353)
+        configure(self.s, dict(self.policy, kill_switch=True), rules)
+        self.s.check_ssh(ssh)
+        for host, udp in dns.CASES:
+            self.query(host, udp, dns.DIRECT, "router", port=5353)
+            self.guarded(host, udp, "docker")

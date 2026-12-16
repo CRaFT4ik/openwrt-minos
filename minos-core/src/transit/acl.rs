@@ -17,6 +17,7 @@ pub struct Ordered {
 /// origin selection. No user-provided identifiers enter nft syntax.
 pub(super) struct Match<'a> {
     pub(super) predicate: String,
+    pub(super) id: &'a str,
     pub(super) action: &'a Access,
 }
 
@@ -188,6 +189,7 @@ impl<'a> Resolved<'a> {
             }
             self.rules.push(Match {
                 predicate,
+                id: &rule.id,
                 action: &rule.action,
             });
         }
@@ -211,5 +213,64 @@ pub(super) fn classify(batch: &mut String, p: &Policy, rules: &[Match]) {
         }
         // Both actions stop evaluation. Never persist an ACL in conntrack.
         batch.push_str(" return\n");
+    }
+}
+
+#[derive(Default)]
+pub(super) struct Dispatch<'a> {
+    pub client: Option<u16>,
+    pub router: Option<u16>,
+    pub selected: std::collections::BTreeMap<&'a str, u16>,
+}
+
+impl<'a> Dispatch<'a> {
+    pub fn bind(
+        p: &Policy,
+        ordered: &Ordered,
+        clients: bool,
+        bindings: &'a [crate::xray::Transparent],
+    ) -> Result<Self, Error> {
+        use crate::xray::Origin;
+        if p.transparent_port.is_some()
+            || ordered.rules.len() > 1024
+            || bindings.len() > ordered.rules.len() + 2
+        {
+            return Err(Error::Listener);
+        }
+        let mut plan = Self::default();
+        let mut ports = BTreeSet::new();
+        for b in bindings {
+            if b.port == 0 || !ports.insert(b.port) {
+                return Err(Error::Listener);
+            }
+            let previous = match &b.origin {
+                Origin::Client => plan.client.replace(b.port),
+                Origin::Router => plan.router.replace(b.port),
+                Origin::Acl(id) => plan.selected.insert(id, b.port),
+            };
+            if previous.is_some() {
+                return Err(Error::Listener);
+            }
+        }
+        let mut ids = BTreeSet::new();
+        let mut required = 0;
+        for a in ordered.rules.iter().filter(|a| a.enabled) {
+            if a.id.is_empty() || !ids.insert(&a.id) {
+                return Err(Error::Listener);
+            }
+            if clients && matches!(a.action, Access::Protect { .. }) {
+                required += 1;
+                if !plan.selected.contains_key(a.id.as_str()) {
+                    return Err(Error::Listener);
+                }
+            }
+        }
+        if plan.client.is_some() != clients
+            || plan.router.is_some() != p.router_vpn
+            || plan.selected.len() != required
+        {
+            return Err(Error::Listener);
+        }
+        Ok(plan)
     }
 }

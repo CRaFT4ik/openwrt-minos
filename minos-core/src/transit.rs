@@ -118,7 +118,7 @@ impl Policy {
         value & !self.mask()
     }
 
-    fn validate(&self) -> Result<(), Error> {
+    fn validate(&self, router_port: Option<u16>) -> Result<(), Error> {
         if self.mask().count_ones() != 3
             || ![self.intercept, self.trusted, self.socket]
                 .iter()
@@ -127,8 +127,7 @@ impl Policy {
             return Err(Error::Marks);
         }
         let mut names = BTreeSet::new();
-        if self.transparent_port == Some(0) || (self.router_vpn && self.transparent_port.is_none())
-        {
+        if self.transparent_port == Some(0) || (self.router_vpn && router_port.is_none()) {
             return Err(Error::Listener);
         }
         for name in self.bypass.iter().chain(&self.wan) {
@@ -284,7 +283,7 @@ pub struct Plan {
 }
 
 pub fn compile(p: &Policy, observed: &Inventory) -> Result<Plan, Error> {
-    compile_inner(p, observed, None, None)
+    compile_inner(p, observed, None, None, None)
 }
 
 pub fn compile_with_capture(
@@ -292,7 +291,7 @@ pub fn compile_with_capture(
     observed: &Inventory,
     capture: &dns::Capture,
 ) -> Result<Plan, Error> {
-    compile_inner(p, observed, Some(capture), None)
+    compile_inner(p, observed, Some(capture), None, None)
 }
 
 /// Guard preparation or a single default listener with bypass-only ACLs.
@@ -303,7 +302,22 @@ pub fn compile_with_acl(
     capture: Option<&dns::Capture>,
     ordered: &acl::Ordered,
 ) -> Result<Plan, Error> {
-    compile_inner(p, observed, capture, Some(ordered))
+    compile_inner(p, observed, capture, Some(ordered), None)
+}
+
+/// Bind exactly the active origins to controller-approved listeners. Before
+/// changing bindings, guard transit and retire old engine sockets. TPROXY
+/// can otherwise select established sockets ahead of the requested listener.
+pub fn compile_with_dispatch(
+    p: &Policy,
+    observed: &Inventory,
+    capture: Option<&dns::Capture>,
+    ordered: &acl::Ordered,
+    client_vpn: bool,
+    transparent: &[crate::xray::Transparent],
+) -> Result<Plan, Error> {
+    let dispatch = acl::Dispatch::bind(p, ordered, client_vpn, transparent)?;
+    compile_inner(p, observed, capture, Some(ordered), Some(dispatch))
 }
 
 fn compile_inner(
@@ -311,8 +325,14 @@ fn compile_inner(
     observed: &Inventory,
     capture: Option<&dns::Capture>,
     ordered: Option<&acl::Ordered>,
+    dispatch: Option<acl::Dispatch>,
 ) -> Result<Plan, Error> {
-    p.validate()?;
+    let dispatch = dispatch.unwrap_or(acl::Dispatch {
+        client: p.transparent_port,
+        router: p.transparent_port,
+        ..Default::default()
+    });
+    p.validate(dispatch.router)?;
     let rules = match ordered {
         Some(a) => a.normalize(p)?,
         None => vec![],
@@ -362,7 +382,7 @@ fn compile_inner(
     if !existing.is_empty() {
         return Err(Error::Ownership);
     }
-    let nft_batch = batch(p, &observed.nft, capture, &rules);
+    let nft_batch = batch(p, &observed.nft, capture, &rules, &dispatch);
     if ordered.is_some() && nft_batch.len() > 1024 * 1024 {
         return Err(Error::Acl);
     }
@@ -440,7 +460,13 @@ fn commands(p: &Policy) -> Vec<Vec<String>> {
     out
 }
 
-fn batch(p: &Policy, state: &Nft, capture: Option<&dns::Capture>, rules: &[acl::Match]) -> String {
+fn batch(
+    p: &Policy,
+    state: &Nft,
+    capture: Option<&dns::Capture>,
+    rules: &[acl::Match],
+    dispatch: &acl::Dispatch,
+) -> String {
     let mut s = String::new();
     if matches!(state, Nft::Owned | Nft::OwnedGuarded) {
         s.push_str("delete table inet minos\n");
@@ -517,8 +543,8 @@ fn batch(p: &Policy, state: &Nft, capture: Option<&dns::Capture>, rules: &[acl::
     if let Some(c) = capture {
         c.render(&mut s, p);
     }
-    if let Some(port) = p.transparent_port {
-        transparent(&mut s, p, port);
+    if dispatch.client.is_some() || dispatch.router.is_some() {
+        transparent(&mut s, p, rules, dispatch);
     }
     if !p.kill_switch {
         return s;
@@ -540,21 +566,33 @@ fn batch(p: &Policy, state: &Nft, capture: Option<&dns::Capture>, rules: &[acl::
     s
 }
 
-fn transparent(s: &mut String, p: &Policy, port: u16) {
+fn transparent(s: &mut String, p: &Policy, rules: &[acl::Match], dispatch: &acl::Dispatch) {
     use std::fmt::Write;
     let mark = p.intercept;
-    writeln!(s, "add chain inet minos deliver").unwrap();
-    // A failed tproxy expression skips the rest of the rule.
-    writeln!(
-        s,
-        "add rule inet minos deliver meta l4proto {{ tcp, udp }} tproxy to :{port} meta mark set meta mark | {mark:#x} accept"
-    ).unwrap();
-    writeln!(s, "add rule inet minos deliver drop").unwrap();
-    writeln!(
-        s,
-        "add rule inet minos pre iifname \"lo\" meta mark & {mark:#x} != 0 jump deliver"
-    )
-    .unwrap();
+    for port in dispatch
+        .client
+        .into_iter()
+        .chain(dispatch.router)
+        .chain(dispatch.selected.values().copied())
+        .collect::<BTreeSet<_>>()
+    {
+        writeln!(s, "add chain inet minos deliver_{port}").unwrap();
+        // A failed tproxy expression skips the rest of the rule.
+        writeln!(
+            s,
+            "add rule inet minos deliver_{port} meta l4proto {{ tcp, udp }} \
+             tproxy to :{port} meta mark set meta mark | {mark:#x} accept"
+        )
+        .unwrap();
+        writeln!(s, "add rule inet minos deliver_{port} drop").unwrap();
+    }
+    if let Some(port) = dispatch.router {
+        writeln!(
+            s,
+            "add rule inet minos pre iifname \"lo\" meta mark & {mark:#x} != 0 jump deliver_{port}"
+        )
+        .unwrap();
+    }
     writeln!(s, "add rule inet minos pre iifname \"lo\" return").unwrap();
     writeln!(
         s,
@@ -618,8 +656,15 @@ fn transparent(s: &mut String, p: &Policy, port: u16) {
             )
             .unwrap();
             writeln!(s, "{tcp_udp} ct direction original ct mark & {mark:#x} != 0 meta mark set meta mark | {mark:#x}").unwrap();
-        } else {
-            writeln!(s, "{tcp_udp} jump deliver").unwrap();
+        } else if let Some(port) = dispatch.client {
+            // Bypass already returned via the trusted mark. Replay exactly
+            // the same ordered predicates for protected clients after DNS.
+            for entry in rules {
+                if let Some(selected) = dispatch.selected.get(entry.id) {
+                    writeln!(s, "{rule} {} goto deliver_{selected}", entry.predicate).unwrap();
+                }
+            }
+            writeln!(s, "{tcp_udp} jump deliver_{port}").unwrap();
         }
     }
 }
