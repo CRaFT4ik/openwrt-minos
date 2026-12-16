@@ -15,5 +15,5 @@
 
 **Files:** minos-core/src/{transaction,service,xray}, minos-cli, docs/luci.md.
 
-- [ ] Verify missing authority and foreign interference prohibit retry; handle runtime loss without waiting for a poll. Test normal restart, rate limiting, service stop, pending requests and stale confirmations.
-- [ ] Verify a guest after Xray child death and remote outage. Keep prior successful dual-stack guard and direct access guarantees. Confirm actual fresh traffic after recovery. Independent QA and review before merge.
+- [x] Verify missing authority and foreign interference prohibit retry; handle runtime loss without waiting for a poll. Test normal restart, rate limiting, service stop, pending requests and stale confirmations.
+- [x] Verify a guest after Xray child death and remote outage. Keep prior successful dual-stack guard and direct access guarantees. Confirm actual fresh traffic after recovery. Independent QA and review before merge.

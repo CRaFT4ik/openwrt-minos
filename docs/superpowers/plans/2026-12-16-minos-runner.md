@@ -16,5 +16,5 @@
 
 **Files:** minos-core/src/{service,schedule,subscription,download,transaction}, minos-cli, openwrt, luci-app-minos, lab, docs/luci.md.
 
-- [ ] Verify autonomous schedule and actual verified HTTPS in isolated ARM, expose safe result and next occurrence, last-attempt state surviving restart. Refuse unauthorized claims, stale results and duplicate work.
-- [ ] Add LuCI observability without secret or unbounded projection. Do not silently auto-accept changed identity or advance a reported effective revision on a check. Run scoped tests, independent QA and review.
+- [x] Verify autonomous schedule and actual verified HTTPS in isolated ARM, expose safe result and next occurrence, last-attempt state surviving restart. Refuse unauthorized claims, stale results and duplicate work.
+- [x] Add LuCI observability without secret or unbounded projection. Do not silently auto-accept changed identity or advance a reported effective revision on a check. Run scoped tests, independent QA and review.
