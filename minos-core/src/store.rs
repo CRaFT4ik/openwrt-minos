@@ -265,6 +265,20 @@ impl Store {
         self.document(self.state.current(), self.state.active_slot())
     }
 
+    /// Refresh admission must reject any pending operation and compare the
+    /// entire private source, including keys masked by ordinary serialization.
+    pub(crate) fn refresh_next(&self, source: &Document) -> Result<Option<u64>> {
+        if self.state.pending || self.state.confirmed != source.revision {
+            return Err(StoreError::Conflict);
+        }
+        source.validate().map_err(|_| StoreError::Invalid)?;
+        let current = self.load()?;
+        if encode(&current)? != encode(source)? {
+            return Err(StoreError::Conflict);
+        }
+        Ok(self.state.high.checked_add(1))
+    }
+
     pub fn stage(&mut self, mut candidate: Document, expected_revision: u64) -> Result<u64> {
         if self.poisoned {
             return Err(StoreError::Io);
@@ -384,6 +398,71 @@ mod tests {
             }
         }
         panic!("initialization did not complete");
+    }
+
+    #[test]
+    fn interrupted_refresh_keeps_the_private_confirmed_graph() {
+        use crate::{
+            model::{Route, Schedule, Subscription, Weekday},
+            subscription::Approval,
+        };
+        let body=b"vless://12345678-1234-1234-1234-123456789abc@host.invalid:443?security=reality&type=tcp&encryption=none&flow=xtls-rprx-vision&sni=front.invalid&fp=chrome&pbk=hSDwCYkwp1R0i33ctD73Wg2_Og0mOBr066SpjqqbTmo&sid=01af";
+        for cut in 1..16 {
+            let path = PathBuf::from(format!(
+                "/tmp/minos-refresh-cut-{}-{cut}",
+                std::process::id()
+            ));
+            fs::DirBuilder::new().mode(0o700).create(&path).unwrap();
+            let mut store = Store::open_for_test(&path).unwrap();
+            let mut doc = Document::default();
+            doc.subscriptions.push(Subscription {
+                id: "target".into(),
+                url: "https://private.invalid/feed".into(),
+                user_agent: None,
+                hwid: None,
+                filter_mode: 0,
+                include: vec![],
+                exclude: vec![],
+                schedule: Schedule {
+                    weekday: Weekday::Daily,
+                    hour: 0,
+                    minute: 0,
+                    check: true,
+                    automatic: true,
+                    route: Route::Direct,
+                },
+            });
+            let r = store.stage(doc, 0).unwrap();
+            store.confirm(r).unwrap();
+            let source = store.load().unwrap();
+            let pending = store.preview_refresh(&source, "target", body).unwrap();
+            CUT.set(cut);
+            let completed = catch_unwind(AssertUnwindSafe(|| {
+                pending
+                    .stage(
+                        &mut store,
+                        Approval::Automatic {
+                            source_verified: true,
+                            accepted_insecure: &[],
+                        },
+                        |_| true,
+                    )
+                    .unwrap()
+                    .unwrap();
+            }))
+            .is_ok();
+            assert_eq!(completed, CUT.get() != 0);
+            CUT.set(0);
+            drop(store);
+            let reopened = Store::open_for_test(&path).unwrap();
+            assert!(encode(&reopened.load().unwrap()).unwrap() == encode(&source).unwrap());
+            drop(reopened);
+            fs::remove_dir_all(path).unwrap();
+            if completed {
+                return;
+            }
+        }
+        panic!("refresh did not complete");
     }
 
     #[test]

@@ -3,6 +3,10 @@ use crate::model::{Subscription, Vision};
 #[derive(Debug, PartialEq, Eq)]
 pub enum Error {
     Invalid,
+    Conflict,
+    Denied,
+    Preflight,
+    Storage,
 }
 pub struct Feed {
     nodes: Vec<Vision>,
@@ -27,3 +31,7 @@ mod parse;
 pub fn parse(subscription: &Subscription, body: &[u8]) -> Result<Feed, Error> {
     parse::feed(subscription, body).ok_or(Error::Invalid)
 }
+mod refresh;
+#[cfg(target_os = "linux")]
+pub use refresh::Approval;
+pub use refresh::{preview, Changes, Refresh};
