@@ -173,6 +173,28 @@ impl Store {
         }
         Ok(())
     }
+    // The standalone guest has exactly one commissioned selection. Do not
+    // migrate a DNS operation to a pending document or another revision.
+    #[cfg(feature = "isolated-rescue")]
+    pub(crate) fn dns_record(&self) -> Result<Option<Vec<u8>>> {
+        self.check_confirmed()?;
+        if self.state.confirmed != 0 {
+            return Err(StoreError::Conflict);
+        }
+        if self.exists("dns-transfer-v1")? {
+            self.read("dns-transfer-v1", 1024 * 1024).map(Some)
+        } else {
+            Ok(None)
+        }
+    }
+    #[cfg(feature = "isolated-rescue")]
+    pub(crate) fn dns_publish(&mut self, bytes: &[u8]) -> Result<()> {
+        self.check_confirmed()?;
+        if self.state.confirmed != 0 || bytes.len() > 1024 * 1024 {
+            return Err(StoreError::Conflict);
+        }
+        self.replace("dns-transfer-v1", bytes)
+    }
     pub(crate) fn geo_root(&self) -> Result<(&Path, &File, u32)> {
         self.check_confirmed()?;
         Ok((&self.root, &self.directory, self.uid))

@@ -529,7 +529,7 @@ fn regular(path: &str, max: u64) -> Check<bool> {
     }
 }
 
-fn installed() -> Check<bool> {
+pub(super) fn installed() -> Check<bool> {
     let executable = regular("/usr/sbin/https-dns-proxy", u64::MAX)?;
     if !regular("/etc/config/dhcp", syntax::MAX_BYTES as u64)?
         || executable != regular("/etc/config/https-dns-proxy", syntax::MAX_BYTES as u64)?

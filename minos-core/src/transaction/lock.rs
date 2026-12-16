@@ -37,7 +37,7 @@ fn same(file: &File, path: &Path) -> io::Result<()> {
 }
 
 impl Writer {
-    pub(super) fn acquire() -> io::Result<Self> {
+    pub(crate) fn acquire() -> io::Result<Self> {
         for path in ["/tmp", "/tmp/run", RUNTIME] {
             if path == RUNTIME {
                 if let Err(e) = DirBuilder::new().mode(0o700).create(path) {
@@ -119,7 +119,7 @@ impl Writer {
         same(&self.file, &self.path)
     }
 
-    // Only called on the fixed nft commit command. Hold a private clone in
+    // Only for fixed trusted commit and init commands. Hold a private clone in
     // the closure until spawn completes, even if the caller drops Writer.
     pub(crate) fn inherit(&self, cmd: &mut Command) -> io::Result<()> {
         let fd = self.file.try_clone()?;

@@ -43,6 +43,18 @@ pub fn snapshot() -> Result<Snapshot, ObserveError> {
 }
 
 impl Snapshot {
+    /// A successful init invocation alone is not evidence that the services
+    /// loaded the new configuration. Require new PID/start pairs.
+    #[cfg(feature = "isolated-rescue")]
+    pub fn replaced(&self, before: &Self) -> bool {
+        self.generation.processes.iter().all(|(pid, start, ..)| {
+            !before
+                .generation
+                .processes
+                .iter()
+                .any(|(old, s, ..)| (old, s) == (pid, start))
+        })
+    }
     /// Compare complete evidence again after external checks or probes.
     pub fn unchanged(&self) -> Result<(), ObserveError> {
         if self == &snapshot()? {
@@ -147,31 +159,56 @@ struct Sources<'a> {
 }
 
 impl Sources<'_> {
-    fn open(&self, path: &str) -> Check<File> {
-        let mut active = None;
-        for root in [&self.host, &self.jail] {
-            // OpenWrt /var -> tmp on the host. ujail mounts /var/etc directly.
-            let name = if let Some(rest) = path.strip_prefix("/var/") {
-                match fs::read_link(pinned(root).join("var")) {
-                    Ok(dest) if dest.as_os_str() == "tmp" || dest.as_os_str() == "/tmp" => {
-                        format!("/tmp/{rest}")
-                    }
-                    Ok(_) => return Err(UnsafePath),
-                    Err(e) if e.raw_os_error() == Some(libc::EINVAL) => path.to_owned(),
-                    Err(e) => return Err(e.into()),
+    fn view(root: &File, path: &str) -> Check<File> {
+        // OpenWrt /var -> tmp on the host. ujail mounts /var/etc directly.
+        let name = if let Some(rest) = path.strip_prefix("/var/") {
+            match fs::read_link(pinned(root).join("var")) {
+                Ok(dest) if dest.as_os_str() == "tmp" || dest.as_os_str() == "/tmp" => {
+                    format!("/tmp/{rest}")
                 }
-            } else {
-                path.to_owned()
-            };
-            let f = descend(root, &name)?;
-            if let Some(old) = active {
-                if stamp(File::metadata(&old)?) != stamp(f.metadata()?) {
-                    return Err(Stale);
-                }
+                Ok(_) => return Err(UnsafePath),
+                Err(e) if e.raw_os_error() == Some(libc::EINVAL) => path.to_owned(),
+                Err(e) => return Err(e.into()),
             }
-            active = Some(f);
+        } else {
+            path.to_owned()
+        };
+        descend(root, &name)
+    }
+    fn open(&self, path: &str) -> Check<File> {
+        let host = Self::view(&self.host, path)?;
+        let jail = Self::view(&self.jail, path)?;
+        if stamp(host.metadata()?) != stamp(jail.metadata()?) {
+            return Err(Stale);
         }
-        active.ok_or(UnsafePath)
+        Ok(jail)
+    }
+    // A package-triggered reload may atomically replace the generated
+    // file while ujail still holds a bind mount of the unlinked inode.
+    // Never generalize this to includes, linked copies or resolv files.
+    #[cfg(feature = "isolated-rescue")]
+    fn generated_pair(&mut self, path: &str, host: File, jail: File) -> Check<String> {
+        let a = host.metadata()?;
+        let b = jail.metadata()?;
+        if stamp(host.metadata()?) == stamp(jail.metadata()?) {
+            return self.read_text(path, jail, 1);
+        }
+        if a.dev() != b.dev()
+            || a.uid() != b.uid()
+            || a.mode() != b.mode()
+            || a.mode() & 0o022 != 0
+            || a.len() != b.len()
+            || b.nlink() != 0
+            || a.nlink() != 1
+        {
+            return Err(Stale);
+        }
+        let host_text = self.read_text(path, host, 1)?;
+        let active = self.read_text(path, jail, 0)?;
+        if host_text != active {
+            return Err(Stale);
+        }
+        Ok(active)
     }
     fn record(&mut self, path: &str, id: Stamp, text: &str) -> Check<()> {
         let files = &mut self.generation.files;
@@ -185,9 +222,11 @@ impl Sources<'_> {
         Ok(())
     }
     fn text(&mut self, path: &str) -> Check<String> {
-        let f = self.open(path)?;
+        self.read_text(path, self.open(path)?, 1)
+    }
+    fn read_text(&mut self, path: &str, f: File, links: u64) -> Check<String> {
         let meta = f.metadata()?;
-        if !meta.is_file() || meta.nlink() != 1 {
+        if !meta.is_file() || meta.nlink() != links {
             return Err(UnsafePath);
         }
         let id = stamp(meta);
@@ -228,7 +267,16 @@ impl Sources<'_> {
         Ok(out)
     }
     fn configuration(&mut self, instance: &str) -> Check<Configuration> {
-        let parsed = syntax::parse(&self.text(&format!("/var/etc/dnsmasq.conf.{instance}"))?)?;
+        let path = format!("/var/etc/dnsmasq.conf.{instance}");
+        #[cfg(feature = "isolated-rescue")]
+        let contents = self.generated_pair(
+            &path,
+            Self::view(&self.host, &path)?,
+            Self::view(&self.jail, &path)?,
+        )?;
+        #[cfg(not(feature = "isolated-rescue"))]
+        let contents = self.text(&path)?;
+        let parsed = syntax::parse(&contents)?;
         let servers = match parsed.resolv_file.as_deref() {
             Some(path @ "/tmp/resolv.conf.d/resolv.conf.auto") => {
                 syntax::parse_resolv(&self.text(path)?)?
@@ -598,8 +646,51 @@ pub(super) fn snapshot_at(root: &Path) -> Check<Snapshot> {
 
 pub(super) fn stable(mut read: impl FnMut() -> Check<Snapshot>) -> Check<Snapshot> {
     let first = read()?;
-    if read()? != first {
+    let second = read()?;
+    if second != first {
+        #[cfg(all(test, feature = "isolated-rescue"))]
+        eprintln!(
+            "DNS changed files={} services={} sockets={}",
+            first.generation.files != second.generation.files,
+            first.generation.processes != second.generation.processes,
+            first.generation.listeners != second.generation.listeners
+        );
         return Err(Stale);
     }
     Ok(first)
+}
+
+#[test]
+#[cfg(feature = "isolated-rescue")]
+fn only_detached_identical_generated_dnsmasq_text_is_acceptable() {
+    let root = std::env::temp_dir().join(format!("minos-jail-{}", std::process::id()));
+    fs::create_dir(&root).unwrap();
+    let pinned_pair = |bytes: &str, detached: bool, budget: usize| {
+        fs::write(root.join("host"), "no-resolv\n").unwrap();
+        fs::write(root.join("jail"), bytes).unwrap();
+        let dir = File::open(&root).unwrap();
+        let host = descend(&dir, "/host").unwrap();
+        let jail = descend(&dir, "/jail").unwrap();
+        let keep = jail.try_clone().unwrap();
+        if detached {
+            fs::remove_file(root.join("jail")).unwrap();
+        }
+        let mut generation = Generation::default();
+        let mut sources = Sources {
+            host: dir.try_clone().unwrap(),
+            jail: dir,
+            generation: &mut generation,
+            remaining: budget,
+        };
+        sources.generated_pair("/var/etc/dnsmasq.conf.cfg01411c", host, jail)?;
+        Ok::<_, ObserveError>((generation, keep))
+    };
+    assert!(pinned_pair("no-resolv\n", false, 20).is_err());
+    assert!(pinned_pair("no-resolv\r", true, 20).is_err());
+    assert!(pinned_pair("no-resolv\n", true, 19).is_err());
+    let a = pinned_pair("no-resolv\n", true, 20).unwrap();
+    assert_eq!(a.0.files.len(), 2);
+    let b = pinned_pair("no-resolv\n", true, 20).unwrap();
+    assert!(a.0 != b.0);
+    fs::remove_dir_all(&root).unwrap();
 }
