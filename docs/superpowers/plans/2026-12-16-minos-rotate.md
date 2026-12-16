@@ -13,7 +13,7 @@
 - No silent automatic activation of removal, key rotation, random fingerprints or unverified transport. Preserve manual-review-required state. Keep dashboard revision and automatic policy accurate.
 
 ### Task 1. Guarded automatic subscription activation
-- [ ] Write failing tests for actual refresh promotion, stale and risky results, interrupted activation and no duplicate on restart.
-- [ ] Implement integration with the existing controller and durable schedule, plus public status in LuCI.
-- [ ] Exercise targeted Rust tests, UI and isolated guest with a real synthetic HTTPS response. Confirm next run, matching revision and absence of duplicate fetch after service restart.
-- [ ] Obtain independent QA and architecture and quality review before merge.
+- [x] Write failing tests for actual refresh promotion, stale and risky results, interrupted activation and no duplicate on restart.
+- [x] Implement integration with the existing controller and durable schedule, plus public status in LuCI.
+- [x] Exercise targeted Rust tests, UI and isolated guest with a real synthetic HTTPS response. Confirm next run, matching revision and absence of duplicate fetch after service restart.
+- [x] Obtain independent QA and architecture and quality review before merge.
