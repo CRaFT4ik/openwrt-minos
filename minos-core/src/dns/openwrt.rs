@@ -12,6 +12,7 @@ use std::net::SocketAddr;
 pub enum Failure {
     Uci,
     Pending,
+    SelfDependency,
     Ownership,
     Endpoint,
     Drift,
@@ -54,6 +55,7 @@ pub struct Report {
 pub(super) struct Live<'a> {
     pub instance: &'a str,
     pub primary: SocketAddr,
+    pub primary_listeners: &'a std::collections::BTreeSet<SocketAddr>,
     pub generated: &'a Config,
     pub included: &'a [Exception],
     pub proxies: &'a [ProxyProcess],
@@ -405,10 +407,21 @@ pub(super) fn assemble(bytes: &[u8], live: Live<'_>, a: Attestation) -> Check<Re
     }
     let mut active = live.generated.clone();
     active.domains.extend_from_slice(live.included);
-    let local_routes_verified = active
-        .servers
+    let mut upstreams = active.servers.iter().chain(live.resolv_servers);
+    let split = active.domains.iter().filter_map(|d| d.target.as_ref());
+    let bootstrap = endpoints
         .iter()
-        .chain(live.resolv_servers)
+        .filter(|_| running)
+        .flat_map(|e| &e.bootstrap);
+    if upstreams
+        .clone()
+        .chain(split)
+        .chain(bootstrap)
+        .any(|addr| live.primary_listeners.contains(addr))
+    {
+        return Err(Failure::SelfDependency);
+    }
+    let local_routes_verified = upstreams
         .all(|server| !server.ip().is_loopback() || (running && listeners.contains(server)));
     let inventory = Inventory {
         generation: a.generation,
@@ -584,6 +597,7 @@ impl Capture {
             Live {
                 instance: &s.instance,
                 primary: s.primary,
+                primary_listeners: &s.primary_listeners,
                 generated: &s.generated,
                 included: &s.included,
                 proxies: &s.proxies,

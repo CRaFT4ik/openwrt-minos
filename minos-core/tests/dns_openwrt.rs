@@ -44,6 +44,7 @@ fn inspect(v: Value, p: &[ProxyProcess], a: Attestation) -> Result<Report, Failu
         Live {
             instance: "cfg1",
             primary: "127.0.0.1:53".parse().unwrap(),
+            primary_listeners: &["127.0.0.1:53".parse().unwrap()].into(),
             generated: &generated,
             included: &syntax::parse_included("server=/test/").unwrap(),
             proxies: p,
@@ -209,7 +210,20 @@ fn bare_system_requires_explicit_approval() {
     let cfg = syntax::parse("resolv-file=/tmp/resolv.conf.d/resolv.conf.auto")
         .unwrap()
         .config;
-    let r=assemble(br#"{"dns":[{".name":"cfg1","resolvfile":"/tmp/resolv.conf.d/resolv.conf.auto"}],"proxy":[]}"#,Live{instance:"cfg1",primary:"127.0.0.1:53".parse().unwrap(),generated:&cfg,included:&[],proxies:&[],resolv_servers:&["192.0.2.1:53".parse().unwrap()]},verified()).unwrap();
+    let primary = "127.0.0.1:53".parse().unwrap();
+    let r = assemble(
+        br#"{"dns":[{".name":"cfg1","resolvfile":"/tmp/resolv.conf.d/resolv.conf.auto"}],"proxy":[]}"#,
+        Live {
+            instance: "cfg1",
+            primary,
+            primary_listeners: &[primary].into(),
+            generated: &cfg,
+            included: &[],
+            proxies: &[],
+            resolv_servers: &["192.0.2.1:53".parse().unwrap()],
+        },
+        verified(),
+    ).unwrap();
     let mut a = Approval {
         domains: vec![],
         system_confirmed: false,
@@ -280,4 +294,51 @@ fn empty_backup_sentinel_only_at_start_and_never_used_for_resolution() {
     assert_eq!(i.persisted.domains.len(), 2);
     v["dns"][0]["doh_backup_server"] = json!([""]);
     assert!(inspect(v, &running(), verified()).is_ok());
+}
+
+#[test]
+fn primary_bindings_cannot_be_upstream_dependencies() {
+    let processes = running();
+    let mut v = manual();
+    v["dns"][0]["noresolv"] = json!("0");
+    v["dns"][0]["server"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!("192.0.2.3"));
+    let generated = syntax::parse(
+            "resolv-file=/tmp/resolv.conf.d/resolv.conf.auto\nlocal=/lan/\nserver=127.0.0.1#5053\nserver=/acme.example/192.0.2.1\nserver=192.0.2.3",
+        ).unwrap().config;
+    let primary = "127.0.0.1:53".parse().unwrap();
+    let check = |listener: &str| {
+        assemble(
+            v.to_string().as_bytes(),
+            Live {
+                instance: "cfg1",
+                primary,
+                primary_listeners: &[primary, listener.parse().unwrap()].into(),
+                generated: &generated,
+                included: &syntax::parse_included(
+                    "server=/test/2001:db8::5\nserver=/alt/192.0.2.6#5353",
+                )
+                .unwrap(),
+                proxies: &processes,
+                resolv_servers: &["[2001:db8::4]:53".parse().unwrap()],
+            },
+            verified(),
+        )
+    };
+    for (source, listener) in [
+        ("general", "192.0.2.3:53"),
+        ("resolv", "[2001:db8::4]:53"),
+        ("generated", "192.0.2.1:53"),
+        ("included", "[2001:db8::5]:53"),
+        ("bootstrap", "[2001:db8::1]:53"),
+    ] {
+        assert_eq!(
+            check(listener).err(),
+            Some(Failure::SelfDependency),
+            "{source}"
+        );
+    }
+    assert!(check("192.0.2.6:53").unwrap().inventory.complete);
 }

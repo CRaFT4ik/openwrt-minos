@@ -288,3 +288,25 @@ fn fifo_is_pinned_for_metadata_only() {
     assert!(flags >= 0 && flags & libc::O_PATH != 0, "flags {flags:#x}");
     assert!(f.metadata().unwrap().file_type().is_fifo());
 }
+
+#[test]
+fn primary_bindings_include_lan_sockets_but_exclude_proxy() {
+    let lab = Lab::new();
+    lab.link("socket:[12]", "proc/1/fd/2");
+    lab.link("socket:[13]", "proc/1/fd/3");
+    let mut udp = fs::read_to_string(lab.0.join("proc/net/udp")).unwrap();
+    udp.push_str("2: 010200C0:0035 00000000:0000 07 0:0 0:0 0 0 0 12\n");
+    lab.put("proc/net/udp", &udp);
+    let mut tcp6 = fs::read_to_string(lab.0.join("proc/net/tcp6")).unwrap();
+    tcp6.push_str("0: B80D0120000000000000000001000000:0035 00000000000000000000000000000000:0000 0A 0:0 0:0 0 0 0 13\n");
+    lab.put("proc/net/tcp6", &tcp6);
+    assert_eq!(
+        lab.read().unwrap().primary_listeners,
+        [
+            "127.0.0.1:53".parse().unwrap(),
+            "192.0.2.1:53".parse().unwrap(),
+            "[2001:db8::1]:53".parse().unwrap(),
+        ]
+        .into()
+    );
+}

@@ -27,6 +27,8 @@ pub struct ProxyProcess {
 pub struct Snapshot {
     pub instance: String,
     pub primary: SocketAddr,
+    /// Every observed primary binding, including single-protocol listeners.
+    pub primary_listeners: BTreeSet<SocketAddr>,
     pub generated: Config,
     pub included: Vec<Exception>,
     pub proxies: Vec<ProxyProcess>,
@@ -542,6 +544,11 @@ fn collect(root: &Path) -> Check<Snapshot> {
     }
     let primary = SocketAddr::from(([127, 0, 0, 1], 53));
     verify(&rows, &dns, primary, true, &mut generation)?;
+    let primary_listeners = generation
+        .listeners
+        .iter()
+        .map(|(addr, _, _)| *addr)
+        .collect();
     let mut proxies = vec![];
     for daemon in daemons {
         let mut tcp = rows
@@ -576,6 +583,7 @@ fn collect(root: &Path) -> Check<Snapshot> {
     Ok(Snapshot {
         instance: instance(&dns.argv)?.to_owned(),
         primary,
+        primary_listeners,
         generated: config.generated,
         included: config.included,
         resolv_servers: config.servers,
