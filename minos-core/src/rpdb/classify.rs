@@ -290,7 +290,7 @@ fn safe_local_route(r: &Route) -> bool {
         (2, 3) => true,         // IPv4 broadcast
         // IPv6 subnet-router anycast has metric zero. Linux normalizes
         // userspace metric zero to 1024 even with protocol kernel, and
-        // such an anycast route can forward instead of delivering locally.
+        // the resulting lookup can select WAN instead of loopback.
         (10, 4) => matches!(
             r.dst,
             Some((std::net::IpAddr::V6(_), 128)) if r.protocol == 2 && r.metric == Some(0)

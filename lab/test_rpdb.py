@@ -73,7 +73,7 @@ class RoutingInventory(unittest.TestCase):
                         net.run("router", ["ip", family, "route", "del", *route])
                     verify("active")
         # Userspace can request type anycast and protocol kernel, yet the
-        # resulting route forwards to wan instead of delivering locally.
+        # lookup selects wan instead of loopback.
         route = ["anycast", "2001:db8:4::2", "dev", "wan", "table", "local",
                  "proto", "kernel", "metric", "0"]
         net.run("router", ["ip", "-6", "route", "add", *route])
