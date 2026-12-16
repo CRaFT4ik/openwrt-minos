@@ -650,3 +650,112 @@ for (const loss of ['hidden', 'partial', 'conflict']) {
 		assert.equal(await box(p, /риск/).count(), 0);
 	});
 }
+
+async function approveDelete(area) {
+	await area.getByText('Правила доступа',{exact:true}).click();
+	await button(area,'Удалить').click();
+	await box(area,/Подтверждаю/).check();
+}
+
+for (const writer of ['overview','access']) {
+	test('shared application invalidates late status and other consent from '+writer,async t=>{
+		const [p,area] = await accessPanel(t);
+		await p.evaluate(()=>{
+			const next = accessReply;
+			window.accessReply = (method,body) => {
+				if (method === 'review' && !body.patch.row)
+					return {result:{version:1,base_revision:body.base_revision,edit_id:'a'.repeat(32),
+						changes:body.patch,warnings:[]}};
+				if (method === 'submit')
+					return new Promise(resolve=>{window.rejectApply=()=>resolve({error:'rejected'});});
+				return next(method,body);
+			};
+		});
+		await approveDelete(area);
+		await box(view(p),'VPN для роутера').check();
+		await button(view(p),'Проверить изменения').click();
+		const overviewConfirm = button(view(p),'Подтвердить');
+		const accessConfirm = button(area,'Применить');
+		await overviewConfirm.waitFor();
+		// Pause the other submit between user consent and RPC dispatch.
+		await p.evaluate(()=>{window.pauseAccess=true;});
+		await (writer==='overview'?accessConfirm:overviewConfirm).click();
+		await p.waitForFunction(()=>window.resumeAccess);
+		await p.evaluate(()=>{
+			window.pauseAccess=false;
+			statusMode='wait';
+			window.pendingPoll=refresh();
+			window.early=pollDone;
+		});
+		await (writer==='overview'?overviewConfirm:accessConfirm).click();
+		await p.waitForFunction(()=>window.rejectApply);
+		await p.evaluate(async()=>{
+			early({result:snapshot});
+			await pendingPoll;
+			statusMode='';
+			await refresh();
+		});
+		assert.doesNotMatch(await view(p).innerText(),/Защита действует/);
+		assert.equal(await overviewConfirm.count(),0);
+		assert.equal(await accessConfirm.count(),0);
+		assert.equal(await p.evaluate(()=>calls.filter(c=>c.method==='status').length),2);
+		await p.evaluate(()=>rejectApply());
+		await poll(p);
+		await view(p).getByText(/Защита действует/).first().waitFor();
+		await p.evaluate(()=>{
+			resumeAccess();
+			return new Promise(resolve=>requestAnimationFrame(resolve));
+		});
+		assert.equal(await overviewConfirm.count()+await accessConfirm.count(),0);
+		assert.equal(await p.evaluate(()=>calls.filter(c=>c.method==='submit').length),1);
+	});
+}
+
+test('explicit rejection then skipped revision requires matching status',async t=>{
+	const [p,area]=await accessPanel(t);
+	await p.evaluate(()=>{
+		const next=accessReply;
+		let rejected=false;
+		window.accessReply=(method,body)=>{
+			if (method!=='submit') return next(method,body);
+			if (!rejected) {rejected=true; return {error:'rejected'};}
+			return {result:{revision:String(BigInt(snapshot.revision)+2n)}};
+		};
+	});
+	await approveDelete(area);
+	await button(area,'Применить').click();
+	await area.getByText(/отклонено/).waitFor();
+	assert.doesNotMatch(await area.innerText(),/неизвестен/);
+	await approveDelete(area);
+	await button(area,'Применить').click();
+	await poll(p);
+	assert.doesNotMatch(await area.innerText(),/Настройки применены/);
+	await p.evaluate(()=>{
+		snapshot.revision=String(BigInt(snapshot.revision)+2n);
+		data.acls=[];
+	});
+	await poll(p);
+	await area.getByText('Настройки применены.').waitFor();
+	assert.equal(await p.evaluate(()=>calls.filter(c=>c.method==='submit').length),2);
+});
+
+
+for (const reply of ['09007199254740994','18446744073709551616','9007199254740995']) {
+	test('access-panel cannot confirm malformed or mismatched revision '+reply,async t=>{
+		const [p,area]=await accessPanel(t);
+		await approveDelete(area);
+		await p.evaluate(reply=>{
+			const next=accessReply;
+			window.accessReply=(method,body)=>{
+				if (method!=='submit') return next(method,body);
+				snapshot.revision='9007199254740994';
+				return {result:{revision:reply}};
+			};
+		},reply);
+		await button(area,'Применить').click();
+		await area.getByText(/Результат неизвестен/).waitFor();
+		await poll(p);
+		assert.doesNotMatch(await area.innerText(),/Настройки применены/);
+		assert.equal(await p.evaluate(()=>calls.filter(c=>c.method==='submit').length),1);
+	});
+}
