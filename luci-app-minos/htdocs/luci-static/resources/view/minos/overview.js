@@ -107,6 +107,7 @@ function sitePanel() {
 		['dynamic','Minos пока не может подтвердить маршрут при смене адреса.'],
 		['dsa','Не удалось подтвердить привязку портов коммутатора DSA.'],
 		['bridge','Проверьте состав портов моста.'],
+		['mac_visibility','Minos не подтвердил видимость MAC-адреса клиента. Проверьте условия по MAC в правилах доступа и маршрутизации.'],
 		['docker','Сверьте исключения Docker с подключёнными сетями контейнеров.'],
 		['offload','Отключите ускорение потоков в настройках межсетевого экрана перед переключением.'],
 		['controls','Параметры сетевого стека несовместимы с выбранной маршрутизацией.'],
@@ -137,7 +138,7 @@ function sitePanel() {
 	return observation(node,message,list,site,(r,clear)=>{
 		const d = r.docker;
 		if (!['unsupported','observed','unavailable'].includes(r.state) || !Array.isArray(r.blockers) ||
-			r.blockers.length>issues.size || r.blockers.some(key=>!issues.has(key)) ||
+			r.blockers.length>issues.size || new Set(r.blockers).size!==r.blockers.length || r.blockers.some(key=>!issues.has(key)) ||
 			!acceleration.has(r.offload) || !count(d.bridges,1024) ||
 			!count(d.selectors,65536) || !count(d.matched,d.selectors) ||
 			(r.state==='unsupported' && !r.blockers.length) ||
@@ -173,8 +174,10 @@ function observation(node,message,list,method,render) {
 			const r = await request(method);
 			if (token !== epoch) return;
 			if (r.revision !== revision) throw 'stale';
+
 			if (r.state === 'checking') return clear('Проверяем настройки…');
 			render(r,clear);
+
 		}
 		catch (_) { if (token===epoch) clear('Нет актуальных данных. Повторим автоматически.'); }
 		finally { if (token===epoch) pending = false; }

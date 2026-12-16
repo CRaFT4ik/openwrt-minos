@@ -177,3 +177,35 @@ fn named_docker_exclusion_requires_veth_membership_and_never_grants_ownership() 
     inv.links.get_mut(&6).unwrap().master = Some(2);
     assert_eq!(assess(&input, &inv, &net, Offload::Clear).docker.matched, 0);
 }
+
+#[test]
+fn ordinary_lan_mac_exclusion_needs_visibility_evidence() {
+    let (inv, dump, dev) = fixture();
+    let net = Net::read(dump.to_string().as_bytes(), dev.to_string().as_bytes()).unwrap();
+    let mut doc = Document::default();
+    doc.acls.push(serde_json::from_value(json!({"id":"mac","enabled":true,"selector":{"sources":[],"bridge":null,"ports":[],"transport":"both"},"action":"bypass"})).unwrap());
+    doc.acls[0].selector.sources = vec![Source::Mac("02:00:00:00:00:01".into())];
+    let report = |d: &Document| assess(&Input::from(d), &inv, &net, Offload::Clear);
+    let blocked = report(&doc);
+    assert_eq!(blocked.state, State::Unsupported);
+    assert!(blocked.blockers.contains(&Blocker::MacVisibility));
+    assert_eq!(blocked.docker.selectors, 0);
+    doc.acls[0].enabled = false;
+    assert_eq!(report(&doc).state, State::Observed);
+}
+
+#[test]
+fn kernel_and_device_types_must_agree_for_ports_and_both_roles() {
+    let (inv, dump, devices) = fixture();
+    for name in ["port-private", "wan-private", "bridge-private"] {
+        for (field, kind) in [("devtype", "dsa"), ("devtype", "unknown"), ("type", "bad")] {
+            let mut dev = devices.clone();
+            dev[name][field] = json!(kind);
+            let result = report(&inv, &dump, &dev);
+            assert_eq!(result.state, State::Unsupported);
+            if kind == "dsa" {
+                assert!(result.blockers.contains(&Blocker::Dsa));
+            }
+        }
+    }
+}

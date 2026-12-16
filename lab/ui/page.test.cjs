@@ -208,6 +208,9 @@ test('site preflight explains conflicts on demand without granting activation',a
 	await section.locator('summary').click({timeout:1500});
 	await section.getByText(/Отключите ускорение/).waitFor({timeout:1500});
 	assert.match(await section.innerText(),/1 из 2/);
+	await p.evaluate(()=>{report.blockers=['mac_visibility'];});
+	await poll(p);
+	assert.match(await section.innerText(),/видимость MAC-адреса клиента/);
 	assert.ok(await section.evaluate(s=>s.scrollWidth<=s.clientWidth+1));
 	await p.evaluate(()=>Object.assign(report,{state:'checking',blockers:[]}));
 	await poll(p);
@@ -222,7 +225,8 @@ test('site preflight rejects stale and untrusted reports',async t=>{
 	const [p,section]=await sitePanel(t);
 	await section.locator('summary').click({timeout:1500});
 	await section.getByText(/Отключите ускорение/).waitFor({timeout:1500});
-	for(const patch of [{revision:'99'},{blockers:['private-url']},{docker:{bridges:0,selectors:1,matched:4}}]){
+	for(const patch of [{revision:'99'},{blockers:['private-url']},{blockers:['wan','wan']},
+		{blockers:Array(15).fill('wan')},{docker:{bridges:0,selectors:1,matched:4}}]){
 		await p.evaluate(patch=>window.siteReply=()=>({result:{...report,...patch}}),patch);
 		await poll(p);
 		assert.match(await section.innerText(),/Нет актуальных данных/);
