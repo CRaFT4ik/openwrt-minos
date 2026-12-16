@@ -78,7 +78,7 @@ impl From<std::io::Error> for Error {
     }
 }
 
-fn now() -> Result<Duration, Error> {
+pub(crate) fn now() -> Result<Duration, Error> {
     let mut t = libc::timespec {
         tv_sec: 0,
         tv_nsec: 0,
@@ -192,6 +192,10 @@ pub trait Runtime: Send + 'static {
         false
     }
     fn maintain(&mut self, _: Recovery<'_>) {}
+    /// Issued only after a fresh positive observation of the exact document.
+    fn feed_checks(&self) -> Option<runner::Checks> {
+        None
+    }
     fn observe(&mut self, _confirmed: &Document) -> Option<Observation> {
         None
     }
@@ -253,6 +257,8 @@ struct Entry {
     source: [u8; 32],
 }
 struct Controller {
+    // Drop and join the cancellable worker before surrendering either owner.
+    runner: runner::Runner,
     store: Store,
     runtime: Box<dyn Runtime>,
     edits: HashMap<Scope, Entry>,
@@ -260,7 +266,6 @@ struct Controller {
     last_verified: Duration,
     uncertain: bool,
     history: events::Journal,
-    runner: runner::Runner,
 }
 pub(crate) fn source(doc: &Document) -> Result<[u8; 32], Error> {
     Ok(Sha256::digest(crate::private::encode(doc).map_err(|_| Error::Unavailable)?).into())
@@ -355,6 +360,7 @@ impl Controller {
         }
         if matches!(result, Err(Uncertain)) {
             self.uncertain = true;
+            self.runner.pause();
             self.runtime.quarantine();
             self.edits.clear()
         }
@@ -468,6 +474,12 @@ impl Controller {
                 if runtime.is_some() {
                     self.last_verified = end;
                 }
+                let grant = runtime
+                    .filter(|_| {
+                        d.kill_switch && (!d.subscriptions.is_empty() || self.runner.tracking())
+                    })
+                    .and_then(|_| self.runtime.feed_checks());
+                self.runner.observe(&mut self.store, &d, grant);
                 Ok(Reply::Status {
                     revision: d.revision.to_string(),
                     policy: Policy {
@@ -527,6 +539,7 @@ impl Controller {
                 }
                 let digest = source(&candidate)?;
                 let deadline = edit.expires.min(end);
+                self.runner.pause();
                 let revision = self
                     .store
                     .stage_reviewed(candidate, d.revision, || now().is_ok_and(|t| t < deadline))

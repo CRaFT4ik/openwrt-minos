@@ -50,6 +50,14 @@ fn hash(domain: &[u8], value: &impl serde::Serialize) -> Result<Key, Error> {
 }
 
 impl<'a> Jobs<'a> {
+    /// Further restrict this poll to the commissioned check-only feeds.
+    /// No new route or update component can be granted here.
+    pub(crate) fn restrict_feeds(&mut self, eligible: impl Fn(usize) -> bool) {
+        for job in self.rows.values_mut() {
+            job.blocked |= !matches!(job.target, Target::Subscription(i) if eligible(i));
+        }
+    }
+
     pub fn new(source: &'a Document) -> Result<Self, Error> {
         source.validate().map_err(|_| Error::Document)?;
         let private = crate::private::value(source).map_err(|_| Error::Document)?;

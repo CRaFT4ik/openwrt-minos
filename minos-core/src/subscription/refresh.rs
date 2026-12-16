@@ -123,7 +123,7 @@ fn update(old: &mut Vision, new: Vision, changes: &mut Changes) {
 pub fn preview<'a>(source: &'a Document, id: &str, body: &[u8]) -> Result<Refresh<'a>, Error> {
     reconcile(source, id, body, source.revision.checked_add(1))
 }
-fn reconcile<'a>(
+pub(super) fn reconcile<'a>(
     source: &'a Document,
     id: &str,
     body: &[u8],

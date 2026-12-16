@@ -41,6 +41,9 @@ fn supported(d: &Document) -> bool {
         revision: d.revision,
         kill_switch: d.kill_switch,
         router_vpn: d.router_vpn,
+        // A feed is inert configuration. No runtime use without a separate
+        // scoped grant and a scheduler permit.
+        subscriptions: d.subscriptions.clone(),
         ..Default::default()
     };
     for extra in &d.listeners[1..] {
@@ -100,6 +103,7 @@ impl Exclusion for Lease {
     }
 }
 struct Guest {
+    feed: Option<feed::Grant>,
     lease: Lease,
     bridge: u32,
     ports: [u32; 2],
@@ -123,6 +127,7 @@ impl Guest {
             .map(|(i, _)| *i)
             .ok_or_else(invalid)?;
         let guest = Self {
+            feed: feed::Grant::read().ok(),
             lease: Lease {
                 peer: peer::Grant::acquire()?,
                 commission,
@@ -233,6 +238,13 @@ fn supervisor() -> Result<Supervisor> {
     Ok(verified(Supervisor::new(ENGINE.into(), ASSETS.into(), None))?.parent_bound())
 }
 impl Environment for Guest {
+    fn feed_checks(
+        &self,
+        policy: &transit::Policy,
+        generation: u64,
+    ) -> Option<crate::service::runner::Checks> {
+        self.checks(policy, generation).ok()
+    }
     fn allow_recovery(&self) -> bool {
         true
     }
@@ -520,4 +532,21 @@ mod tests {
         assert!(!localhost(&packet[..packet.len() - 1], &q));
     }
 }
+#[test]
+fn explicit_feed_subset() {
+    let mut doc = Document::default();
+    doc.subscriptions.push(crate::model::Subscription{
+        id:"test".into(),url:"https://209.0.0.4:9443/feed".into(),hwid:None,user_agent:None,filter_mode:0,include:vec![],exclude:vec![],
+        schedule:serde_json::from_str(r#"{"check":true,"automatic":false,"weekday":"daily","hour":3,"minute":42,"route":"direct"}"#).unwrap()
+    });
+    assert!(supported(&doc));
+    let feed = &mut doc.subscriptions[0];
+    assert!(feed::eligible(feed));
+    feed.hwid = Some("private".into());
+    assert!(!feed::eligible(feed));
+    feed.hwid = None;
+    feed.url = "https://209.0.0.4:9443/other".into();
+    assert!(!feed::eligible(feed));
+}
+mod feed;
 mod peer;

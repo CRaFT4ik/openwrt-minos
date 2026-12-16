@@ -65,6 +65,8 @@ pub struct Request<'a> {
     pub(super) initial: Endpoint,
     allowed: Vec<Origin>,
     headers: String,
+    #[cfg(all(target_os = "linux", feature = "isolated-rescue"))]
+    pub(crate) no_redirects: bool,
     #[cfg(target_os = "linux")]
     geo: Option<Geo>,
 }
@@ -281,6 +283,8 @@ impl<'a> Request<'a> {
             initial,
             allowed,
             headers,
+            #[cfg(all(target_os = "linux", feature = "isolated-rescue"))]
+            no_redirects: false,
             #[cfg(target_os = "linux")]
             geo: None,
         };
@@ -312,6 +316,10 @@ impl<'a> Request<'a> {
         Ok(())
     }
     pub(super) fn follow(&self, history: &mut Vec<Endpoint>, location: &str) -> Result<(), Error> {
+        #[cfg(all(target_os = "linux", feature = "isolated-rescue"))]
+        if self.no_redirects {
+            return Err(Error::Redirect);
+        }
         if history.len() > 5 {
             return Err(Error::Redirect);
         }

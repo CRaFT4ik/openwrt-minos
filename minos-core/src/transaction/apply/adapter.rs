@@ -37,6 +37,9 @@ pub(super) struct Plan {
 /// Keep the plan stable during a transition. A guard-only plan can only
 /// authorize the guarded/fallback dataplane, never assert engine success.
 pub(super) trait Environment: Safety + Send + 'static {
+    fn feed_checks(&self, _: &transit::Policy, _: u64) -> Option<crate::service::runner::Checks> {
+        None
+    }
     fn allow_recovery(&self) -> bool {
         false
     }
@@ -372,6 +375,14 @@ impl<S: Environment> Runtime for Adapter<S> {
     }
     fn supports(&self, confirmed: &Document, candidate: &Document) -> bool {
         self.safety.plan(candidate).is_ok() && self.safety.preflight(confirmed, candidate).is_ok()
+    }
+    fn feed_checks(&self) -> Option<crate::service::runner::Checks> {
+        let ticket = self.active?;
+        let generation = self.machine.log.state().get(Incumbent).ok()?;
+        if ticket.generation != generation.id || self.pending.is_some() {
+            return None;
+        }
+        self.safety.feed_checks(&generation.policy, generation.id)
     }
     fn recovery_pending(&self) -> bool {
         self.retry.waiting.is_some()

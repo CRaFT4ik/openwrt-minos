@@ -50,6 +50,10 @@ impl Artifact<'_> {
     pub(crate) fn geo_document(&self) -> &crate::model::Document {
         self.request.source
     }
+    #[cfg(feature = "isolated-rescue")]
+    pub(crate) fn feed_outcome(&self, index: usize, next: Option<u64>) -> crate::schedule::Outcome {
+        crate::subscription::compare(self.request.source, index, &self.body, next)
+    }
     pub(crate) fn geo_bytes(&self) -> &[u8] {
         &self.body
     }
@@ -95,7 +99,7 @@ impl Client {
     pub fn test_roots(pem: &[u8]) -> Result<Self, Error> {
         Self::roots(pem)
     }
-    fn roots(pem: &[u8]) -> Result<Self, Error> {
+    pub(crate) fn roots(pem: &[u8]) -> Result<Self, Error> {
         if pem.len() > MAX_ROOTS {
             return Err(Error::Trust);
         }

@@ -17,6 +17,9 @@ pub struct Tick {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Outcome {
     Success,
+    Changes,
+    NoChange,
+    Conflict,
     Transient,
     Permanent,
 }
@@ -33,6 +36,9 @@ pub enum Phase {
     Checking,
     Activating,
     Succeeded,
+    Changes,
+    NoChange,
+    Conflict,
     Backoff,
     Exhausted,
     Failed,
@@ -438,6 +444,9 @@ impl Scheduler {
         }
         let (phase, retry_at) = match outcome {
             Outcome::Success => (Phase::Succeeded, None),
+            Outcome::Changes => (Phase::Changes, None),
+            Outcome::NoChange => (Phase::NoChange, None),
+            Outcome::Conflict => (Phase::Conflict, None),
             Outcome::Permanent => (Phase::Failed, None),
             Outcome::Transient if row.attempts >= 3 => (Phase::Exhausted, None),
             Outcome::Transient => (

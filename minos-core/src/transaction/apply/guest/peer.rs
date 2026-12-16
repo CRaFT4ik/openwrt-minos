@@ -153,8 +153,8 @@ fn pins(ca: &[u8], curl: &[u8]) -> String {
         Sha256::digest(curl)
     )
 }
-type Stamp = (u64, u64, u64, i64, i64);
-fn stamp(path: &str, mode: u32, max: u64) -> Result<Stamp> {
+pub(super) type Stamp = (u64, u64, u64, i64, i64);
+pub(super) fn stamp(path: &str, mode: u32, max: u64) -> Result<Stamp> {
     let m = trusted(path, path == EMPTY)?;
     require(m.mode() & 0o777 == mode && m.len() <= max)?;
     Ok((m.dev(), m.ino(), m.len(), m.ctime(), m.ctime_nsec()))
