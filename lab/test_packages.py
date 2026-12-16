@@ -17,6 +17,25 @@ def run(*args, fail=False):
     return p.stdout
 
 
+class UpgradeFiles(unittest.TestCase):
+    def test_native_keep_list_is_packaged_without_admin_config(self):
+        import runpy
+        manifest = runpy.run_path(str(ROOT / "openwrt/build.py"))["manifest"]
+        bins = dict.fromkeys(["minosd", "minos-cli", "minos-rpcd"], Path("unused"))
+        packages = manifest(bins, "0.1.0-r1")
+        for name, _, _, files in packages:
+            paths = {dest: (path, mode) for path, dest, mode in files}
+            self.assertNotIn("etc/sysupgrade.conf", paths)
+            keep = "lib/upgrade/keep.d/minos"
+            if name == "minos-core":
+                self.assertIn(keep, paths)
+                source, mode = paths[keep]
+                self.assertEqual(mode, 0o644)
+                self.assertEqual(source.read_bytes(), b"/etc/config/minos\n/etc/minos/\n")
+            else:
+                self.assertNotIn(keep, paths)
+
+
 @unittest.skipUnless(APK, "set APK to the OpenWrt ImageBuilder apk executable and configure musl cross compilation")
 class Feed(unittest.TestCase):
     def test_signed_upgrade(self):
@@ -61,6 +80,8 @@ class Feed(unittest.TestCase):
             run(*db, "--initdb", "--repository", home / "one/packages.adb",
                 "add", providers, "minos-cli", "luci-app-minos")
             cfg = root / "etc/config/minos"
+            keep = root / "lib/upgrade/keep.d/minos"
+            self.assertEqual(keep.read_text().splitlines(), ["/etc/config/minos", "/etc/minos/"])
             self.assertEqual(cfg.stat().st_mode & 0o777, 0o600)
             self.assertIn("enabled '0'", cfg.read_text())
             self.assertFalse((root / "etc/rc.d/S95minos").exists())
@@ -78,6 +99,7 @@ class Feed(unittest.TestCase):
             run(*db, "add", *sorted((home / "two").glob("*.apk")))
             self.assertIn("enabled '1'", cfg.read_text())
             self.assertEqual(state.read_bytes(), b"persist")
+            self.assertEqual(keep.read_bytes(), (ROOT / "openwrt/lib/upgrade/keep.d/minos").read_bytes())
             self.assertIn("minos-core-0.1.0-r2", run(*apk, "--root", root, "list", "--installed"))
 
 
