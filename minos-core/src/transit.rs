@@ -127,6 +127,8 @@ pub enum Family {
 #[serde(deny_unknown_fields)]
 pub struct Rule {
     pub priority: u32,
+    /// Explicit null denotes a known tableless action. Missing data is unsafe.
+    #[serde(deserialize_with = "Option::deserialize")]
     pub table: Option<u32>,
     pub mask: u32,
 }

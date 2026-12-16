@@ -12,6 +12,23 @@ fn incomplete_inventory_rejected() {
 }
 
 #[test]
+fn explicit_table_required_in_both_families() {
+    use serde_json::json;
+    let empty = json!({"tables":[],"rules":[],"reserved_bits":0});
+    for family in ["v4", "v6"] {
+        let mut observed = json!({"v4":empty,"v6":empty,"owned":[],"nft":"absent"});
+        observed[family]["rules"] = json!([{"priority":500,"mask":0}]);
+        assert!(
+            serde_json::from_value::<Inventory>(observed.clone()).is_err(),
+            "{family}"
+        );
+        observed[family]["rules"][0]["table"] = json!(null);
+        let inventory = serde_json::from_value::<Inventory>(observed).unwrap();
+        assert!(compile(&Policy::default(), &inventory).is_ok());
+    }
+}
+
+#[test]
 fn reject_ambiguous_routes() {
     for (network, prefix) in [
         ("0.0.0.0", 0),

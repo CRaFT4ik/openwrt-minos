@@ -2,7 +2,9 @@ import json
 import os
 import secrets
 import subprocess
+import time
 import unittest
+from threading import Event
 from concurrent.futures import ThreadPoolExecutor
 
 from lab.net import Topology
@@ -46,6 +48,25 @@ def apply(net, compiled):
 
 
 class DriverTests(unittest.TestCase):
+    def test_rule_table_presence(self):
+        for family in ["v4", "v6"]:
+            for fields, valid in [({}, False), ({"table": None}, True),
+                                  ({"table": 21001}, False), ({"table": 21002}, False)]:
+                with self.subTest(family=family, fields=fields):
+                    observed = {key: dict(reserved_bits=0, tables=[], rules=[])
+                                for key in ["v4", "v6"]}
+                    observed.update(owned=[], nft="absent")
+                    observed[family]["rules"].append(dict(priority=500, mask=0, **fields))
+                    result = subprocess.run([os.environ["MINOS_TRANSIT_LAB"]],
+                                            input=json.dumps(dict(policy={}, observed=observed)),
+                                            text=True, capture_output=True, timeout=5)
+                    if valid:
+                        self.assertEqual(result.returncode, 0)
+                        self.assertIn("rpdb", json.loads(result.stdout))
+                    else:
+                        self.assertNotEqual(result.returncode, 0)
+                        self.assertEqual(result.stdout, "")
+
     def test_bad_request_no_plan(self):
         for policy in [{"bypass": ["bad*"]}, {"trusted": 1 << 24}]:
             empty = {"reserved_bits": 0, "tables": [], "rules": []}
@@ -84,9 +105,7 @@ class GuardTests(unittest.TestCase):
     def tearDown(self):
         self.assertEqual(self.original, self.sentinels())
 
-    def blocked(self, role):
-        before = len(self.capture.syns)
-        token = secrets.token_hex(16)
+    def send_probes(self, role, token):
         self.net.run(role, ["python3", "-c", """
 import socket, sys
 for family, addr in [(socket.AF_INET, "198.51.100.2"),
@@ -98,6 +117,11 @@ for family, addr in [(socket.AF_INET, "198.51.100.2"),
             sender.settimeout(.025)
             sender.connect_ex((addr, port))
 """, token])
+
+    def blocked(self, role):
+        before = len(self.capture.syns)
+        token = secrets.token_hex(16)
+        self.send_probes(role, token)
         self.assertEqual(self.capture.count(token.encode()), 0)
         self.assertEqual(len(self.capture.syns), before)
         self.capture.verify_controls("router")
@@ -149,6 +173,60 @@ for family, addr in [(socket.AF_INET, "198.51.100.2"),
                 run("addr", "add", "192.0.2.5/30", "dev", "docker")
                 run("-6", "addr", "add", "2001:db8:2::1/64", "dev", "docker")
 
+    def replace_and_witness(self, timeout=2):
+        # Each transaction starts fresh counters. Both families must reach
+        # this exact generation before the following replacement is allowed.
+        nft(self.net, """delete table inet fw4
+table inet fw4 {
+ chain witness { type filter hook prerouting priority -110;
+  iifname lan ip daddr 198.51.100.2 udp dport 443 counter
+  iifname lan ip6 daddr 2001:db8:4::2 udp dport 443 counter
+ }
+}
+""")
+        deadline = time.monotonic() + timeout
+        while True:
+            listing = self.net.run("router", ["nft", "-j", "list", "chain", "inet", "fw4", "witness"])
+            counts = [expr["counter"]["packets"] for entry in json.loads(listing.stdout)["nftables"]
+                      for expr in entry.get("rule", {}).get("expr", []) if "counter" in expr]
+            self.assertEqual(len(counts), 2)
+            if min(counts) > 0:
+                return
+            if time.monotonic() >= deadline:
+                self.fail(f"missing dual-stack probes during replacement: {counts}")
+            time.sleep(.01)
+
+    def churn_with_probes(self):
+        before = len(self.capture.syns)
+        token = secrets.token_hex(16)
+        ready, stop = Event(), Event()
+
+        def stream():
+            while not stop.is_set():
+                self.send_probes("lan", token)
+                ready.set()
+
+        with ThreadPoolExecutor(1) as pool:
+            future = pool.submit(stream)
+            try:
+                self.assertTrue(ready.wait(5), "probe stream did not start")
+                for _ in range(5):
+                    self.replace_and_witness()
+            finally:
+                stop.set()
+                future.result(timeout=6)
+        self.assertEqual(self.capture.count(token.encode()), 0)
+        self.assertEqual(len(self.capture.syns), before)
+        self.capture.verify_controls("router")
+
+    def test_stalled_sender_rejected(self):
+        nft(self.net, "table inet fw4 {}")
+        # A complete burst before replacement and clean WAN capture alone
+        # cannot establish that probes continued through the transaction.
+        self.blocked("lan")
+        with self.assertRaisesRegex(AssertionError, "missing dual-stack probes"):
+            self.replace_and_witness(timeout=.1)
+
     def test_guard_replay_and_route_loss(self):
         self.capture.verify_controls("router")
         for host in ["198.51.100.1", "2001:db8:4::1"]:
@@ -173,10 +251,6 @@ table inet fw4 {}
             self.net.run("router", ["ip", family, "route", "del", "local", "default",
                                     "dev", "lo", "table", "21001"])
         self.blocked("lan")
-        with ThreadPoolExecutor(1) as pool:
-            future = pool.submit(self.blocked, "lan")
-            for _ in range(5):
-                nft(self.net, "delete table inet fw4\ntable inet fw4 {}")
-            future.result()
+        self.churn_with_probes()
         self.net.run("router", ["nft", "flush", "ruleset"])
         self.blocked("lan")
