@@ -28,12 +28,12 @@
 
 **Files:** minos-core/src/transit.rs, minos-core/src/transit/dns.rs, minos-core/examples/transit_lab.rs, minos-core/tests/transit_dns.rs, lab/test_dns_capture.py
 
-- [ ] Red tests demonstrating prior direct flow leak, ACL exclusions, stale destination rewrite, independent DoT blocking, IPv6 and IPv4. Include working local resolver and namespace WAN control plus socket-level assertions for TCP/UDP.
-- [ ] Add optional validated capture to guarded and unguarded modes, without mutating observed inputs or allowing accidental broad matching. Verify positive redirect and reply source, provider failure, DNS bypass, blocked transition and ordinary transit. Commit.
+- [x] Red tests demonstrating prior direct flow leak, ACL exclusions, stale destination rewrite, independent DoT blocking, IPv6 and IPv4. Include working local resolver and namespace WAN control plus socket-level assertions for TCP/UDP.
+- [x] Add optional validated capture to guarded and unguarded modes, without mutating observed inputs or allowing accidental broad matching. Verify positive redirect and reply source, provider failure, DNS bypass, blocked transition and ordinary transit. Commit.
 
 ### Task 2. Interoperability with live transparent delivery
 
 **Files:** lab/services.py, lab/test_dns_capture.py, minos-core/src/transit/dns.rs
 
-- [ ] Exercise selected clients against real Xray while capturing plain DNS, router self traffic, SSH and unrelated connectivity during failures. Check same policy without transparent diversion and repeat after rule replacement.
-- [ ] Correct any issues with strict scope and commit. Require whole-branch review.
+- [x] Exercise selected clients against real Xray while capturing plain DNS, router self traffic, SSH and unrelated connectivity during failures. Check same policy without transparent diversion and repeat after rule replacement.
+- [x] Correct any issues with strict scope and commit. Require whole-branch review.
