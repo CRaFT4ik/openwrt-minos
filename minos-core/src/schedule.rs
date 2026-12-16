@@ -9,4 +9,16 @@ pub enum Error {
     Zone,
     Schedule,
     Range,
+    Document,
+    Stale,
+    Denied,
 }
+
+#[cfg(target_os = "linux")]
+mod jobs;
+#[cfg(target_os = "linux")]
+mod state;
+#[cfg(target_os = "linux")]
+pub use jobs::{Jobs, Target};
+#[cfg(target_os = "linux")]
+pub use state::{Claim, Outcome, Pending, Phase, Recovery, Scheduler, Status, Tick};

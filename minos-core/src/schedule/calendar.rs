@@ -27,7 +27,7 @@ pub struct Calendar {
     generation: u64,
     zone: TimeZone,
 }
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
 pub struct Occurrence {
     /// Scheduled civil date as days since 1970-01-01. A DST gap can move
     /// the actual instant to a later date without changing this identity.
@@ -132,9 +132,7 @@ impl Calendar {
         Ok(Self { generation, zone })
     }
 
-    /// Inclusive latest and strictly future next. Selection, enablement and
-    /// missed-run eligibility are independent of this calendar calculation.
-    pub fn window(&self, s: &Schedule, clock: Clock) -> Result<Window, Error> {
+    pub(super) fn validate(&self, clock: Clock) -> Result<(), Error> {
         let fresh = |at: Option<u64>, max| {
             at.and_then(|v| clock.monotonic.checked_sub(v))
                 .is_some_and(|age| age <= max)
@@ -145,10 +143,16 @@ impl Calendar {
         if clock.zone_generation != self.generation || !fresh(clock.zone_at, 60) {
             return Err(Error::Zone);
         }
+        Timestamp::from_second(clock.unix).map_err(|_| Error::Range)?;
+        Ok(())
+    }
+    /// Inclusive latest and strictly future next. Selection, enablement and
+    /// missed-run eligibility are independent of this calendar calculation.
+    pub fn window(&self, s: &Schedule, clock: Clock) -> Result<Window, Error> {
+        self.validate(clock)?;
         if s.hour >= 24 || s.minute >= 60 {
             return Err(Error::Schedule);
         }
-        Timestamp::from_second(clock.unix).map_err(|_| Error::Range)?;
         let time = i64::from(s.hour) * 3600 + i64::from(s.minute) * 60;
         // Anchor at the preceding nominal schedule, treating civil fields
         // as UTC solely for arithmetic. Epoch day zero was Thursday.

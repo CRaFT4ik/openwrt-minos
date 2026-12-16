@@ -5,7 +5,7 @@ pub(crate) const MAX_DOCUMENT: u64 = 8 * 1024 * 1024;
 
 // Keep the ordinary Serialize/Debug implementations masked. Only this
 // private writer can restore the raw fields in the on-disk representation.
-fn value(doc: &Document) -> serde_json::Result<Value> {
+pub(crate) fn value(doc: &Document) -> serde_json::Result<Value> {
     fn auth(value: &mut Value, a: &Option<Auth>) {
         if let Some(a) = a {
             value["auth"] = json!({"username":a.username.0,"password":a.password.0});

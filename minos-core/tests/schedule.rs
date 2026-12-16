@@ -356,3 +356,397 @@ fn ut_indicators_require_standard_time_for_the_same_type() {
         check_tzif_blocks(b, valid);
     }
 }
+
+#[cfg(target_os = "linux")]
+mod jobs {
+    use super::*;
+    use minos_core::{
+        model::{Component, Document, Node, NodeSettings, Subscription, Update, UpdateSource},
+        schedule::{Jobs, Outcome, Phase, Recovery, Scheduler, Target, Tick},
+    };
+    fn tick(unix: i64) -> Tick {
+        let monotonic = unix as u64;
+        Tick {
+            clock: Clock {
+                unix,
+                monotonic,
+                synced_at: Some(monotonic),
+                zone_at: Some(monotonic),
+                zone_generation: 7,
+            },
+            epoch: 1,
+        }
+    }
+    const DUE: i64 = 86400 * 20000;
+    fn document(n: usize) -> Document {
+        let mut d = Document {
+            revision: 1,
+            ..Default::default()
+        };
+        for i in 0..n {
+            d.subscriptions.push(Subscription {
+                id: format!("private{i}"),
+                url: format!("https://feed.invalid/key{i}").into(),
+                user_agent: None,
+                hwid: None,
+                schedule: plan(Daily, 0, 0),
+                filter_mode: 0,
+                include: vec![],
+                exclude: vec![],
+            });
+        }
+        d
+    }
+    #[test]
+    fn register_future_only_catch_up_latest_and_preserve_across_edits() {
+        let mut d = document(1);
+        let mut s = Scheduler::default();
+        let c = local("UTC0");
+        let jobs = Jobs::new(&d).unwrap();
+        assert!(s.poll(&jobs, &c, tick(DUE + 1)).unwrap().is_none());
+        let seq = s.generation();
+        assert!(seq > 0);
+        for at in [DUE + 1, DUE + 600, DUE + 86399] {
+            assert!(s.poll(&jobs, &c, tick(at)).unwrap().is_none());
+            assert_eq!(s.generation(), seq);
+        }
+        let now = tick(DUE + 4 * 86400 + 123);
+        d.revision += 1;
+        d.start_delay_secs += 1;
+        let jobs = Jobs::new(&d).unwrap();
+        let claim = s.poll(&jobs, &c, now).unwrap().unwrap();
+        assert_eq!(claim.occurrence().unix, DUE + 4 * 86400);
+        assert!(s.poll(&jobs, &c, now).unwrap().is_none());
+        assert!(!claim.automatic());
+        assert!(s.begin_activation(&jobs, &c, now, &claim).is_err());
+        s.complete(&jobs, &c, now, &claim, Outcome::Success)
+            .unwrap();
+        assert!(s
+            .complete(&jobs, &c, now, &claim, Outcome::Success)
+            .is_err());
+        for at in [DUE, DUE + 4 * 86400, DUE + 4 * 86400 + 300] {
+            assert!(s.poll(&jobs, &c, tick(at)).unwrap().is_none());
+        }
+        let status = &s.status(&jobs, &c, now).unwrap()[0];
+        assert_eq!(status.phase, Phase::Succeeded);
+        assert_eq!(status.last_attempt, Some(now.clock.unix));
+        let diagnostic = format!(
+            "{claim:?}{status:?}{}",
+            serde_json::to_string(status).unwrap()
+        );
+        for secret in ["private", "feed.invalid", "key0"] {
+            assert!(!diagnostic.contains(secret));
+        }
+    }
+    #[test]
+    fn disable_reenable_and_changed_private_job_do_not_replay() {
+        let mut d = document(1);
+        let mut s = Scheduler::default();
+        let c = local("UTC0");
+        d.subscriptions[0].schedule.check = false;
+        d.subscriptions[0].schedule.automatic = true;
+        for (i, (check, when)) in [
+            (false, DUE),
+            (true, DUE + 10),
+            (false, DUE + 86400),
+            (true, DUE + 86401),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            d.revision += 1;
+            d.subscriptions[0].schedule.check = check;
+            let jobs = Jobs::new(&d).unwrap();
+            assert!(s.poll(&jobs, &c, tick(when)).unwrap().is_none(), "{i}");
+            assert_eq!(s.status(&jobs, &c, tick(when)).unwrap()[0].enabled, check);
+        }
+        d.revision += 1;
+        d.subscriptions[0].url = "https://feed.invalid/changed".into();
+        assert!(s
+            .poll(&Jobs::new(&d).unwrap(), &c, tick(DUE + 2 * 86400 + 1))
+            .unwrap()
+            .is_none());
+        let mut invalid = tick(DUE + 3 * 86400);
+        invalid.clock.synced_at = None;
+        let seq = s.generation();
+        assert!(s.poll(&Jobs::new(&d).unwrap(), &c, invalid).is_err());
+        assert_eq!(seq, s.generation());
+        assert!(s
+            .poll(&Jobs::new(&d).unwrap(), &c, tick(DUE + 3 * 86400))
+            .unwrap()
+            .is_some());
+    }
+    #[test]
+    fn retries_are_spaced_finite_and_never_implicit_after_interruption() {
+        let d = document(1);
+        let jobs = Jobs::new(&d).unwrap();
+        let mut s = Scheduler::default();
+        let c = local("UTC0");
+        for (attempt, delta, wait) in [(1, 0, 60), (2, 60, 300), (3, 360, 0)] {
+            let now = tick(DUE + delta);
+            let claim = s.poll(&jobs, &c, now).unwrap().unwrap();
+            assert_eq!(claim.attempt(), attempt);
+            s.complete(&jobs, &c, now, &claim, Outcome::Transient)
+                .unwrap();
+            if wait > 0 {
+                assert!(s
+                    .poll(&jobs, &c, tick(DUE + delta + wait - 1))
+                    .unwrap()
+                    .is_none());
+                assert_eq!(
+                    s.status(&jobs, &c, now).unwrap()[0].retry_at,
+                    Some(DUE + delta + wait)
+                );
+            }
+        }
+        assert!(s.poll(&jobs, &c, tick(DUE + 86399)).unwrap().is_none());
+        let now = tick(DUE + 86400);
+        let claim = s.poll(&jobs, &c, now).unwrap().unwrap();
+        assert_eq!(claim.attempt(), 1);
+        s.complete(&jobs, &c, now, &claim, Outcome::Permanent)
+            .unwrap();
+        assert!(s.poll(&jobs, &c, tick(DUE + 86500)).unwrap().is_none());
+        let now = tick(DUE + 2 * 86400);
+        let claim = s.poll(&jobs, &c, now).unwrap().unwrap();
+        let reboot = Tick { epoch: 2, ..now };
+        assert!(s.authorize(&jobs, &c, reboot, &claim).is_err());
+        let generation = s.generation();
+        assert!(s
+            .recover(&jobs, &c, reboot, generation - 1, Recovery::AbandonCheck)
+            .is_err());
+        s.recover(&jobs, &c, reboot, generation, Recovery::AbandonCheck)
+            .unwrap();
+        assert!(s.poll(&jobs, &c, reboot).unwrap().is_none());
+        assert!(s.authorize(&jobs, &c, now, &claim).is_err());
+    }
+    #[test]
+    fn exact_authority_and_activation_recovery_survive_reordering_and_removal() {
+        let mut d = document(2);
+        d.nodes.push(Node {
+            id: "chosen".into(),
+            subscription: None,
+            settings: NodeSettings::Socks {
+                host: "private.invalid".into(),
+                port: 80,
+                auth: None,
+            },
+        });
+        for row in &mut d.subscriptions {
+            row.schedule.automatic = true;
+            row.schedule.route = Route::Node("chosen".into());
+        }
+        let jobs = Jobs::new(&d).unwrap();
+        let mut s = Scheduler::default();
+        let c = local("UTC0");
+        let now = tick(DUE);
+        let claim = s.poll(&jobs, &c, now).unwrap().unwrap();
+        s.authorize(&jobs, &c, now, &claim).unwrap();
+        assert!(claim.automatic());
+        for shifted in [
+            tick(DUE - 1),
+            tick(DUE + 301),
+            Tick { epoch: 2, ..now },
+            Tick {
+                clock: Clock {
+                    monotonic: now.clock.monotonic + 4,
+                    ..now.clock
+                },
+                ..now
+            },
+        ] {
+            assert!(s.authorize(&jobs, &c, shifted, &claim).is_err());
+        }
+        let changed = Tick {
+            clock: Clock {
+                zone_generation: 8,
+                ..now.clock
+            },
+            ..now
+        };
+        assert!(s
+            .authorize(
+                &jobs,
+                &Calendar::new(8, Zone::Posix("MSK-3")).unwrap(),
+                changed,
+                &claim
+            )
+            .is_err());
+        for kind in 0..4 {
+            let mut other = d.clone();
+            match kind {
+                0 => other.subscriptions.swap(0, 1),
+                1 => other.subscriptions[0].hwid = Some("changed".into()),
+                2 => {
+                    other.nodes[0].settings = NodeSettings::Socks {
+                        host: "elsewhere.invalid".into(),
+                        port: 80,
+                        auth: None,
+                    }
+                }
+                _ => other.revision += 1,
+            }
+            let stale = Jobs::new(&other).unwrap();
+            assert!(claim.target_in(&stale).is_err());
+            assert_eq!(claim.revision(), d.revision);
+            assert!(s.authorize(&stale, &c, now, &claim).is_err());
+            assert!(s
+                .complete(&stale, &c, now, &claim, Outcome::Success)
+                .is_err());
+        }
+        s.begin_activation(&jobs, &c, now, &claim).unwrap();
+        assert!(s.begin_activation(&jobs, &c, now, &claim).is_err());
+        assert!(s
+            .complete(&jobs, &c, now, &claim, Outcome::Transient)
+            .is_err());
+        let pending = s.pending().unwrap();
+        assert!(pending.activating);
+        let mut removed = d.clone();
+        removed.revision += 1;
+        let Target::Subscription(index) = claim.target_in(&jobs).unwrap() else {
+            panic!()
+        };
+        removed.subscriptions.remove(index);
+        let new = Jobs::new(&removed).unwrap();
+        assert!(s.poll(&new, &c, now).unwrap().is_none());
+        assert!(s
+            .recover(&new, &c, now, pending.generation, Recovery::AbandonCheck)
+            .is_err());
+        s.recover(&new, &c, now, pending.generation, Recovery::Applied)
+            .unwrap();
+        let remaining = s.poll(&new, &c, now).unwrap().unwrap();
+        assert_eq!(remaining.target_in(&new).unwrap(), Target::Subscription(0));
+        s.complete(&new, &c, now, &remaining, Outcome::Success)
+            .unwrap();
+        d.revision += 2;
+        assert!(s.poll(&Jobs::new(&d).unwrap(), &c, now).unwrap().is_none());
+    }
+    #[test]
+    fn time_rollback_during_edit_never_predates_first_eligibility() {
+        let mut d = document(1);
+        let mut s = Scheduler::default();
+        let c = local("UTC0");
+        assert!(s
+            .poll(&Jobs::new(&d).unwrap(), &c, tick(DUE + 5))
+            .unwrap()
+            .is_none());
+        d.revision += 1;
+        d.subscriptions[0].hwid = Some("changed".into());
+        let rollback = Tick {
+            epoch: 2,
+            ..tick(DUE)
+        };
+        let jobs = Jobs::new(&d).unwrap();
+        assert!(s.poll(&jobs, &c, rollback).unwrap().is_none());
+        assert!(s
+            .poll(
+                &jobs,
+                &c,
+                Tick {
+                    epoch: 2,
+                    ..tick(DUE + 86400)
+                }
+            )
+            .unwrap()
+            .is_some());
+    }
+
+    #[test]
+    fn folds_zone_changes_and_instance_identity_do_not_reuse_permission() {
+        let mut d = document(1);
+        d.subscriptions[0].schedule = plan(Daily, 1, 30);
+        let jobs = Jobs::new(&d).unwrap();
+        let mut a = Scheduler::default();
+        let mut b = Scheduler::default();
+        let ny = local("EST5EDT,M3.2.0,M11.1.0");
+        let at = tick(1793511000);
+        let first = a.poll(&jobs, &ny, at).unwrap().unwrap();
+        let other = b.poll(&jobs, &ny, at).unwrap().unwrap();
+        assert!(a.authorize(&jobs, &ny, at, &other).is_err());
+        a.complete(&jobs, &ny, at, &first, Outcome::Success)
+            .unwrap();
+        assert!(a
+            .poll(&jobs, &ny, tick(at.clock.unix + 3600))
+            .unwrap()
+            .is_none());
+        let fixed = Calendar::new(8, Zone::Posix("EST5")).unwrap();
+        let mut later = tick(at.clock.unix + 3600);
+        later.clock.zone_generation = 8;
+        assert!(a.poll(&jobs, &fixed, later).unwrap().is_none());
+        let mut edit = d.clone();
+        edit.revision += 1;
+        assert!(b.status(&Jobs::new(&edit).unwrap(), &ny, at).is_err());
+    }
+    #[test]
+    fn maximum_jobs_do_not_starve_or_merge_and_blocked_routes_are_isolated() {
+        let mut d = document(128);
+        for component in [
+            Component::Geoip,
+            Component::Geosite,
+            Component::Xray,
+            Component::Geoview,
+            Component::Minos,
+        ] {
+            let source = if matches!(component, Component::Geosite | Component::Geoip) {
+                UpdateSource::Runetfreedom
+            } else {
+                UpdateSource::SignedPackage
+            };
+            let mut schedule = plan(Daily, 0, 0);
+            schedule.automatic = true;
+            d.updates.push(Update {
+                component,
+                source,
+                schedule,
+            });
+        }
+        let mut s = Scheduler::default();
+        let c = local("UTC0");
+        let jobs = Jobs::new(&d).unwrap();
+        let mut seen = vec![];
+        for i in 0..133 {
+            let at = tick(DUE + i);
+            let claim = s.poll(&jobs, &c, at).unwrap().unwrap();
+            assert!(!seen.contains(&claim.target_in(&jobs).unwrap()));
+            seen.push(claim.target_in(&jobs).unwrap());
+            if matches!(
+                claim.target_in(&jobs).unwrap(),
+                Target::Update(Component::Geosite | Component::Geoip)
+            ) {
+                assert!(s.begin_activation(&jobs, &c, at, &claim).is_err());
+            }
+            s.complete(
+                &jobs,
+                &c,
+                at,
+                &claim,
+                if i == 0 {
+                    Outcome::Transient
+                } else {
+                    Outcome::Success
+                },
+            )
+            .unwrap();
+        }
+        let retry = s.poll(&jobs, &c, tick(DUE + 133)).unwrap().unwrap();
+        assert_eq!(retry.target_in(&jobs).unwrap(), seen[0]);
+        d.revision += 1;
+        d.subscriptions[0].schedule.route = Route::Block;
+        d.subscriptions[1].schedule.route = Route::Profile("main".into());
+        let mut fresh = Scheduler::default();
+        let jobs = Jobs::new(&d).unwrap();
+        let claim = fresh.poll(&jobs, &c, tick(DUE)).unwrap().unwrap();
+        assert!(!matches!(
+            claim.target_in(&jobs).unwrap(),
+            Target::Subscription(0 | 1)
+        ));
+        assert_eq!(
+            fresh
+                .status(&jobs, &c, tick(DUE))
+                .unwrap()
+                .iter()
+                .filter(|r| r.blocked)
+                .count(),
+            2
+        );
+    }
+}
