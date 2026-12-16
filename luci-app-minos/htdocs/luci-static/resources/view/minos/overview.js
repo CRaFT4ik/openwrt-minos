@@ -10,6 +10,7 @@ const access = rpc.declare({
 });
 const status = rpc.declare({ object: 'minos', method: 'status', reject: true });
 const events = rpc.declare({ object: 'minos', method: 'events', reject: true });
+const jobs = rpc.declare({ object:'minos', method:'jobs', params:['payload'], reject:true });
 const catalog = rpc.declare({ object:'minos', method:'catalog', params:['payload'], reject:true });
 const review = rpc.declare({ object: 'minos', method: 'review', params: ['tab', 'payload'], reject: true });
 const submit = rpc.declare({ object: 'minos', method: 'submit', params: ['tab', 'payload'], reject: true });
@@ -57,7 +58,7 @@ async function request(method, ...args) {
 	try {
 		// Health checks briefly occupy the controller. Retry only explicit
 		// busy replies on reads, within the original freshness window.
-		const delays = method === catalog || method === status ? [100, 250, 500] : [];
+		const delays = method === catalog || method === status || method === jobs ? [100, 250, 500] : [];
 		const end = Date.now() + 5000;
 		for (let i = 0; ; i++) {
 			const remaining = end - Date.now();
@@ -93,6 +94,84 @@ async function snapshot() {
 	catch (error) {
 		return { data: null, error };
 	}
+}
+
+function scheduledFeeds() {
+	const labels = new Map([
+		['idle','Ожидает проверки'],['blocked','Проверка заблокирована'],
+		['checking','Идёт проверка'],['changed','Есть изменения'],['unchanged','Без изменений'],
+		['failed','Проверка не удалась'],['backoff','Ожидает повтора'],
+		['abandoned','Проверка прервана'],['conflict','Настройки изменились']
+	]);
+	const message = E('p',{role:'status'});
+	const list = E('ul');
+	const node = E('details',{id:'minos-jobs'},[
+		E('summary',{},'Проверки подписок'),
+		E('p',{},'Время показано в часовом поясе этого устройства. Проверка источника сама по себе не меняет маршруты.'),
+		message,list
+	]);
+	let epoch = 0, revision, pending = false;
+	function reset() {
+		epoch++;
+		pending = false;
+		list.replaceChildren();
+		message.textContent = '';
+	}
+	function date(seconds) {
+		if (seconds === null) return '—';
+		if (!Number.isSafeInteger(seconds) || seconds < 0 || seconds > 253402300799)
+			throw 'malformed';
+		return new Date(seconds*1000).toLocaleString();
+	}
+	async function refresh() {
+		if (pending || !node.open || document.hidden) return;
+		if (!revision) {
+			message.textContent = 'Нет актуальных данных.';
+			return;
+		}
+		const token = epoch;
+		pending = true;
+		const items = [], ids = new Set();
+		try {
+			let page;
+			do {
+				page = await request(jobs,JSON.stringify({offset:items.length}));
+				if (token !== epoch) return;
+				if (page.revision !== revision || !Array.isArray(page.jobs) ||
+					typeof page.more !== 'boolean' || page.jobs.length > 32 ||
+					(!page.jobs.length && page.more) || items.length + page.jobs.length > 128)
+					throw 'malformed';
+				for (const job of page.jobs) {
+					if (job.index !== items.length || typeof job.id !== 'string' ||
+						!/^[a-zA-Z0-9_.-]{1,64}$/.test(job.id) || job.id === '.' || job.id === '..' || ids.has(job.id) ||
+						typeof job.enabled !== 'boolean' || !labels.has(job.state)) throw 'malformed';
+					ids.add(job.id);
+					items.push(E('li',{},[
+						E('strong',{},document.createTextNode(job.id)),
+						E('span',{},job.enabled ? labels.get(job.state) : 'Отключено'),
+						E('span',{},document.createTextNode('Последняя попытка · '+date(job.last_attempt))),
+						E('span',{},document.createTextNode('Следующая проверка · '+date(job.next)))
+					]));
+				}
+			} while (page.more);
+			list.replaceChildren(...items);
+			message.textContent = items.length ? '' : 'Подписок пока нет.';
+		}
+		catch (_) {
+			if (token !== epoch) return;
+			list.replaceChildren();
+			message.textContent = 'Нет актуальных данных. Повторим автоматически.';
+		}
+		finally {
+			if (token === epoch) pending = false;
+		}
+	}
+	node.addEventListener('toggle',()=>{reset();refresh();});
+	return {node,update(data) {
+		if (revision !== data?.revision) reset();
+		revision = data?.revision;
+		refresh();
+	}};
 }
 
 function journal() {
@@ -195,6 +274,7 @@ return view.extend({
 
 	render([tab, initial]) {
 		const log = journal();
+		const schedules = scheduledFeeds();
 		const rowTab = tab && Array.from(window.crypto.getRandomValues(new Uint8Array(16)),
 			n => n.toString(16).padStart(2,'0')).join('');
 		const rows = accessPanel.create({
@@ -238,6 +318,7 @@ return view.extend({
 			submitting = true;
 			try {
 				rows.suspend();
+				schedules.update(null);
 				if (scope === rowTab)
 					panel.update(null,'pending');
 				return await request(submit,scope,JSON.stringify(body));
@@ -254,11 +335,13 @@ return view.extend({
 			if (data && remaining > 0) {
 				panel.update(data);
 				rows.update(data,expires);
-				expiry = window.setTimeout(() => {panel.update(null); rows.update(null,0);}, remaining);
+				schedules.update(data);
+				expiry = window.setTimeout(() => {panel.update(null); rows.update(null,0); schedules.update(null);}, remaining);
 			}
 			else {
 				panel.update(null, error);
 				rows.update(null,0);
+				schedules.update(null);
 			}
 		}
 		async function refresh() {
@@ -279,6 +362,6 @@ return view.extend({
 		display(initial);
 		poll.add(log.refresh, 3);
 		poll.add(refresh, 3);
-		return [E('link', { rel: 'stylesheet', href: L.resource('minos/overview.css') }), panel.node, rows.node, log.node];
+		return [E('link', { rel: 'stylesheet', href: L.resource('minos/overview.css') }), panel.node, rows.node, schedules.node, log.node];
 	}
 });

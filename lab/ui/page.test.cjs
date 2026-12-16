@@ -64,6 +64,7 @@ async function open(t, { width = 1100, missing = '', mode = '', secure = false }
 			const { object,method,params } = options;
 			calls.push({object,method,params,args});
 			if (method === 'events') return window.eventReply();
+			if (method === 'jobs') return window.jobsReply(JSON.parse(args[0]));
 			if (window.accessReply && ['catalog','review','submit','cancel'].includes(method))
 				return accessReply(method,JSON.parse(args.at(-1)));
 			if (object === 'session' && method === 'access') {
@@ -140,6 +141,66 @@ async function accessPanel(t, options) {
 	});
 	return [p,p.locator('#minos-access')];
 }
+
+async function jobsPanel(t) {
+	const p = await open(t,{width:320});
+	await p.evaluate(()=>{
+		window.job = {id:'office',index:0,enabled:true,state:'changed',last_attempt:1800000123,next:1800086523};
+		window.jobsReply = ({offset})=>({result:{revision:snapshot.revision,jobs:[job],more:false}});
+	});
+	return [p,p.locator('#minos-jobs')];
+}
+
+test('scheduled feed results load on demand and distinguish changes from deployment',async t=>{
+	const [p,section]=await jobsPanel(t);
+	await poll(p);
+	assert.equal(await p.evaluate(()=>calls.filter(c=>c.method==='jobs').length),0);
+	await section.locator('summary').click();
+	await section.getByText('office',{exact:true}).waitFor();
+	assert.match(await section.innerText(),/Есть изменения/);
+	assert.match(await section.innerText(),/Следующая проверка/);
+	assert.ok(await section.evaluate(s=>s.scrollWidth<=s.clientWidth+1));
+	await p.evaluate(()=>{job.state='failed';job.next=null;});
+	await poll(p);
+	await section.getByText('Проверка не удалась',{exact:true}).waitFor();
+	assert.doesNotMatch(await section.innerText(),/Есть изменения/);
+	await section.locator('summary').click();
+	await section.getByText('office',{exact:true}).waitFor({state:'detached'});
+});
+
+test('scheduled feed drops mixed revision pages and malformed private fields',async t=>{
+	const [p,section]=await jobsPanel(t);
+	await p.evaluate(()=>{
+		window.jobsReply=({offset})=>({result:{revision:offset?'400':snapshot.revision,
+			jobs:[{...job,index:offset,id:offset?'second':'first'}],more:offset===0}});
+	});
+	await section.locator('summary').click();
+	await section.getByText(/Нет актуальных данных/).waitFor();
+	assert.doesNotMatch(await section.innerText(),/first|second/);
+	await p.evaluate(()=>{
+		window.jobsReply=()=>({result:{revision:snapshot.revision,
+			jobs:[{...job,id:'https://private.invalid/key',state:'private'}],more:false}});
+	});
+	await poll(p);
+	assert.doesNotMatch(await section.innerText(),/private/);
+});
+
+test('scheduled feed ignores late reports after navigation or a revision change',async t=>{
+	const [p,section]=await jobsPanel(t);
+	await p.evaluate(()=>{window.jobsReply=()=>new Promise(resolve=>{window.jobsDone=resolve;});});
+	await section.locator('summary').click();
+	await p.waitForFunction(()=>window.jobsDone!=null);
+	await p.evaluate(()=>{
+		const revision=snapshot.revision;
+		snapshot.revision='12';
+		window.jobsReply=()=>({result:{revision:'12',jobs:[],more:false}});
+		window.oldJobs=()=>jobsDone({result:{revision,jobs:[job],more:false}});
+	});
+	await poll(p);
+	await p.evaluate(()=>oldJobs());
+	await section.getByText(/Подписок пока нет/).waitFor();
+	assert.doesNotMatch(await section.innerText(),/office/);
+});
 
 test('peer busy replies retry catalogue reads without replaying submissions',async t=>{
 	const [p,area] = await accessPanel(t);
