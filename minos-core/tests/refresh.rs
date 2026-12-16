@@ -179,6 +179,53 @@ fn reject_ties_and_unsupported_owned_nodes() {
     assert!(preview(&d, "sub", feed().as_bytes()).is_err());
 }
 #[test]
+fn reserved_id_grammar_is_specific_to_owned_vision() {
+    let source = imported();
+    let input = format!("{}\n{}", feed(), line(8));
+    let mut d = preview(&source, "sub", input.as_bytes())
+        .unwrap()
+        .candidate()
+        .clone();
+    assert_eq!(
+        d.nodes.last().unwrap().id,
+        format!("r~{:016x}-0000", d.revision)
+    );
+    d.revision = 15;
+    for id in [
+        "r~0000000000000000-0000",
+        "r~0000000000000010-0000",
+        "r~000000000000000F-0000",
+        "r~000000000000000f-000A",
+        "r~0000000000000001-00+0",
+        "r~0000000000000001-00000",
+        "r~0000000000000001-000",
+        "r~1-0000",
+        "r~~0000000000000001-0000",
+    ] {
+        d.nodes.last_mut().unwrap().id = id.into();
+        assert!(d.validate().is_err());
+    }
+    let id = "r~000000000000000f-00af";
+    d.nodes.last_mut().unwrap().id = id.into();
+    d.profiles[0].fallback = Route::Node(id.into());
+    d.validate().unwrap();
+    assert!(compile(&d).node_tag(id).is_some());
+    let mut other = d.clone();
+    other.listeners[0].id = id.into();
+    assert!(other.validate().is_err());
+    for owner in [None, Some("absent".to_string())] {
+        let mut wrong = d.clone();
+        wrong.nodes.last_mut().unwrap().subscription = owner;
+        assert!(wrong.validate().is_err());
+    }
+    d.nodes.last_mut().unwrap().settings = NodeSettings::Socks {
+        host: "example.invalid".into(),
+        port: 80,
+        auth: None,
+    };
+    assert!(d.validate().is_err());
+}
+#[test]
 fn disabled_and_job_references_protect_removed_nodes() {
     let mut d = imported();
     let extra = format!("{}\n{}", feed(), line(8));
@@ -337,7 +384,8 @@ mod staging {
         let before = root.files();
         for manual in [true, false] {
             for generation in [1, 3, u64::MAX - 1, u64::MAX] {
-                let forged = with_extra(&format!("r{generation:016x}-0000"), manual);
+                let mut forged = with_extra("extra", manual);
+                forged.nodes.last_mut().unwrap().id = format!("r~{generation:016x}-0000");
                 assert!(store.stage(forged, 0).is_err());
                 assert_eq!(root.files(), before);
             }
@@ -358,7 +406,12 @@ mod staging {
             assert!(store.stage(substituted, r).is_err());
         }
         let mut reassigned = edited.clone();
-        reassigned.nodes.last_mut().unwrap().subscription = None;
+        let mut other = reassigned.subscriptions[0].clone();
+        other.id = "other".into();
+        other.url = "https://other.invalid/private".into();
+        reassigned.subscriptions.push(other);
+        reassigned.nodes.last_mut().unwrap().subscription = Some("other".into());
+        reassigned.validate().unwrap();
         assert!(store.stage(reassigned, r).is_err());
         vision(&mut edited, &id).timeout_secs = 75;
         let r = store.stage(edited.clone(), r).unwrap();
@@ -370,41 +423,53 @@ mod staging {
         assert!(store.stage(edited, r).is_err());
     }
     #[test]
-    fn legacy_future_ids_cannot_disappear_before_their_generation_burns() {
+    fn old_names_are_ordinary_even_in_discarded_slots() {
         for manual in [true, false] {
-            let root = Temp::new();
-            drop(root.init(with_extra("legacy-node", manual)));
-            let slot = root.0.join("generation-b");
-            let id = "r0000000000000003-0000";
-            let data = fs::read_to_string(&slot)
-                .unwrap()
-                .replace("legacy-node", id);
-            fs::write(slot, data).unwrap();
-            let mut store = Store::open_for_test(&root.0).unwrap();
-            let mut d = store.load().unwrap();
-            assert!(d.nodes.iter().any(|n| n.id == id));
-            let before = root.files();
-            assert!(preview(&d, "sub", feed().as_bytes()).is_err());
-            assert!(store
-                .preview_refresh(&d, "sub", changed().as_bytes())
-                .is_err());
-            assert!(store.stage(imported(), d.revision).is_err());
-            assert_eq!(root.files(), before);
-            d.start_delay_secs += 1;
-            let r = store.stage(d.clone(), d.revision).unwrap();
-            assert_eq!(r, 2);
-            store.rollback(r).unwrap();
-            let r = store.stage(imported(), d.revision).unwrap();
-            assert_eq!(r, 3);
-            store.confirm(r).unwrap();
-            drop(store);
-            let mut store = Store::open_for_test(&root.0).unwrap();
-            let d = store.load().unwrap();
-            let input = format!("{}\n{}", feed(), line(9));
-            let p = store.preview_refresh(&d, "sub", input.as_bytes()).unwrap();
-            let r = p.stage(&mut store, review(), |_| true).unwrap().unwrap();
-            store.confirm(r).unwrap();
-            assert!(!store.load().unwrap().nodes.iter().any(|n| n.id == id));
+            for pending in [true, false] {
+                let root = Temp::new();
+                let old = with_extra("r0000000000000003-0000", manual);
+                let mut store = root.init(if pending {
+                    with_extra("rffffffffffffffff-ffff", manual)
+                } else {
+                    old.clone()
+                });
+                let r = store
+                    .stage(if pending { old } else { imported() }, 1)
+                    .unwrap();
+                assert_eq!(r, 2);
+                if !pending {
+                    // Simulate a cut after confirmation, before slot cleanup.
+                    let obsolete = root.0.join("generation-b");
+                    let prior = fs::read(&obsolete).unwrap();
+                    store.confirm(r).unwrap();
+                    use std::io::Write;
+                    use std::os::unix::fs::OpenOptionsExt;
+                    fs::OpenOptions::new()
+                        .create_new(true)
+                        .write(true)
+                        .mode(0o600)
+                        .open(obsolete)
+                        .unwrap()
+                        .write_all(&prior)
+                        .unwrap();
+                }
+                drop(store);
+                let mut store = Store::open_for_test(&root.0).unwrap();
+                let d = store.load().unwrap();
+                assert_eq!(d.revision, if pending { 1 } else { 2 });
+                let mut input = format!("{}\n{}", feed(), line(9));
+                if pending && !manual {
+                    input.push_str(&format!("\n{}", line(8)));
+                }
+                let p = store.preview_refresh(&d, "sub", input.as_bytes()).unwrap();
+                let r = p.stage(&mut store, review(), |_| true).unwrap().unwrap();
+                assert_eq!(r, 3);
+                store.confirm(r).unwrap();
+                let after = store.load().unwrap();
+                assert_eq!(after.nodes.last().unwrap().id, "r~0000000000000003-0000");
+                let r = store.stage(imported(), r).unwrap();
+                store.confirm(r).unwrap();
+            }
         }
     }
     fn changed() -> String {

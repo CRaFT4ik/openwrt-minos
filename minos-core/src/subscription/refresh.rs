@@ -57,65 +57,35 @@ fn identity(v: &Vision) -> Identity {
     (host, v.port, v.uuid.0.to_ascii_lowercase())
 }
 
-// Reserve exactly the lowercase name space emitted below, for every owner.
-fn generation(id: &str) -> Option<u64> {
-    let (revision, serial) = id.strip_prefix('r')?.split_once('-')?;
-    if revision.len() != 16
-        || serial.len() != 4
-        || !revision
-            .bytes()
-            .chain(serial.bytes())
-            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
-    {
-        return None;
-    }
-    u64::from_str_radix(revision, 16).ok()
-}
-
-#[cfg(target_os = "linux")]
-fn same_service(a: &Node, b: &Node) -> bool {
-    use NodeSettings::*;
-    a.subscription == b.subscription
-        && match (&a.settings, &b.settings) {
-            (VlessRealityVision(x), VlessRealityVision(y)) => {
-                // Canonical addresses alone would conflate IPv4 with mapped IPv6.
-                x.host.0.contains(':') == y.host.0.contains(':') && identity(x) == identity(y)
-            }
-            (
-                Socks {
-                    host: x, port: p, ..
-                },
-                Socks {
-                    host: y, port: q, ..
-                },
-            ) => x.0 == y.0 && p == q,
-            (Shunt { profile: x }, Shunt { profile: y }) => x == y,
-            _ => false,
-        }
-}
-
-/// A legacy slot may already contain future names. Keep them on the
-/// original services until the write burns their generation. Never jump
-/// the store's high-water mark to a value taken from an arbitrary ID.
+/// The model has already checked the grammar, owner and VLESS type.
+/// A normal edit can retain or delete a generated ID, never reissue it.
 #[cfg(target_os = "linux")]
 pub(crate) fn valid_node_ids(current: &Document, next: &Document, refresh: bool) -> bool {
-    let mut existing: BTreeMap<_, _> = current
-        .nodes
-        .iter()
-        .filter_map(|n| Some((&n.id, (generation(&n.id)?, n))))
-        .collect();
+    let existing: BTreeMap<_, _> = current.nodes.iter().map(|n| (&n.id, n)).collect();
     for n in &next.nodes {
-        if let Some((_, old)) = existing.remove(&n.id) {
-            if !same_service(old, n) {
-                return false;
-            }
-        } else if let Some(epoch) = generation(&n.id) {
+        let Some(epoch) = generated_revision(&n.id) else {
+            continue;
+        };
+        let Some(old) = existing.get(&n.id) else {
             if !refresh || epoch != next.revision {
                 return false;
             }
+            continue;
+        };
+        let (NodeSettings::VlessRealityVision(x), NodeSettings::VlessRealityVision(y)) =
+            (&old.settings, &n.settings)
+        else {
+            return false;
+        };
+        // Canonical addresses alone would conflate IPv4 with mapped IPv6.
+        if old.subscription != n.subscription
+            || x.host.0.contains(':') != y.host.0.contains(':')
+            || identity(x) != identity(y)
+        {
+            return false;
         }
     }
-    existing.values().all(|(epoch, _)| *epoch <= next.revision)
+    true
 }
 
 fn risky(fp: Fingerprint) -> bool {
@@ -160,14 +130,6 @@ fn reconcile<'a>(
     next: Option<u64>,
 ) -> Result<Refresh<'a>, Error> {
     source.validate().map_err(|_| Error::Invalid)?;
-    if source
-        .nodes
-        .iter()
-        .filter_map(|n| generation(&n.id))
-        .any(|epoch| epoch > source.revision)
-    {
-        return Err(Error::Invalid);
-    }
     let sub = source
         .subscriptions
         .iter()
@@ -234,7 +196,7 @@ fn reconcile<'a>(
         // All reserved names in the source are from earlier revisions.
         // BTreeMap order is independent of provider labels and feed order.
         for (serial, v) in incoming.into_values().enumerate() {
-            let fresh = format!("r{revision:016x}-{serial:04x}");
+            let fresh = format!("r~{revision:016x}-{serial:04x}");
             changes.randomized += usize::from(risky(v.fingerprint));
             candidate.nodes.push(Node {
                 id: fresh,

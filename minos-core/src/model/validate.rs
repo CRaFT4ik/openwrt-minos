@@ -31,6 +31,26 @@ pub(crate) fn bounded_keywords(rows: &[Secret]) -> bool {
             .count()
             <= 1024
 }
+// Tilde is excluded from all ordinary IDs, including those from previous
+// versions. Only the subscription allocator can issue these node names.
+pub(crate) fn generated_revision(id: &str) -> Option<u64> {
+    if id.len() != 23 {
+        return None;
+    }
+    let (revision, serial) = id.strip_prefix("r~")?.split_once('-')?;
+    if revision.len() != 16
+        || serial.len() != 4
+        || !revision
+            .bytes()
+            .chain(serial.bytes())
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    {
+        return None;
+    }
+    u64::from_str_radix(revision, 16)
+        .ok()
+        .filter(|&rev| rev != 0)
+}
 fn token(s: &str, n: usize) -> bool {
     !s.is_empty()
         && s.len() <= n
@@ -234,7 +254,7 @@ impl Document {
         }
         check!(self.version == 1, "version", "unsupported");
         macro_rules! ids {
-            ($rows:ident,$cap:literal) => {{
+            ($rows:ident,$cap:literal $(,$extra:expr)?) => {{
                 let mut ids = HashMap::new();
                 if self.$rows.len() > $cap {
                     return Err(vec![Issue {
@@ -244,7 +264,7 @@ impl Document {
                     }]);
                 }
                 for (i, r) in self.$rows.iter().enumerate() {
-                    if !token(&r.id, 64) || ids.insert(r.id.as_str(), i).is_some() {
+                    if !(token(&r.id, 64) $(|| ($extra)(r))?) || ids.insert(r.id.as_str(), i).is_some() {
                         return Err(vec![Issue {
                             field: stringify!($rows),
                             index: Some(i),
@@ -255,7 +275,9 @@ impl Document {
                 ids
             }};
         }
-        let nodes = ids!(nodes, 1024);
+        let nodes = ids!(nodes, 1024, |n: &Node| n.subscription.is_some()
+            && matches!(n.settings, NodeSettings::VlessRealityVision(_))
+            && generated_revision(&n.id).is_some_and(|epoch| epoch <= self.revision));
         let profiles = ids!(profiles, 128);
         let rules = ids!(rules, 1024);
         let dns = ids!(dns, 128);
