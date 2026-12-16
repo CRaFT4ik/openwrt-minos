@@ -50,3 +50,23 @@ class KernelTopology(unittest.TestCase):
         self.verify("initial")
         self.command("tc qdisc add dev wan clsact")
         self.verify("conflict")
+
+    def test_explicit_root_filter(self):
+        self.command("tc qdisc add dev lan root handle 1: fq_codel")
+        self.verify("initial")
+        self.command("tc filter add dev lan parent 1: matchall action skbedit mark 42")
+        self.verify("conflict")
+
+    def test_implicit_root_filter(self):
+        self.command("ip tuntap add dev testtap mode tap")
+        self.command("ip link set testtap up")
+        self.verify("initial")
+        self.command("tc filter add dev testtap matchall action skbedit mark 42")
+        self.verify("conflict")
+
+    def test_mq_child_filter(self):
+        self.command("tc qdisc add dev lan root handle 1: mq")
+        self.command("tc qdisc replace dev lan parent 1:1 handle 2: fq_codel")
+        self.verify("mq")
+        self.command("tc filter add dev lan parent 2: matchall action skbedit mark 42")
+        self.verify("conflict")

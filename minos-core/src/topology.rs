@@ -44,6 +44,7 @@ pub struct Link {
     pub vlan_filtering: Option<bool>,
     pub vlan_id: Option<u16>,
     pub qdisc: String,
+    pub tx_queues: Option<u32>,
     hardware_address: Vec<u8>,
 }
 

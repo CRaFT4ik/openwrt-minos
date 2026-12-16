@@ -2,7 +2,7 @@ use super::*;
 use crate::rpdb::netlink::{
     attributes, byte, collect, half, name, padded_attributes, prefix, word, Dump, Records,
 };
-use std::time::Instant;
+use std::{collections::BTreeSet, time::Instant};
 use Error::{Conflict, Invalid, Limit};
 
 fn index(data: &[u8]) -> Result<u32> {
@@ -90,16 +90,20 @@ fn xdp(data: &[u8]) -> Result<()> {
 
 fn link_info(data: &[u8], link: &mut Link) -> Result<()> {
     let (mut info, mut slave) = (None, None);
+    let mut slave_data = false;
     attributes(data, |k, v| {
         match k {
             1 => link.kind = Some(name(v)?),
             2 => info = Some(v),
             4 => slave = Some(name(v)?),
-            5 => {}
+            5 => slave_data = true,
             _ => return Err(Conflict),
         }
         Ok(())
     })?;
+    if slave_data && slave.is_none() {
+        return Err(Invalid);
+    }
     if slave.as_deref() != link.master.map(|_| "bridge") {
         return Err(Conflict);
     }
@@ -121,7 +125,9 @@ fn link_info(data: &[u8], link: &mut Link) -> Result<()> {
                 }
                 Ok(())
             })?;
-            link.vlan_id.ok_or(Invalid)?;
+            if link.vlan_id.ok_or(Invalid)? >= 4095 {
+                return Err(Invalid);
+            }
         }
         None if slave.is_none() || info.is_some() => return Err(Invalid),
         _ => {}
@@ -148,6 +154,7 @@ fn link(data: &[u8]) -> Result<(u32, Link)> {
         vlan_id: None,
         qdisc: String::new(),
         hardware_address: Vec::new(),
+        tx_queues: None,
     };
     let (mut info, mut hook, mut carrier) = (None, None, None);
     attributes(attrs, |k, v| {
@@ -159,6 +166,7 @@ fn link(data: &[u8]) -> Result<(u32, Link)> {
             10 => dev.master = Some(index(v)?),
             16 => dev.operstate = byte(v)?,
             18 => info = Some(v),
+            31 => dev.tx_queues = Some(word(v)?),
             33 => carrier = Some(boolean(v)?),
             37 => dev.peer_netns = Some(word(v)? as i32),
             39 if !boolean(v)? => {}
@@ -176,7 +184,8 @@ fn link(data: &[u8]) -> Result<(u32, Link)> {
             | 23
             | 26
             | 27
-            | 30..=32
+            | 30
+            | 32
             | 34..=36
             | 38
             | 40..=42
@@ -213,10 +222,12 @@ fn link(data: &[u8]) -> Result<(u32, Link)> {
     Ok((index(&data[4..8])?, dev))
 }
 
-// A global GETTFILTER may omit device-bound filters. Admit only known
-// non-classifying disciplines, including the fixed multiqueue hierarchy.
+// Restrict the classifier search to known qdisc hierarchies.
 fn qdisc(data: &[u8]) -> Result<Qdisc> {
     let attrs = data.get(20..).ok_or(Invalid)?;
+    if data[0] != 0 {
+        return Err(Invalid);
+    }
     let mut kind = None;
     padded_attributes(attrs, Some(9), |k, v| {
         match k {
@@ -259,6 +270,7 @@ impl Records for Inventory {
                 self.addresses.push(a)
             }
             Dump::Qdiscs => self.qdiscs.push(qdisc(data)?),
+            Dump::Filters { .. } => return Err(Conflict),
             _ => return Err(Invalid),
         }
         Ok(())
@@ -277,14 +289,39 @@ pub(super) fn snapshot(deadline: Instant) -> Result<Inventory> {
         ],
         &mut out,
     )?;
+    validate(&out)?;
+    // A global GETTFILTER misses device-bound classifiers. Parent zero
+    // selects the device root (including an implicit fq_codel). A child
+    // with an assigned handle can independently own a filter block.
+    let mut scopes: BTreeSet<_> = out.links.keys().map(|&id| (id, 0)).collect();
+    scopes.extend(out.qdiscs.iter().map(|q| (q.index, q.handle)));
+    if scopes.len() > 1024 {
+        return Err(Limit);
+    }
+    let requests: Vec<_> = scopes
+        .into_iter()
+        .map(|(index, parent)| Dump::Filters { index, parent })
+        .collect();
+    // Two batches per snapshot, each bounded to 4 MiB, one shared
+    // deadline across all batches and the stable recheck.
+    collect(deadline, &requests, &mut out)?;
+    Ok(out)
+}
+fn validate(out: &Inventory) -> Result<()> {
     let mut roots = BTreeMap::new();
+    let mut handles = BTreeSet::new();
+    let mut children = BTreeSet::new();
     for q in &out.qdiscs {
         let dev = out.links.get(&q.index).ok_or(Invalid)?;
+        if q.handle & 0xffff != 0 || (q.handle != 0 && !handles.insert((q.index, q.handle))) {
+            return Err(Invalid);
+        }
         if q.parent == u32::MAX {
             if roots.insert(q.index, q).is_some() || q.kind != dev.qdisc {
                 return Err(Invalid);
             }
-        } else if dev.qdisc != "mq" || q.kind != "fq_codel" {
+        } else if dev.qdisc != "mq" || q.kind != "fq_codel" || !children.insert((q.index, q.parent))
+        {
             return Err(Conflict);
         }
     }
@@ -295,6 +332,24 @@ pub(super) fn snapshot(deadline: Instant) -> Result<Inventory> {
         if !roots.contains_key(id) && (dev.flags & 1 != 0 || dev.qdisc != "noop") {
             return Err(Invalid);
         }
+        if dev.qdisc == "mq" {
+            let root = roots.get(id).ok_or(Invalid)?;
+            // IFLA_NUM_TX_QUEUES is capacity. Only active queues
+            // have leaves (e.g. one active of 24 allocated on veth).
+            let capacity = dev.tx_queues.ok_or(Invalid)?;
+            if !(1..=u16::MAX as u32).contains(&capacity)
+                || !children.remove(&(*id, root.handle | 1))
+            {
+                return Err(Invalid);
+            }
+            // Any holes, out-of-range or foreign parents leave entries
+            // in the set and invalidate the snapshot below.
+            for queue in 2..=capacity {
+                if !children.remove(&(*id, root.handle | queue)) {
+                    break;
+                }
+            }
+        }
         if let Some(master) = dev.master {
             let parent = out.links.get(&master).ok_or(Invalid)?;
             if parent.kind.as_deref() != Some("bridge") || parent.master.is_some() {
@@ -302,7 +357,10 @@ pub(super) fn snapshot(deadline: Instant) -> Result<Inventory> {
             }
         }
     }
-    Ok(out)
+    if !children.is_empty() {
+        return Err(Invalid);
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -342,6 +400,9 @@ mod tests {
         q[12..16].fill(255);
         q.extend([7, 0, 1, 0, b'm', b'q', 0, 0]);
         assert!(qdisc(&q).is_ok());
+        q[0] = 1;
+        assert!(qdisc(&q).is_err());
+        q[0] = 0;
         for attr in [
             [5, 0, 12, 0, 2, 0, 0, 0],
             [8, 0, 13, 0, 1, 0, 0, 0],
@@ -366,5 +427,85 @@ mod tests {
         let last = dev.len() - 2;
         dev[last] = 7;
         assert!(link(&dev).is_err());
+    }
+
+    #[test]
+    fn rejects_partial_or_ambiguous_mq() {
+        let mut out = Inventory::default();
+        out.links.insert(1, port());
+        let child = |parent, handle| Qdisc {
+            index: 1,
+            parent,
+            handle,
+            kind: "fq_codel".into(),
+        };
+        out.qdiscs.push(Qdisc {
+            index: 1,
+            parent: u32::MAX,
+            handle: 0x10000,
+            kind: "mq".into(),
+        });
+        assert!(validate(&out).is_err());
+        out.qdiscs.extend([child(0x10001, 0), child(0x10002, 0)]);
+        assert!(validate(&out).is_ok());
+        for bad in [
+            child(0x10001, 0),
+            child(0x20003, 0),
+            child(0x10000, 0),
+            child(0x10003, 0x10000),
+            child(0x10003, 1),
+            child(0x10004, 0),
+        ] {
+            out.qdiscs.push(bad);
+            assert!(validate(&out).is_err());
+            out.qdiscs.pop();
+        }
+        out.qdiscs.push(child(0x10003, 0x20000));
+        assert!(validate(&out).is_ok());
+        out.qdiscs.push(child(0x10004, 0x20000));
+        assert!(validate(&out).is_err());
+        out.qdiscs.pop();
+        out.qdiscs.push(child(0x10004, 0));
+        assert!(validate(&out).is_ok());
+        out.qdiscs.push(child(0x10005, 0));
+        assert!(validate(&out).is_err());
+    }
+
+    fn port() -> Link {
+        Link {
+            name: "port".into(),
+            kind: None,
+            hardware_type: 1,
+            flags: 1,
+            operstate: 6,
+            carrier: true,
+            master: None,
+            peer: None,
+            peer_netns: None,
+            vlan_filtering: None,
+            vlan_id: None,
+            qdisc: "mq".into(),
+            hardware_address: vec![],
+            tx_queues: Some(4),
+        }
+    }
+    #[test]
+    fn rejects_orphan_slave_data() {
+        assert!(link_info(
+            &[9, 0, 1, 0, b'v', b'e', b't', b'h', 0, 0, 0, 0, 4, 0, 5, 0],
+            &mut port()
+        )
+        .is_err())
+    }
+    #[test]
+    fn rejects_reserved_vlan() {
+        assert!(link_info(
+            &[
+                9, 0, 1, 0, b'v', b'l', b'a', b'n', 0, 0, 0, 0, 12, 0, 2, 0, 6, 0, 1, 0, 255, 15,
+                0, 0
+            ],
+            &mut port()
+        )
+        .is_err())
     }
 }

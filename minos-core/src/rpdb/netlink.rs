@@ -2,6 +2,7 @@
 pub(crate) enum Dump {
     Addresses(u8),
     Qdiscs,
+    Filters { index: u32, parent: u32 },
     Links,
     Rules(u8),
     Routes(u8),
@@ -181,6 +182,7 @@ impl Dump {
             Self::Links => libc::RTM_NEWLINK,
             Self::Addresses(_) => libc::RTM_NEWADDR,
             Self::Qdiscs => libc::RTM_NEWQDISC,
+            Self::Filters { .. } => libc::RTM_NEWTFILTER,
             Self::Rules(_) => libc::RTM_NEWRULE,
             Self::Routes(_) => libc::RTM_NEWROUTE,
         }
@@ -190,7 +192,7 @@ impl Dump {
             return Err(Limit);
         }
         match self {
-            Self::Addresses(_) | Self::Qdiscs => return Err(Invalid),
+            Self::Addresses(_) | Self::Qdiscs | Self::Filters { .. } => return Err(Invalid),
             Self::Links => {
                 let mut dev = None;
                 attributes(data.get(16..).ok_or(Invalid)?, |k, v| {
@@ -273,15 +275,24 @@ fn request(dump: Dump, seq: u32) -> Vec<u8> {
         Dump::Links => (libc::RTM_GETLINK, 0),
         Dump::Addresses(f) => (libc::RTM_GETADDR, f),
         Dump::Qdiscs => (libc::RTM_GETQDISC, 0),
+        Dump::Filters { .. } => (libc::RTM_GETTFILTER, 0),
         Dump::Rules(f) => (libc::RTM_GETRULE, f),
         Dump::Routes(f) => (libc::RTM_GETROUTE, f),
     };
-    let len: u32 = if matches!(dump, Dump::Qdiscs) { 36 } else { 20 };
+    let len: u32 = if matches!(dump, Dump::Qdiscs | Dump::Filters { .. }) {
+        36
+    } else {
+        20
+    };
     let mut bytes = vec![0; len as usize];
     bytes[..4].copy_from_slice(&len.to_ne_bytes());
     bytes[4..6].copy_from_slice(&kind.to_ne_bytes());
     bytes[6..8].copy_from_slice(&((libc::NLM_F_REQUEST | libc::NLM_F_DUMP) as u16).to_ne_bytes());
     bytes[8..12].copy_from_slice(&seq.to_ne_bytes());
+    if let Dump::Filters { index, parent } = dump {
+        bytes[20..24].copy_from_slice(&index.to_ne_bytes());
+        bytes[28..32].copy_from_slice(&parent.to_ne_bytes());
+    }
     bytes[16] = family;
     bytes
 }
