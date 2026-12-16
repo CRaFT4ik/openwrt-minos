@@ -20,19 +20,19 @@
 
 **Files:** minos-core/src/rescue*, minos-core/src/lib.rs, focused tests and lab/test_rescue.py, minimal shared observation changes if necessary.
 
-- [ ] Red tests exercising actual forwarding and return paths, standalone nft loss and routing rule loss separately, established flows, duplicate/foreign state, partial installation, ownership and replay after writer death. Use independent controls, no user network. Establish the exact supported baseline and distinguish unready boot from protected steady state.
-- [ ] Implement small deterministic install and observe primitives. Minimal fallback with no implicit WAN trust, safe repeat under writer lock, exact preflight and readback, verify routing precedence and interface assumptions. No production release path yet. Commit.
+- [x] Red tests exercising actual forwarding and return paths, standalone nft loss and routing rule loss separately, established flows, duplicate/foreign state, partial installation, ownership and replay after writer death. Use independent controls, no user network. Establish the exact supported baseline and distinguish unready boot from protected steady state.
+- [x] Implement small deterministic install and observe primitives. Minimal fallback with no implicit WAN trust, safe repeat under writer lock, exact preflight and readback, verify routing precedence and interface assumptions. No production release path yet. Commit.
 
 ### Task 2. OpenWrt startup and uplink ordering
 
 **Files:** minos-cli/src/bin/*, minos-core/src/rescue*, openwrt/*, lab/* and documentation.
 
-- [ ] Test actual cold boot, stopped controller, absent Xray, limited storage, boot gate failure, netifd and fw4 reload/restart, isolated loss of either barrier and maintenance including upgrade/disable. Continuous independent WAN and SSH probes. Explicitly establish what happens if an early executable or hook is absent.
-- [ ] Implement separate minimal disabled-by-default early service and guarded uplink sequencing with verified commissioning requirements. No startup depending on LuCI, DNS or Xray. Prove SSH works with WAN up before Xray. Fail safely on unsupported topology. Commit.
+- [x] Test actual cold boot, stopped controller, absent Xray, limited storage, boot gate failure, netifd and fw4 reload/restart, isolated loss of either barrier and maintenance including upgrade/disable. Continuous independent WAN and SSH probes. Explicitly establish what happens if an early executable or hook is absent.
+- [x] Implement separate minimal disabled-by-default early service and guarded uplink sequencing with verified commissioning requirements. No startup depending on LuCI, DNS or Xray. Prove SSH works with WAN up before Xray. Fail safely on unsupported topology. Commit.
 
 ### Task 3. Verified handoff to switching
 
 **Files:** minos-core/src/{transaction,rescue,service}*, lab/*, README.md, docs/luci.md and OpenWrt packaging notes.
 
-- [ ] Prove the recovery and application paths under actual independent guards with non-overlapping ownership, both directions of the Kill Switch toggle, controller loss and stale evidence. Test release refusal for a partial handoff. Preserve explicit exemptions including Docker and published responses where verified and ensure Xray loss cannot affect SSH.
-- [ ] Bind barrier to the transaction writer and exact replacement evidence. Exercise in disposable guests. Document activation prerequisites and exclusions. Keep production inactive until subsequent integration and final approval. Run regression suite and independent whole-branch review.
+- [x] Prove the recovery and application paths under actual independent guards with non-overlapping ownership, both directions of the Kill Switch toggle, controller loss and stale evidence. Test release refusal for a partial handoff. Preserve explicit exemptions including Docker and published responses where verified and ensure Xray loss cannot affect SSH.
+- [x] Bind barrier to the transaction writer and exact replacement evidence. Exercise in disposable guests. Document activation prerequisites and exclusions. Keep production inactive until subsequent integration and final approval. Run regression suite and independent whole-branch review.

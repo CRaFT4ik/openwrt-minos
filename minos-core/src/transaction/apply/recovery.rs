@@ -53,6 +53,9 @@ impl Runtime for Interrupted {
     fn complete(&mut self, phase: Completion<'_>) -> Decision {
         assert!(phase.committed() && !phase.selected().kill_switch);
         phase.check().unwrap();
+        if self.mode == "factory-uncertain" {
+            return Decision::Uncertain;
+        }
         if self.mode == "factory-after" {
             cut("after");
         }
@@ -94,6 +97,7 @@ pub(super) fn run() {
         mode.as_str(),
         "factory-stale"
             | "factory-weakened"
+            | "factory-uncertain"
             | "factory-partial"
             | "factory-prepare"
             | "factory-before"
@@ -200,6 +204,32 @@ pub(super) fn run() {
             submit["acknowledge_disarm"] = json!(true);
         }
         let result = edit(Method::Submit, submit);
+        if mode == "factory-uncertain" {
+            assert!(matches!(
+                result,
+                Err(service::Error::Uncertain | service::Error::Unavailable)
+            ));
+            let latched = || {
+                let end = Instant::now() + Duration::from_secs(30);
+                loop {
+                    match service::call(&dir, Method::Status, None, None, "{}") {
+                        Err(service::Error::Uncertain) => break,
+                        Err(service::Error::Busy | service::Error::Unavailable)
+                            if Instant::now() < end =>
+                        {
+                            std::thread::sleep(Duration::from_millis(100))
+                        }
+                        _ => panic!("expected a live quarantined controller"),
+                    }
+                }
+            };
+            latched();
+            checkpoint(true, "quarantined");
+            latched();
+            stop.store(true, Ordering::Release);
+            worker.join().unwrap();
+            return;
+        }
         assert!(matches!(
             result,
             Ok(service::Reply::Submitted { .. }) | Err(service::Error::Unavailable)
