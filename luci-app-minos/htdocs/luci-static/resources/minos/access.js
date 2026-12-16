@@ -2,6 +2,7 @@
 'require baseclass';
 'require minos.routes as routing';
 'require minos.profiles as profiles';
+'require minos.sources as sources';
 
 function text(value) {
 	return document.createTextNode(String(value));
@@ -28,6 +29,7 @@ function portList(selector) {
 	return selector.ports.map(r => r.start === r.end ? r.start : r.start + '-' + r.end).join(', ');
 }
 function describe(item) {
+	if ((item.kind && !item.bind) || Object.keys(item).length === 1) return sources.describe(item);
 	if (item.resolver || item.schedule) return profiles.describe(item,routeName);
 	if (item.alternatives || item.bindings) return routing.describe(item,{sourceList,portList,routeName});
 	const enabled = item.enabled ? 'Включено' : 'Выключено';
@@ -98,6 +100,8 @@ function selectorFields(node, s = {sources:[],ports:[],transport:'both'}) {
 function fields(section, current, refs) {
 	const form = E('div', { 'class':'minos-fields' });
 	const {field,input,select} = controls(form);
+	if (section === 'node_details' || section === 'feeds')
+		return sources.fields(section,current,refs,{form,field,input,select});
 	if (profiles.tabs.some(([key])=>key===section))
 		return [form,profiles.fields(section,current,refs,{form,field,input,select,routeName,canonicalBind})];
 	const id = input('Идентификатор', current?.id ?? '', 'Латинские буквы, цифры, дефис, точка или подчёркивание.');
@@ -161,7 +165,8 @@ return baseclass.extend({
 		const node = E('section',{id:'minos-access'},[tools,message,body]);
 		let epoch = 0, section, base, state, pending = false, approval, expiry, fresh = 0, reconciliation;
 		const tabs = [['acls','Правила доступа'],['listeners','Локальные прокси'],
-			['rules','Правила маршрутизации'],['route_profiles','Профили маршрутизации'],...profiles.tabs];
+			['rules','Правила маршрутизации'],['route_profiles','Профили маршрутизации'],
+			['node_details','Узлы'],['feeds','Источники подписок'],...profiles.tabs];
 		const freshForApply = () => state?.canApply && state.revision === base && Date.now() < fresh && !document.hidden;
 		function invalidate() {
 			epoch++;
@@ -179,6 +184,7 @@ return baseclass.extend({
 				['no_changes','Настройки не изменились.'],
 				['rejected','Изменение отклонено. Сохранены прежние настройки.'],
 				['scope','Укажите мост или источники для исключения.'],
+				['secure','Для ввода приватных данных нужен защищённый доступ.'],
 				['oversize','Изменение больше 4096 байт. Разделите условия между несколькими правилами.'],
 				['duplicate','Правило повторяется в профиле. Уберите повтор или выберите другое правило.'],
 				['invalid','Проверьте значения полей и диапазоны портов.'],
@@ -249,7 +255,9 @@ return baseclass.extend({
 			try {
 				const rows = await read(key,ticket);
 				if (ticket !== epoch) return;
-				message.textContent = notice || (key === 'dns_profiles' ? 'Проверьте доступность выбранного источника и привяжите профиль в правилах доступа.' :
+				message.textContent = notice || (key === 'node_details' ? 'Узлы из подписок обновляются вместе с источником.' :
+					key === 'feeds' ? 'Новые источники создаются без автоматической загрузки. Расписание задаётся в разделе «Подписки».' :
+					key === 'dns_profiles' ? 'Проверьте доступность выбранного источника и привяжите профиль в правилах доступа.' :
 					key === 'subscription_schedules' ? 'Расписания существующих подписок. Адреса и фильтры сохранятся без изменений.' :
 					key === 'updates' ? 'Сохранённое расписание не подтверждает запуск обновлений.' :
 					key === 'rules' ? 'После создания правила укажите его маршрут в профиле.' :
@@ -263,7 +271,7 @@ return baseclass.extend({
 				rows.forEach((item,index)=>{
 					const actions = E('div',{'class':'minos-tools'});
 					const row = E('article',{},[E('strong',{},text(item.id)),E('p',{},text(describe(item))),actions]);
-					if (api.edit) {
+					if (api.edit && !(key==='node_details' && item.subscription)) {
 						const op = (op,index) => review({section,op,id:item.id,...(index == null ? {} : {index})}, item);
 						actions.append(button('Изменить',()=>edit(item,index,rows)));
 						if (key === 'acls' && index) actions.append(button('Выше',()=>op('move',index-1)));
@@ -285,7 +293,7 @@ return baseclass.extend({
 				const refs = {existing:rows.map(r=>r.id)};
 				const needs = {acls:['profiles','dns'],listeners:['profiles','nodes'],rules:[],
 					route_profiles:['profiles','nodes','rule_ids'],dns_profiles:['nodes','profiles'],
-					subscription_schedules:['nodes'],updates:['nodes']};
+					subscription_schedules:['nodes'],updates:['nodes'],node_details:['profiles'],feeds:[]};
 				for (const key of needs[section])
 					refs[key] = await read(key,ticket);
 				if (ticket !== epoch) return;
@@ -294,14 +302,14 @@ return baseclass.extend({
 				body.append(form,E('div',{'class':'minos-tools'},[
 					button('Проверить',()=>{
 						try {
-							const next = value();
-							review({section,op:item?'replace':'insert',id:next.id,...(item?{}:{index}),value:next},item);
+							const {private:secret,...next} = value();
+							review({section,op:item?'replace':'insert',id:next.id,...(item?{}:{index}),value:next},item,secret);
 						} catch (error) { fail(error); }
 					},true),button('Отменить',()=>open(section))
 				]));
 			} catch (error) { if (epoch === ticket) fail(error); }
 		}
-		async function review(row,old) {
+		async function review(row,old,secret) {
 			if (pending) return;
 			if (!state) return fail('unavailable');
 			const ticket = ++epoch;
@@ -311,6 +319,7 @@ return baseclass.extend({
 				await api.authorize();
 				if (ticket !== epoch) return;
 				const payload = {version:1,base_revision:revision,patch:{row}};
+				if (secret) payload.private = secret;
 				if (new TextEncoder().encode(JSON.stringify(payload)).length > 4096) throw 'oversize';
 				const reply = await api.review(payload);
 				if (ticket !== epoch) return;
@@ -327,7 +336,14 @@ return baseclass.extend({
 				body.replaceChildren();
 				if (old) body.append(E('p',{},text('Сейчас · ' + describe(old))));
 				if (row.value) body.append(E('p',{},text('После применения · ' + describe(row.value))));
-				body.append(E('p',{},section === 'dns_profiles' ? 'Проверьте маршрут DNS и доступность серверов. Ошибка может нарушить разрешение имён.' :
+				if (old && row.value?.kind === 'vless') body.append(E('p',{},
+					'Ссылка полностью заменит параметры VLESS. Тайм-аут составит 60 с. Фрагментация и шум выключатся. Отпечаток будет взят из ссылки без прежнего переопределения.'));
+				if (row.value?.kind === 'feed') body.append(E('p',{},old ?
+					'Новый адрес будет использоваться при следующей загрузке. Существующее расписание сохранится.' :
+					'Автоматическая загрузка выключена. Расписание можно задать отдельно.'));
+				body.append(E('p',{},section === 'feeds' || section === 'node_details' ?
+					'Проверьте идентификатор. Изменение затронет все связанные профили. Ссылки и адреса скрыты.' :
+					section === 'dns_profiles' ? 'Проверьте маршрут DNS и доступность серверов. Ошибка может нарушить разрешение имён.' :
 					section === 'updates' || section === 'subscription_schedules' ? 'Проверьте время, маршрут и разрешение автоматического применения.' :
 					section === 'rules' || section === 'route_profiles' ?
 					'Изменение затронет все связанные профили. Прямой маршрут выводит трафик без VPN.' :

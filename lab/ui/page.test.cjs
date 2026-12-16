@@ -21,11 +21,15 @@ test('menu entry needs read permission', () => {
 	assert.deepEqual(entry.depends, { acl: ['minos-read'] });
 });
 
-async function open(t, { width = 1100, missing = '', mode = '' } = {}) {
+async function open(t, { width = 1100, missing = '', mode = '', secure = false } = {}) {
 	const p = await browser.newPage({ viewport: { width, height: 800 }, locale: 'ru' });
 	t.after(() => p.close());
 	p.setDefaultTimeout(2500);
 	await p.route('**/*', route => route.abort());
+	if (secure) {
+		await p.route('https://router.invalid/',route=>route.fulfill({contentType:'text/html',body:'<!doctype html>'}));
+		await p.goto('https://router.invalid/');
+	}
 	await p.setContent('<!doctype html><html lang="ru"><body><div class="container" id="maincontent"><div id="view"></div></div></body></html>');
 	for (const sheet of width < 768 ? ['cascade', 'mobile'] : ['cascade'])
 		await p.addStyleTag({ path: asset('bootstrap-light-' + sheet + '.css') });
@@ -37,6 +41,7 @@ async function open(t, { width = 1100, missing = '', mode = '' } = {}) {
 		'minos/access.js': fs.existsSync(app+'minos/access.js') ? fs.readFileSync(app+'minos/access.js','utf8') : '',
 		'minos/routes.js': fs.existsSync(app+'minos/routes.js') ? fs.readFileSync(app+'minos/routes.js','utf8') : '',
 		'minos/profiles.js': fs.existsSync(app+'minos/profiles.js') ? fs.readFileSync(app+'minos/profiles.js','utf8') : '',
+		'minos/sources.js': fs.existsSync(app+'minos/sources.js') ? fs.readFileSync(app+'minos/sources.js','utf8') : '',
 		'rpc.js': "'use strict';'require baseclass';return baseclass.extend({declare(options){return (...args)=>window.rpcCall(options,args)}});"
 	};
 	await p.evaluate(async ({ sources, revision, missing, mode }) => {
@@ -99,6 +104,8 @@ async function accessPanel(t, options) {
 	const p = await open(t,options);
 	await p.evaluate(() => {
 		window.data = {
+			feeds:[{id:'eVPN'}],node_details:[{id:'exit',subscription:'eVPN',kind:'vless_reality_vision',
+				insecure:false,profile:null,fingerprint:'chrome'}],
 			dns_profiles:[{id:'local',resolver:'system',intercept_53:true,block_853:true,
 				fake_dns:false,bootstrap:[],hosts:[],edns_subnet:null}],
 			subscription_schedules:[{id:'eVPN',schedule:{automatic:true,check:true,weekday:'friday',
@@ -133,6 +140,74 @@ async function accessPanel(t, options) {
 	});
 	return [p,p.locator('#minos-access')];
 }
+
+test('sources-panel protects managed nodes and excludes private values from review or submission',async t=>{
+	const [p,area] = await accessPanel(t,{secure:true,width:360});
+	await area.getByText('Узлы',{exact:true}).click();
+	await area.getByText(/eVPN/).first().waitFor();
+	assert.equal(await area.getByRole('button',{name:'Удалить'}).count(),0);
+	await area.getByRole('button',{name:'Добавить'}).click();
+	await area.getByLabel('Идентификатор').fill('manual');
+	const input = area.getByLabel('Ссылка VLESS');
+	assert.equal(await input.getAttribute('type'),'password');
+	await input.fill('vless://fixture-marker@node.invalid:443');
+	await area.getByRole('button',{name:'Проверить'}).click();
+	await area.getByRole('checkbox',{name:/Подтверждаю/}).check();
+	assert.equal(await p.evaluate(()=>document.body.innerHTML.includes('fixture-marker')),false);
+	assert.equal(await input.count(),0);
+	assert.deepEqual(await p.evaluate(()=>change.value),{id:'manual',kind:'vless'});
+	await area.getByRole('button',{name:'Применить'}).click();
+	await p.waitForFunction(()=>window.accepted);
+	assert.deepEqual(await p.evaluate(()=>calls.filter(c=>JSON.stringify(c.args).includes('fixture-marker')).map(c=>c.method)),['review']);
+});
+
+test('sources-panel never sends hidden form data when switching from VLESS to a shunt',async t=>{
+	const [p,area] = await accessPanel(t,{secure:true});
+	await area.getByText('Узлы',{exact:true}).click();
+	await area.getByRole('button',{name:'Добавить'}).click();
+	await area.getByLabel('Идентификатор').fill('other');
+	await area.getByLabel('Ссылка VLESS').fill('vless://fixture-marker@node.invalid:443');
+	await area.getByLabel('Тип узла').selectOption('shunt');
+	await area.getByRole('button',{name:'Проверить'}).click();
+	await area.getByRole('checkbox',{name:/Подтверждаю/}).waitFor();
+	assert.equal(await p.evaluate(()=>JSON.stringify(calls).includes('fixture-marker')),false);
+	assert.deepEqual(await p.evaluate(()=>change.value),{id:'other',kind:'shunt',profile:'main'});
+});
+
+test('sources-panel replacement warns about effects on manual node settings',async t=>{
+	const [p,area] = await accessPanel(t,{secure:true});
+	await p.evaluate(()=>data.node_details[0].subscription=null);
+	await area.getByText('Узлы',{exact:true}).click();
+	await area.getByRole('button',{name:'Изменить'}).click();
+	assert.ok(await area.getByLabel('Тип узла').isDisabled());
+	await area.getByLabel('Ссылка VLESS').fill('vless://fixture-marker@node.invalid:443');
+	await area.getByRole('button',{name:'Проверить'}).click();
+	await area.getByRole('checkbox',{name:/Подтверждаю/}).waitFor();
+	assert.match(await area.innerText(),/60 с/);
+	assert.match(await area.innerText(),/фрагментац/i);
+});
+
+test('sources-panel refuses private entry over an insecure origin',async t=>{
+	const [p,area]=await accessPanel(t);
+	await area.getByText('Источники подписок',{exact:true}).click();
+	await area.getByRole('button',{name:'Изменить'}).click();
+	await area.getByText(/через HTTPS/).waitFor();
+	assert.equal(await area.locator('input[type=password]:enabled').count(),0);
+	assert.ok(!await p.evaluate(()=>window.change));
+});
+
+test('sources-panel erases private URL after rejected review',async t=>{
+	const [p,area]=await accessPanel(t,{secure:true});
+	await area.getByText('Источники подписок',{exact:true}).click();
+	await area.getByRole('button',{name:'Изменить'}).click();
+	const input = area.getByLabel('URL подписки');
+	await input.fill('https://feed.invalid/list?key=fixture-marker');
+	await p.evaluate(()=>window.mismatch=true);
+	await area.getByRole('button',{name:'Проверить'}).click();
+	await area.getByText(/не совпадает/).waitFor();
+	assert.equal(await input.inputValue(),'');
+	assert.equal(await p.evaluate(()=>document.body.innerHTML.includes('fixture-marker')),false);
+});
 
 test('profiles-panel DNS selects the three loopback proxies and preserves host records',async t=>{
 	const [p,area] = await accessPanel(t,{width:320});
