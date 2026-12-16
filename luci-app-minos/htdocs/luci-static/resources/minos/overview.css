@@ -90,6 +90,16 @@ html[data-darkmode="true"] #minos-overview {
 }
 
 #minos-overview .minos-actions { justify-content: flex-end; }
+#minos-overview .minos-guide { border-top: 1px solid var(--minos-rule); }
+#minos-overview .minos-guide summary {
+	color: var(--minos-accent);
+	cursor: pointer;
+	padding: .85rem 0;
+	font-weight: 600;
+}
+#minos-overview .minos-guide dl { margin: .75rem 0 0; max-width: 76ch; }
+#minos-overview .minos-guide dt { font-weight: 600; }
+#minos-overview .minos-guide dd { margin: .25rem 0 1rem; }
 #minos-overview button { min-height: 2.4rem; }
 
 /* Keep confirmation clear of the previous review button's pointer target. */
