@@ -1,0 +1,292 @@
+//! Pure compiler. The caller inventories both families under the apply lock,
+//! checks nft_batch, executes rpdb in order, then commits nft_batch atomically.
+//! Before activation the system reader must verify priority zero is local,
+//! internal links are attached to the supplied prefixes, offload is disabled
+//! and effective rp_filter is zero for forwarded return paths. Linux reverse
+//! validation there sees a protected iif without the forward packet's mark.
+//! Reject incompatible configurations without modifying system settings.
+//! Treat any other producer of these mark bits (including tc and restores)
+//! as a reservation. Unknown ownership or unsupported selectors must fail
+//! inventory collection. The JSON example consumes synthetic snapshots only.
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
+use std::net::IpAddr;
+
+const LOCAL: u32 = 21001;
+const INTERNAL: u32 = 21002;
+const RESUME: u32 = 100;
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Link {
+    pub dev: String,
+    pub network: IpAddr,
+    pub prefix: u8,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Policy {
+    pub bypass: Vec<String>,
+    pub internal: Vec<Link>,
+    pub intercept: u32,
+    pub trusted: u32,
+    pub socket: u32,
+}
+
+impl Default for Policy {
+    fn default() -> Self {
+        Self {
+            bypass: vec![],
+            internal: vec![],
+            intercept: 1 << 24,
+            trusted: 1 << 25,
+            socket: 1 << 26,
+        }
+    }
+}
+
+impl Policy {
+    fn mask(&self) -> u32 {
+        self.intercept | self.trusted | self.socket
+    }
+
+    pub fn clear_owned(&self, value: u32) -> u32 {
+        value & !self.mask()
+    }
+
+    fn validate(&self) -> Result<(), Error> {
+        if self.mask().count_ones() != 3
+            || ![self.intercept, self.trusted, self.socket]
+                .iter()
+                .all(|n| n.is_power_of_two())
+        {
+            return Err(Error::Marks);
+        }
+        let mut names = BTreeSet::new();
+        for name in &self.bypass {
+            validate_name(name)?;
+            if !names.insert(name) {
+                return Err(Error::Interface);
+            }
+        }
+        let mut nets = BTreeSet::new();
+        for link in &self.internal {
+            validate_name(&link.dev)?;
+            let valid = match link.network {
+                IpAddr::V4(addr) => {
+                    link.prefix > 0
+                        && link.prefix <= 32
+                        && u32::from(addr).trailing_zeros() >= 32 - u32::from(link.prefix)
+                }
+                IpAddr::V6(addr) => {
+                    link.prefix > 0
+                        && link.prefix <= 128
+                        && u128::from(addr).trailing_zeros() >= 128 - u32::from(link.prefix)
+                }
+            };
+            if !valid || !nets.insert((link.network, link.prefix)) {
+                return Err(Error::Network);
+            }
+        }
+        Ok(())
+    }
+}
+
+fn validate_name(s: &str) -> Result<(), Error> {
+    if s.len() > 15
+        || matches!(s, "lo" | "." | ".." | "")
+        || s.starts_with('-')
+        || !s
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+    {
+        return Err(Error::Interface);
+    }
+    Ok(())
+}
+
+#[derive(Debug)]
+pub enum Error {
+    Marks,
+    Interface,
+    Network,
+    Foreign,
+    Ownership,
+}
+
+#[derive(Clone, Copy)]
+pub enum Family {
+    V4,
+    V6,
+}
+
+/// Normalize foreign selectors conservatively. Any overlap with a reserved
+/// priority, referenced table or mark bit conflicts even for a narrow iif.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Rule {
+    pub priority: u32,
+    pub table: Option<u32>,
+    pub mask: u32,
+}
+
+#[derive(Default, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Foreign {
+    /// Exclude only the verified built-in local rule and verified owned objects.
+    pub rules: Vec<Rule>,
+    pub tables: Vec<u32>,
+    pub reserved_bits: u32,
+}
+
+#[derive(Default, Debug, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Nft {
+    #[default]
+    Absent,
+    Owned,
+    Foreign,
+}
+
+#[derive(Default, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Inventory {
+    pub v4: Foreign,
+    pub v6: Foreign,
+    pub nft: Nft,
+    /// Exact canonical argv reconstructed from active objects with verified
+    /// ownership. A protocol number alone is insufficient proof.
+    pub owned: Vec<Vec<String>>,
+}
+
+impl Inventory {
+    pub fn family_mut(&mut self, f: Family) -> &mut Foreign {
+        match f {
+            Family::V4 => &mut self.v4,
+            Family::V6 => &mut self.v6,
+        }
+    }
+}
+
+#[derive(Debug, Serialize)]
+pub struct Plan {
+    pub nft_batch: String,
+    pub rpdb: Vec<Vec<String>>,
+}
+
+pub fn compile(p: &Policy, observed: &Inventory) -> Result<Plan, Error> {
+    p.validate()?;
+    if matches!(observed.nft, Nft::Foreign) {
+        return Err(Error::Ownership);
+    }
+    for foreign in [&observed.v4, &observed.v6] {
+        if foreign.reserved_bits & p.mask() != 0
+            || foreign
+                .tables
+                .iter()
+                .any(|t| matches!(*t, LOCAL | INTERNAL))
+            || foreign.rules.iter().any(|r| {
+                r.priority <= RESUME
+                    || matches!(r.table, Some(LOCAL | INTERNAL))
+                    || r.mask & p.mask() != 0
+            })
+        {
+            return Err(Error::Foreign);
+        }
+    }
+    let mut existing: BTreeSet<_> = observed.owned.iter().collect();
+    if existing.len() != observed.owned.len() {
+        return Err(Error::Ownership);
+    }
+    let mut rpdb = commands(p);
+    rpdb.retain(|cmd| !existing.remove(cmd));
+    if !existing.is_empty() {
+        return Err(Error::Ownership);
+    }
+    Ok(Plan {
+        nft_batch: batch(p, &observed.nft),
+        rpdb,
+    })
+}
+
+fn commands(p: &Policy) -> Vec<Vec<String>> {
+    let mut out = vec![];
+    let mut add = |cmd: String| out.push(cmd.split_ascii_whitespace().map(str::to_owned).collect());
+    // Install local continuation before terminal denial in each family.
+    // goto preserves later policy rules for ordinary router-originated packets.
+    for family in ["-4", "-6"] {
+        add(format!(
+            "ip {family} rule add priority {RESUME} nop protocol 242"
+        ));
+        add(format!(
+            "ip {family} rule add priority 12 iif lo goto {RESUME} protocol 242"
+        ));
+        add(format!(
+            "ip {family} rule add priority 15 prohibit protocol 242"
+        ));
+    }
+    for family in ["-4", "-6"] {
+        let proxy = format!("fwmark {:#x}/{:#x}", p.intercept, p.intercept);
+        add(format!(
+            "ip {family} rule add priority 11 {proxy} prohibit protocol 242"
+        ));
+        add(format!(
+            "ip {family} route add local default dev lo table {LOCAL} proto 242"
+        ));
+        add(format!(
+            "ip {family} rule add priority 10 {proxy} lookup {LOCAL} protocol 242"
+        ));
+        for link in &p.internal {
+            if link.network.is_ipv4() == (family == "-4") {
+                add(format!(
+                    "ip {family} route add {}/{} dev {} table {INTERNAL} proto 242",
+                    link.network, link.prefix, link.dev
+                ));
+            }
+        }
+        // Dedicated link routes. Loss of the link cannot fall through to main.
+        add(format!("ip {family} rule add priority 14 lookup {INTERNAL} suppress_prefixlength 0 protocol 242"));
+        add(format!(
+            "ip {family} rule add priority 13 fwmark {:#x}/{:#x} goto {RESUME} protocol 242",
+            p.trusted, p.trusted
+        ));
+    }
+    out
+}
+
+fn batch(p: &Policy, state: &Nft) -> String {
+    let mut s = String::new();
+    if matches!(state, Nft::Owned) {
+        s.push_str("delete table inet minos\n");
+    }
+    s.push_str("create table inet minos\n");
+    s.push_str(
+        "add chain inet minos pre { type filter hook prerouting priority -150; policy accept; }\n",
+    );
+    s.push_str(&format!(
+        "add rule inet minos pre iifname != \"lo\" meta mark set meta mark & {:#x}\n",
+        p.clear_owned(u32::MAX)
+    ));
+    for dev in &p.bypass {
+        s.push_str(&format!(
+            "add rule inet minos pre iifname \"{dev}\" meta mark set meta mark | {:#x}\n",
+            p.trusted
+        ));
+    }
+    s.push_str(
+        "add chain inet minos guard { type filter hook forward priority -150; policy drop; }\n",
+    );
+    s.push_str(&format!(
+        "add rule inet minos guard meta mark & {:#x} != 0 accept\n",
+        p.trusted
+    ));
+    for link in &p.internal {
+        let family = if link.network.is_ipv4() { "ip" } else { "ip6" };
+        s.push_str(&format!(
+            "add rule inet minos guard oifname \"{}\" {family} daddr {}/{} accept\n",
+            link.dev, link.network, link.prefix
+        ));
+    }
+    s
+}
