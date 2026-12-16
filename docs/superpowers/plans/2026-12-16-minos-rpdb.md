@@ -27,12 +27,12 @@
 
 **Files:** minos-core/src/{lib,rpdb}.rs, minos-core/src/rpdb/netlink.rs, minos-core/tests/rpdb.rs, lab/test_rpdb.py
 
-- [ ] Red tests for malformed records, truncated messages, sender, alignment, sequence, error, dump flags, duplicates, unexpectedly scoped rules, stable mixed-family inventories, and real policy rules and routes in isolated network namespaces.
-- [ ] Implement read-only bounded dumps of rules and routes for IPv4/IPv6 and link name/index resolution. Never issue mutating operations. Preserve semantic attributes needed for exact classification. Exercise ARM OpenWrt and WSL. Verify and commit.
+- [x] Red tests for malformed records, truncated messages, sender, alignment, sequence, error, dump flags, duplicates, unexpectedly scoped rules, stable mixed-family inventories, and real policy rules and routes in isolated network namespaces.
+- [x] Implement read-only bounded dumps of rules and routes for IPv4/IPv6 and link name/index resolution. Never issue mutating operations. Preserve semantic attributes needed for exact classification. Exercise ARM OpenWrt and WSL. Verify and commit.
 
 ### Task 2. Compare journal expectations and classify conflicts
 
 **Files:** minos-core/src/rpdb.rs, minos-core/src/rpdb/classify.rs, minos-core/src/transit.rs, minos-core/examples/rpdb_lab.rs, minos-core/tests/rpdb.rs, lab/test_rpdb.py
 
-- [ ] Red tests for verified ownership against expected outputs from validated transit policies, partial journal, foreign object in same slot, missing versus conflicting entries, changed suppression, masks, protocol, duplicate local rule, route and rule priorities, goto destinations, link identity, unknown attributes, both families and partial deletion. Include positive controls for cold/guarded/active and live reobservation.
-- [ ] Implement typed report and comparison to known journal entries generated from validated policy, rejecting conflict rather than taking ownership. Surface missing expected objects for guarded repair only. Require separate nft and foreign mark evidence to connect to the transit compiler. Verify real namespace tests and provide a read-only synthetic CLI for controller VM tests. Commit and request whole-branch review.
+- [x] Red tests for verified ownership against expected outputs from validated transit policies, partial journal, foreign object in same slot, missing versus conflicting entries, changed suppression, masks, protocol, duplicate local rule, route and rule priorities, goto destinations, link identity, unknown attributes, both families and partial deletion. Include positive controls for cold/guarded/active and live reobservation.
+- [x] Implement typed report and comparison to known journal entries generated from validated policy, rejecting conflict rather than taking ownership. Surface missing expected objects for guarded repair only. Require separate nft and foreign mark evidence to connect to the transit compiler. Verify real namespace tests and provide a read-only synthetic CLI for controller VM tests. Commit and request whole-branch review.
