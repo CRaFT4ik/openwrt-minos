@@ -154,6 +154,21 @@ test('routing-panel builds OR alternatives with GeoSite, GeoIP and explicit sour
 	assert.ok(await p.evaluate(()=>document.documentElement.scrollWidth<=innerWidth));
 });
 
+for (const add of [true,false]) test('routing-panel preserves duplicate protocols unless edited '+add,async t=>{
+	const [p,area] = await accessPanel(t);
+	await p.evaluate(()=>data.rules.push({id:'local',alternatives:[{
+		selector:{sources:[],ports:[],transport:'both',bridge:null},
+		domains:[],exclude_domains:[],ips:[],protocols:['http','http']
+	}]}));
+	await area.getByText('Правила маршрутизации',{exact:true}).click();
+	await area.getByRole('button',{name:'Изменить'}).click();
+	await area.getByLabel('Мост',{exact:true}).fill('br-lan');
+	if (add) await area.getByLabel('TLS',{exact:true}).check();
+	await area.getByRole('button',{name:'Проверить'}).click();
+	await area.getByRole('checkbox',{name:/Подтверждаю/}).waitFor();
+	assert.deepEqual(await p.evaluate(()=>change.value.alternatives[0].protocols),['http',add?'tls':'http']);
+});
+
 test('routing-panel refuses oversized drafts before RPC and keeps all text',async t=>{
 	const [p,area] = await accessPanel(t);
 	await area.getByText('Правила маршрутизации',{exact:true}).click();

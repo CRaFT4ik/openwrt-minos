@@ -88,7 +88,8 @@ function rule(parent, current, helpers) {
 		return () => {
 			const selected = checks.filter(([,el])=>el.checked).map(([id])=>id);
 			const original = a?.protocols ?? [];
-			const protocols = selected.length === original.length && original.every(id=>selected.includes(id)) ? original : selected;
+			const unchanged = selected.length === new Set(original).size && original.every(id=>selected.includes(id));
+			const protocols = unchanged ? original : selected;
 			return {selector:selector(),domains:lines(domains,false),exclude_domains:lines(exclude,false),ips:lines(ips,true),protocols};
 		};
 	},'Вариант','Добавить вариант',64,helpers.button,false);
