@@ -1,13 +1,14 @@
 //! One current-thread reactor per engine, with separate quotas per listener.
 //! No DNS, routing, or direct destination dials in this adapter.
 use super::{
+    packet,
     session::{Book, Control, Flow},
     wire::{self, Command, MAX_DATAGRAM},
 };
 use std::{
     cell::RefCell,
     io::{self, ErrorKind::InvalidData, Read},
-    net::{Ipv4Addr, SocketAddr},
+    net::{IpAddr, Ipv4Addr, SocketAddr},
     os::fd::{FromRawFd, OwnedFd},
     rc::Rc,
     sync::mpsc,
@@ -15,7 +16,7 @@ use std::{
     time::{Duration, Instant},
 };
 use tokio::{
-    io::{copy_bidirectional, unix::AsyncFd, AsyncReadExt, AsyncWriteExt},
+    io::{unix::AsyncFd, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
     net::{TcpListener, TcpStream, UdpSocket},
     sync::oneshot,
     task::{JoinSet, LocalSet},
@@ -141,6 +142,7 @@ fn bind(addr: SocketAddr) -> io::Result<(TcpListener, UdpSocket)> {
     };
     let tcp = socket(Type::STREAM)?;
     let udp = socket(Type::DGRAM)?;
+    packet::enable(&udp, addr)?;
     tcp.listen(64)?;
     Ok((
         TcpListener::from_std(tcp.into())?,
@@ -161,7 +163,7 @@ impl Drop for Lease {
 }
 
 enum Mode {
-    Tunnel(TcpStream),
+    Tunnel(TcpStream, bool),
     Control(Lease),
 }
 async fn negotiate(s: &mut TcpStream, f: &Front, book: &Sessions) -> io::Result<Mode> {
@@ -169,7 +171,7 @@ async fn negotiate(s: &mut TcpStream, f: &Front, book: &Sessions) -> io::Result<
     if first.is_ascii_uppercase() {
         let mut http = TcpStream::connect((LOOP, f.port + 1)).await?;
         http.write_u8(first).await?;
-        return Ok(Mode::Tunnel(http));
+        return Ok(Mode::Tunnel(http, true));
     }
     if first != 5 {
         return Err(InvalidData.into());
@@ -202,7 +204,7 @@ async fn negotiate(s: &mut TcpStream, f: &Front, book: &Sessions) -> io::Result<
     if cmd == Command::Connect {
         let mut up = f.upstream().await?;
         up.write_all(&req).await?;
-        return Ok(Mode::Tunnel(up));
+        return Ok(Mode::Tunnel(up, false));
     }
     let mut source = dest.socket().ok_or(InvalidData)?;
     let peer = s.peer_addr()?.ip();
@@ -213,13 +215,14 @@ async fn negotiate(s: &mut TcpStream, f: &Front, book: &Sessions) -> io::Result<
             source = SocketAddr::new(v4.ip().to_ipv6_mapped().into(), v4.port());
         }
     }
+    let local = s.local_addr()?.ip().to_canonical();
     let id = book
         .borrow_mut()
-        .open(peer, source, Instant::now())
+        .open_at(peer, source, Some(local), Instant::now())
         .ok_or(InvalidData)?;
     let lease = Lease(book.clone(), id);
     let mut reply = vec![5, 0, 0];
-    match s.local_addr()?.ip().to_canonical() {
+    match local {
         std::net::IpAddr::V4(v) => {
             reply.push(1);
             reply.extend(v.octets())
@@ -233,11 +236,74 @@ async fn negotiate(s: &mut TcpStream, f: &Front, book: &Sessions) -> io::Result<
     s.write_all(&reply).await?;
     Ok(Mode::Control(lease))
 }
+async fn pump(
+    mut reader: impl AsyncRead + Unpin,
+    mut writer: impl AsyncWrite + Unpin,
+    progress: &std::cell::Cell<tokio::time::Instant>,
+) -> io::Result<()> {
+    let mut buf = [0; 8192];
+    loop {
+        let n = reader.read(&mut buf).await?;
+        if n == 0 {
+            return writer.shutdown().await;
+        }
+        let mut bytes = &buf[..n];
+        while !bytes.is_empty() {
+            let sent = writer.write(bytes).await?;
+            if sent == 0 {
+                return Err(io::ErrorKind::WriteZero.into());
+            }
+            progress.set(tokio::time::Instant::now());
+            bytes = &bytes[sent..];
+        }
+    }
+}
+
+async fn tunnel(
+    s: impl AsyncRead + AsyncWrite,
+    up: impl AsyncRead + AsyncWrite,
+    http: bool,
+    idle: Duration,
+    drain: Duration,
+) -> io::Result<()> {
+    use tokio::time::{sleep_until, Instant};
+    let (cr, cw) = tokio::io::split(s);
+    let (ur, uw) = tokio::io::split(up);
+    let start = Instant::now();
+    let progress = std::cell::Cell::new(start);
+    let send = pump(cr, uw, &progress);
+    let receive = pump(ur, cw, &progress);
+    tokio::pin!(send, receive);
+    // Client FIN can precede a large download. Keep extending the idle
+    // deadline on progress. Upstream FIN gets a short upload drain so an
+    // abandoned client cannot hold a slot indefinitely.
+    let mut deadline = start + if http { drain } else { idle };
+    let mut client_closed = false;
+    loop {
+        tokio::select! {
+            result = &mut receive => {
+                result?;
+                if client_closed {return Ok(())}
+                return timeout(drain,send).await?
+            }
+            result = &mut send, if !client_closed => {
+                result?;
+                client_closed = true;
+            }
+            _ = sleep_until(deadline) => {
+                if progress.get() == start {return Ok(())}
+                deadline = progress.get() + idle;
+                if deadline <= Instant::now() {return Ok(())}
+            }
+        }
+    }
+}
+
 async fn client(mut s: TcpStream, f: Rc<Front>, book: Sessions) -> io::Result<()> {
     s.set_nodelay(true)?;
     match timeout(HANDSHAKE, negotiate(&mut s, &f, &book)).await?? {
-        Mode::Tunnel(mut up) => {
-            copy_bidirectional(&mut s, &mut up).await?;
+        Mode::Tunnel(mut up, http) => {
+            tunnel(&mut s, &mut up, http, Duration::from_secs(300), HANDSHAKE).await?;
         }
         Mode::Control(lease) => {
             let mut tick = interval(Duration::from_secs(1));
@@ -276,6 +342,7 @@ async fn replies(
     book: Sessions,
     id: Flow,
     cancel: oneshot::Receiver<()>,
+    local: IpAddr,
 ) {
     let mut buf = vec![0; MAX_DATAGRAM + 1];
     tokio::pin!(cancel);
@@ -292,7 +359,7 @@ async fn replies(
         };
         let client = book.borrow_mut().reply(id, peer, &dest, Instant::now());
         if let Some(addr) = client {
-            let _ = udp.try_send_to(&buf[..n], addr);
+            let _ = packet::send(&udp, &buf[..n], addr, local);
         }
     }
     book.borrow_mut().remove(id);
@@ -303,6 +370,7 @@ async fn replies(
 async fn forward(
     packet: &[u8],
     addr: SocketAddr,
+    local: IpAddr,
     f: &Front,
     book: &Sessions,
     udp: &Rc<UdpSocket>,
@@ -312,7 +380,7 @@ async fn forward(
         return;
     };
     let now = Instant::now();
-    let Some(id) = book.borrow_mut().reserve(addr, dest, now) else {
+    let Some(id) = book.borrow_mut().reserve_at(addr, dest, Some(local), now) else {
         return;
     };
     if let Some(ch) = book.borrow_mut().resource(id, now) {
@@ -335,7 +403,39 @@ async fn forward(
     // Revalidate after the await in case the control closed during setup.
     if book.borrow_mut().install(id, peer, channel, Instant::now()) {
         let _ = sock.try_send(packet);
-        flows.spawn_local(replies(up, sock, udp.clone(), book.clone(), id, rx));
+        flows.spawn_local(replies(up, sock, udp.clone(), book.clone(), id, rx, local));
+    }
+}
+
+// Linux accept may report a pending network error from an individual
+// connection. Retry those without hiding a broken listening descriptor.
+async fn accepted(result: io::Result<(TcpStream, SocketAddr)>) -> io::Result<Option<TcpStream>> {
+    let e = match result {
+        Ok((socket, _)) => return Ok(Some(socket)),
+        Err(e) => e,
+    };
+    if matches!(
+        e.raw_os_error(),
+        Some(
+            libc::ECONNABORTED
+                | libc::EINTR
+                | libc::EPROTO
+                | libc::ENETDOWN
+                | libc::ENOPROTOOPT
+                | libc::EHOSTDOWN
+                | libc::ENONET
+                | libc::EHOSTUNREACH
+                | libc::EOPNOTSUPP
+                | libc::ENETUNREACH
+                | libc::EAGAIN
+                | libc::ENOBUFS
+                | libc::ENOMEM
+        )
+    ) {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        Ok(None)
+    } else {
+        Err(e)
     }
 }
 
@@ -351,15 +451,69 @@ async fn serve(tcp: TcpListener, udp: Rc<UdpSocket>, f: Rc<Front>) -> io::Result
             Some(res) = clients.join_next() => res.map_err(io::Error::other)?,
             Some(res) = flows.join_next() => res.map_err(io::Error::other)?,
             result = tcp.accept(), if clients.len() < 64 => {
-                let (s,_) = result?;
+                let Some(s) = accepted(result).await? else { continue };
                 let f = f.clone();
                 let b = book.clone();
                 clients.spawn_local(async move { let _ = client(s, f, b).await; });
             }
-            result = udp.recv_from(&mut buf) => {
-                let (n,addr) = result?;
-                forward(&buf[..n], addr, &f, &book, &udp, &mut flows).await;
+            result = packet::receive(&udp,&mut buf) => {
+                let Some((n,addr,local)) = result? else { continue };
+                forward(&buf[..n], addr,local, &f, &book, &udp, &mut flows).await;
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[tokio::test]
+    async fn client_fin_allows_progress_past_one_idle_period() {
+        let (mut client, s) = tokio::io::duplex(128);
+        let (up, mut engine) = tokio::io::duplex(128);
+        client.shutdown().await.unwrap();
+        let relay = tunnel(s, up, false, Duration::from_millis(150), HANDSHAKE);
+        let transfer = async {
+            for i in 0..6 {
+                tokio::time::sleep(Duration::from_millis(35)).await;
+                engine.write_u8(i).await.unwrap();
+                assert_eq!(client.read_u8().await.unwrap(), i)
+            }
+            engine.shutdown().await.unwrap();
+        };
+        let (result, ()) = tokio::join!(relay, transfer);
+        result.unwrap();
+    }
+
+    #[tokio::test]
+    async fn upstream_eof_drains_then_releases_open_client() {
+        let (mut client, s) = tokio::io::duplex(128);
+        let (up, mut engine) = tokio::io::duplex(128);
+        engine.shutdown().await.unwrap();
+        let relay = tunnel(s, up, false, IDLE, Duration::from_millis(50));
+        let transfer = async {
+            assert!(client.read_u8().await.is_err());
+            client.write_u8(42).await.unwrap();
+            assert_eq!(engine.read_u8().await.unwrap(), 42);
+        };
+        timeout(Duration::from_secs(1), async {
+            let _ = tokio::join!(relay, transfer);
+        })
+        .await
+        .unwrap();
+        assert!(client.write_u8(7).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn accept_distinguishes_per_connection_and_listener_failure() {
+        for e in [libc::ECONNABORTED, libc::EPROTO, libc::EINTR] {
+            assert!(matches!(
+                accepted(Err(io::Error::from_raw_os_error(e))).await,
+                Ok(None)
+            ))
+        }
+        assert!(accepted(Err(io::Error::from_raw_os_error(libc::EBADF)))
+            .await
+            .is_err())
     }
 }

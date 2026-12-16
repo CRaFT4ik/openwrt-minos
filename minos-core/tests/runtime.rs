@@ -75,6 +75,7 @@ fn policy(port: u16) -> PrivateConfig {
                 port: 22599,
             }],
             fake: None,
+            peer_fake: None,
         },
     )
     .unwrap()

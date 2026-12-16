@@ -16,7 +16,7 @@ pub fn compile_outbounds(
     resolve: impl FnMut(&str) -> Option<IpAddr>,
     accepted_insecure: &[&str],
 ) -> Result<PrivateConfig, Error> {
-    compile(doc, policy, inventory, resolve, None, accepted_insecure)
+    compile(doc, policy, inventory, resolve, &[], accepted_insecure)
 }
 
 pub(super) fn compile(
@@ -24,7 +24,7 @@ pub(super) fn compile(
     policy: &transit::Policy,
     inventory: &transit::Inventory,
     mut resolve: impl FnMut(&str) -> Option<IpAddr>,
-    reserved: Option<ipnet::Ipv4Net>,
+    reserved: &[ipnet::Ipv4Net],
     accepted_insecure: &[&str],
 ) -> Result<PrivateConfig, Error> {
     doc.validate().map_err(|_| Error::Document)?;
@@ -47,7 +47,7 @@ pub(super) fn compile(
             return Err(Error::Endpoint);
         }
         if let IpAddr::V4(addr) = ip {
-            if reserved.is_some_and(|net| net.contains(&addr)) {
+            if reserved.iter().any(|net| net.contains(&addr)) {
                 return Err(Error::Dns);
             }
         }

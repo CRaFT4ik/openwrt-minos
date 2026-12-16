@@ -196,7 +196,7 @@ impl Local<'_> {
             policy,
             inventory,
             resolve,
-            self.inputs.fake.as_ref().map(|p| p.network),
+            &self.inputs.reserved(),
             accepted_insecure,
         )?;
         let mut fronts = vec![];
@@ -712,6 +712,7 @@ mod relay_tests {
         let inputs = Inputs {
             resolver: "127.0.0.1:21553".parse().unwrap(),
             transparent: vec![],
+            peer_fake: Some("198.19.0.0/16".parse().unwrap()),
             fake: Some(FakePool {
                 network: "198.18.0.0/16".parse().unwrap(),
                 size: 4096,

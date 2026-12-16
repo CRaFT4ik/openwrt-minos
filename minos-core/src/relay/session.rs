@@ -12,6 +12,7 @@ pub struct Control(u64);
 pub struct Flow(u64);
 
 struct Association {
+    local: Option<IpAddr>,
     client: SocketAddr,
     last: Instant,
 }
@@ -75,10 +76,14 @@ impl<T> Book<T> {
     }
 
     /// Peer IP comes from TCP. Only one unbound association per IP is allowed.
-    pub fn open(
+    pub fn open(&mut self, peer: IpAddr, requested: SocketAddr, now: Instant) -> Option<Control> {
+        self.open_at(peer, requested, None, now)
+    }
+    pub(super) fn open_at(
         &mut self,
         peer: IpAddr,
         mut requested: SocketAddr,
+        local: Option<IpAddr>,
         now: Instant,
     ) -> Option<Control> {
         self.expire(now);
@@ -96,6 +101,7 @@ impl<T> Book<T> {
             id,
             Association {
                 client: requested,
+                local,
                 last: now,
             },
         );
@@ -104,6 +110,15 @@ impl<T> Book<T> {
 
     /// Call only after validating the datagram. Exact bindings take precedence.
     pub fn reserve(&mut self, source: SocketAddr, target: Endpoint, now: Instant) -> Option<Flow> {
+        self.reserve_at(source, target, None, now)
+    }
+    pub(super) fn reserve_at(
+        &mut self,
+        source: SocketAddr,
+        target: Endpoint,
+        local: Option<IpAddr>,
+        now: Instant,
+    ) -> Option<Flow> {
         self.expire(now);
         if source.port() == 0 {
             return None;
@@ -111,7 +126,7 @@ impl<T> Book<T> {
         let find = |addr| {
             self.controls
                 .iter()
-                .find_map(|(&k, a)| (a.client == addr).then_some(k))
+                .find_map(|(&k, a)| (a.client == addr && a.local == local).then_some(k))
         };
         let owner = find(source).or_else(|| find(SocketAddr::new(source.ip(), 0)))?;
         // Bind even when the flow quota prevents forwarding the first packet.

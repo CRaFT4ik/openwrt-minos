@@ -152,6 +152,7 @@ fn inputs() -> Inputs {
         resolver: "127.0.0.1:21553".parse().unwrap(),
         transparent: vec![],
         fake: None,
+        peer_fake: None,
     }
 }
 fn policy(d: &Document, i: &Inputs) -> Result<PrivateConfig, Error> {
@@ -569,6 +570,7 @@ fn shared_pool_cannot_change_other_profiles_or_reach_node_dials() {
         network: "198.18.0.0/16".parse().unwrap(),
         size: 4096,
     });
+    i.peer_fake = Some("198.19.0.0/16".parse().unwrap());
     let mut d = fixture();
     d.profiles[0].fake_dns = true;
     let build_with = |d: &Document, ip: &str| {
@@ -583,6 +585,10 @@ fn shared_pool_cannot_change_other_profiles_or_reach_node_dials() {
     };
     assert!(matches!(
         build_with(&d, "::ffff:198.18.2.1"),
+        Err(Error::Dns)
+    ));
+    assert!(matches!(
+        build_with(&d, "::ffff:198.19.2.1"),
         Err(Error::Dns)
     ));
     assert!(build_with(&d, "127.0.0.1").is_ok());
@@ -604,4 +610,31 @@ fn shared_pool_cannot_change_other_profiles_or_reach_node_dials() {
         assert!(matches!(policy(&d, &i), Err(Error::Dns)));
         d.listeners.reverse();
     }
+}
+
+#[test]
+fn peer_pool_is_denied_without_installing_peer_fakedns() {
+    let mut i = inputs();
+    i.peer_fake = Some("198.19.0.0/16".parse().unwrap());
+    let mut d = Document::default();
+    d.listeners[0].route = Route::Direct;
+    d.listeners[0].kind = ListenerKind::Http;
+    let v = decode(&policy(&d, &i).unwrap());
+    assert!(v.get("fakedns").is_none());
+    assert_eq!(v["routing"]["rules"][0]["ip"], json!(["198.19.0.0/16"]));
+    assert_eq!(v["routing"]["rules"][0]["outboundTag"], "deny");
+    d.listeners[0].kind = ListenerKind::MixedUdp;
+    assert!(matches!(policy(&d, &i), Err(Error::UdpIsolationRequired)));
+    i.fake = Some(FakePool {
+        network: "198.18.0.0/16".parse().unwrap(),
+        size: 4096,
+    });
+    let v = decode(&policy(&tcp_variant(), &i).unwrap());
+    assert_eq!(
+        v["routing"]["rules"][0]["ip"],
+        json!(["198.18.0.0/16", "198.19.0.0/16"])
+    );
+    assert_eq!(v["fakedns"].as_array().unwrap().len(), 1);
+    i.peer_fake = Some("198.18.0.0/17".parse().unwrap());
+    assert!(matches!(policy(&tcp_variant(), &i), Err(Error::Dns)));
 }

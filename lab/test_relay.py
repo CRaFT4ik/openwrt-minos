@@ -13,6 +13,15 @@ from pathlib import Path
 from test_xray_policy import assets, check, dns, LOCAL, ORIGIN, udp_proxy
 
 
+def receive(c, size):
+    data = b''
+    while len(data) < size:
+        part = c.recv(size - len(data))
+        assert part
+        data += part
+    return data
+
+
 def udp(mode, reverse):
     with contextlib.ExitStack() as stack:
         def bind(ip, port):
@@ -22,13 +31,14 @@ def udp(mode, reverse):
             return s
         allowed = bind('127.0.0.5', ORIGIN)
         denied = bind('127.0.0.5', 22000) if mode == 'ports' else bind(LOCAL, ORIGIN)
-        c = stack.enter_context(socket.create_connection((LOCAL, 10800), 3))
+        relay = '127.0.0.2' if reverse else LOCAL
+        c = stack.enter_context(socket.create_connection((relay, 10800), 3))
         sender = bind(LOCAL, 0)
         source = socket.inet_aton(LOCAL) + sender.getsockname()[1].to_bytes(2, 'big')
         c.sendall(bytes.fromhex('05010005030001') + (source if reverse else bytes(6)))
-        assert c.recv(2, socket.MSG_WAITALL) == bytes([5, 0])
-        assert c.recv(10, socket.MSG_WAITALL) == bytes.fromhex('050000017f0000012a30')
-        sender.connect((LOCAL, 10800))
+        assert receive(c, 2) == bytes([5, 0])
+        assert receive(c, 10) == bytes.fromhex('05000001') + socket.inet_aton(relay) + bytes.fromhex('2a30')
+        sender.connect((relay, 10800))
         for ok in [not reverse, reverse] * 2:
             dest = bytes([1, 127, 0, 0, 5])
             if not ok and mode != 'ports':
@@ -48,6 +58,63 @@ def udp(mode, reverse):
         assert not select.select([allowed, denied], [], [], .25)[0]
 
 
+def concurrent():
+    with contextlib.ExitStack() as stack:
+        origin = stack.enter_context(socket.socket(socket.AF_INET, socket.SOCK_DGRAM))
+        origin.bind(('127.0.0.5', ORIGIN))
+        origin.settimeout(3)
+        pending = []
+        for relay in (LOCAL, '127.0.0.2', LOCAL):
+            client = stack.enter_context(socket.socket(socket.AF_INET, socket.SOCK_DGRAM))
+            client.bind((LOCAL, 0))
+            client.settimeout(2)
+            c = stack.enter_context(socket.create_connection((relay, 10800), 3))
+            source = socket.inet_aton(LOCAL) + client.getsockname()[1].to_bytes(2, 'big')
+            c.sendall(bytes.fromhex('05010005030001') + source)
+            assert receive(c, 12) == bytes.fromhex('050005000001') + socket.inet_aton(relay) + bytes.fromhex('2a30')
+            packet = bytes.fromhex('000000017f00000555ef') + os.urandom(24)
+            if relay != LOCAL:
+                client.sendto(packet, (LOCAL, 10800))
+                assert not select.select([origin], [], [], .45)[0]
+            client.connect((relay, 10800))
+            client.send(packet)
+            data, peer = origin.recvfrom(1024)
+            assert data == packet[-24:]
+            pending.append((client, packet, peer))
+        for client, packet, peer in reversed(pending):
+            origin.sendto(packet[-24:], peer)
+            assert client.recv(1024) == packet
+
+
+def foreign_pool():
+    # A real receiving socket at the other engine's synthetic address
+    # detects unguarded direct egress even when routes are local to lo.
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as origin:
+        origin.bind(('198.19.0.5', ORIGIN))
+        for port in (10801, 10800):
+            with socket.create_connection((LOCAL, port), 3) as c, socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sender:
+                c.sendall(bytes.fromhex('05010005030001000000000000'))
+                reply = receive(c, 12)
+                assert reply == bytes.fromhex('0500050000017f000001') + port.to_bytes(2, 'big'), reply.hex()
+                sender.sendto(bytes.fromhex('00000001c613000555ef') + os.urandom(24), (LOCAL, port))
+                assert not select.select([origin], [], [], .6)[0], port
+
+
+def quota():
+    with contextlib.ExitStack() as stack:
+        for _ in range(64):
+            c = stack.enter_context(socket.create_connection((LOCAL, 10801), 3))
+            c.sendall(b'G')
+        with socket.create_connection((LOCAL, 10801), 3) as c:
+            # Partial requests consume only this listener's TCP budget.
+            with socket.create_connection((LOCAL, 10800), 2) as other:
+                other.sendall(bytes.fromhex('050100'))
+                assert receive(other, 2) == bytes([5, 0])
+            c.settimeout(14)
+            c.sendall(bytes.fromhex('050100'))
+            assert receive(c, 2) == bytes([5, 0])
+
+
 def ipv6():
     with socket.create_connection(('::1', 10801), 3) as c, \
          socket.socket(socket.AF_INET6, socket.SOCK_DGRAM) as client, \
@@ -56,8 +123,8 @@ def ipv6():
         origin.settimeout(3)
         client.settimeout(3)
         c.sendall(bytes.fromhex('05010005030004') + bytes(18))
-        assert c.recv(2, socket.MSG_WAITALL) == bytes([5, 0])
-        assert c.recv(22, socket.MSG_WAITALL) == bytes([5, 0, 0, 4]) + bytes(15) + bytes.fromhex('012a31')
+        assert receive(c, 2) == bytes([5, 0])
+        assert receive(c, 22) == bytes([5, 0, 0, 4]) + bytes(15) + bytes.fromhex('012a31')
         data = os.urandom(24)
         packet = bytes([0, 0, 0, 1]) + socket.inet_aton(LOCAL) + ORIGIN.to_bytes(2, 'big') + data
         client.connect(('::1', 10801))
@@ -77,6 +144,10 @@ def exercise(mode):
                 check(origin, port, 'private0.test', 1, http=True)
                 if port != 10802:
                     check(origin, port, 'private0.test', 1)
+        foreign_pool()
+        if mode == 'import':
+            quota()
+            concurrent()
         udp_proxy()
         ipv6()
         for reverse in [False, True]:

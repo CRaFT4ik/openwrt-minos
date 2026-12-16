@@ -28,6 +28,18 @@ pub struct Inputs {
     pub resolver: SocketAddr,
     pub transparent: Vec<Transparent>,
     pub fake: Option<FakePool>,
+    /// Disjoint synthetic range owned by a different resolver/engine.
+    /// Guard it even on an engine that does not issue fake answers.
+    pub peer_fake: Option<ipnet::Ipv4Net>,
+}
+impl Inputs {
+    pub(super) fn reserved(&self) -> Vec<ipnet::Ipv4Net> {
+        self.fake
+            .iter()
+            .map(|pool| pool.network)
+            .chain(self.peer_fake)
+            .collect()
+    }
 }
 
 fn listener(l: &Listener) -> Result<Value, Error> {
@@ -101,11 +113,21 @@ pub(super) fn install(
     }) {
         return Err(Error::Listener);
     }
-    if let Some(pool) = &i.fake {
+    let reserved = i.reserved();
+    for (index, pool) in reserved.iter().enumerate() {
+        if pool.prefix_len() < 15
+            || pool.addr() != pool.network()
+            || !matches!(pool.addr().octets(), [198, 18 | 19, _, _])
+            || reserved[..index]
+                .iter()
+                .any(|other| other.contains(pool) || pool.contains(other))
+        {
+            return Err(Error::Dns);
+        }
         for link in &policy.internal {
             if let std::net::IpAddr::V4(addr) = link.network {
                 let net = ipnet::Ipv4Net::new(addr, link.prefix).map_err(|_| Error::Transit)?;
-                if net.contains(&pool.network) || pool.network.contains(&net) {
+                if net.contains(pool) || pool.contains(&net) {
                     return Err(Error::Dns);
                 }
             }
@@ -124,7 +146,7 @@ pub(super) fn install(
         }
         ports.insert(l.port);
         if l.kind == ListenerKind::MixedUdp {
-            let native = program.check_udp(&l.route, i.fake.is_some());
+            let native = program.check_udp(&l.route, !reserved.is_empty());
             #[cfg(target_os = "linux")]
             if let (Err(Error::UdpIsolationRequired), Some(a)) = (&native, adapter.as_mut()) {
                 if l.auth.is_some() || !i.transparent.is_empty() {

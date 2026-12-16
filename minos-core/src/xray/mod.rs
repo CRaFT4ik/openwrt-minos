@@ -38,7 +38,7 @@ pub fn compile(
         policy,
         inventory,
         resolve,
-        inputs.fake.as_ref().map(|pool| pool.network),
+        &inputs.reserved(),
         accepted_insecure,
     )?;
     inbound::install(doc, policy, inputs, &mut config, None)?;

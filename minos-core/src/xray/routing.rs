@@ -300,23 +300,21 @@ impl<'a> Program<'a> {
         if self.fake.unwrap_or(false) != i.fake.is_some() {
             return Err(Error::Dns);
         }
-        if let Some(pool) = &i.fake {
+        let reserved = i.reserved();
+        if !reserved.is_empty() {
             // Never proxy stale synthetic addresses through any inbound.
             // With IPOnDemand a leading IP rule would force premature lookups.
             if self.strategy == Some(Strategy::IpOnDemand) {
                 return Err(Error::Unsupported);
             }
+            let ips: Vec<_> = reserved.iter().map(ToString::to_string).collect();
+            self.rules.insert(0, json!({"ip":ips,"outboundTag":BLOCK}));
+        }
+        if let Some(pool) = &i.fake {
             let n = pool.network;
-            if n.prefix_len() < 15
-                || n.network() != n.addr()
-                || !(198 == n.addr().octets()[0] && matches!(n.addr().octets()[1], 18 | 19))
-                || pool.size == 0
-                || u32::from(pool.size) >= 1u32 << (32 - n.prefix_len())
-            {
+            if pool.size == 0 || u32::from(pool.size) >= 1u32 << (32 - n.prefix_len()) {
                 return Err(Error::Dns);
             }
-            self.rules
-                .insert(0, json!({"ip":[n.to_string()],"outboundTag":BLOCK}));
             self.config.config["fakedns"] = json!([{"ipPool":n.to_string(),"poolSize":pool.size}]);
         }
         let strategy = match self.strategy.unwrap_or(Strategy::AsIs) {
