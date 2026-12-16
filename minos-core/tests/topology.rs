@@ -11,6 +11,13 @@ fn kernel() {
         return;
     }
     let snapshot = result.unwrap();
+    if stage == "cold" {
+        cold_isolated(&snapshot).unwrap();
+        return;
+    }
+    if matches!(stage.as_str(), "approved" | "denied" | "replaced") {
+        return policy_test(&snapshot, &stage);
+    }
     let id = |name: &str| {
         *snapshot
             .links
@@ -55,4 +62,217 @@ fn kernel() {
         }
         _ => panic!(),
     }
+}
+
+#[path = "support/snapshot.rs"]
+mod snapshot;
+use minos_core::{
+    model::*,
+    topology::{policy::*, Inventory},
+    transit,
+};
+
+fn document() -> Document {
+    use minos_core::import::{preview, Snapshot};
+    let mut d =
+        preview(Snapshot::decode(&serde_json::to_vec(&snapshot::fixture()).unwrap()).unwrap())
+            .unwrap()
+            .into_candidate()
+            .unwrap();
+    d.health=serde_json::from_str(r#"{"enabled":true,"timeout_secs":3,"interval_secs":60,"probe":"https://test.invalid/check"}"#).unwrap();
+    d.acls.clear();
+    d.listeners.truncate(1);
+    d.listeners[0].enabled = true;
+    d.listeners[0].bind = "127.0.0.1".parse().unwrap();
+    d
+}
+
+fn intent(inv: &Inventory, roles: &[(&str, Role)]) -> Intent {
+    Intent {
+        assignments: roles
+            .iter()
+            .map(|(name, role)| Assignment {
+                name: name.to_string(),
+                role: *role,
+                master: inv
+                    .links
+                    .values()
+                    .find(|l| l.name == *name)
+                    .and_then(|l| l.master),
+                index: inv
+                    .links
+                    .iter()
+                    .find(|(_, l)| l.name == *name)
+                    .map_or(0, |(i, _)| *i),
+            })
+            .collect(),
+        policy: transit::Policy::default(),
+        verified: Verified {
+            fw4_dual_stack: vec![],
+            continuous_identity: true,
+            privileged_services: true,
+            exclusive_marks: true,
+            offload_disabled: true,
+            native_nat: true,
+            loopback_isolated: true,
+            listeners: true,
+            connected_routes: true,
+            docker_ownership: true,
+            source_validation: true,
+        },
+    }
+}
+
+#[test]
+#[ignore = "isolated OpenWrt VM with addressed eth1"]
+fn openwrt() {
+    let inv = observe().unwrap();
+    let d = document();
+    let requested = intent(
+        &inv,
+        &[
+            ("eth0", Role::Port),
+            ("eth1", Role::Wan),
+            ("br-lan", Role::Client { mac_visible: true }),
+        ],
+    );
+    let a = resolve(&inv, &d, requested).unwrap();
+    assert!(a
+        .policy()
+        .internal
+        .iter()
+        .any(|l| l.dev == "br-lan" && l.network.is_ipv4()));
+    a.prepare(&observe().unwrap(), transit::Inventory::default(), true)
+        .unwrap();
+}
+
+fn policy_test(inv: &Inventory, stage: &str) {
+    let request = || {
+        let mut i = intent(
+            inv,
+            &[
+                ("clients", Role::Client { mac_visible: true }),
+                ("lan", Role::Port),
+                ("containers", Role::Docker),
+                ("docker", Role::Port),
+                ("bypass", Role::Client { mac_visible: false }),
+                ("wan", Role::Wan),
+                ("tunnel", Role::Wan),
+            ],
+        );
+        if let Some((&index, _)) = inv.links.iter().find(|(_, l)| l.name == "empty") {
+            i.assignments.push(Assignment {
+                index,
+                name: "empty".into(),
+                role: Role::Dormant,
+                master: None,
+            })
+        }
+        i.policy.published.push(transit::Publication {
+            wan: "wan".into(),
+            external: "198.51.100.1".parse().unwrap(),
+            port: 443,
+            transport: transit::Transport::Tcp,
+            zone: 0,
+            dev: "containers".into(),
+            server: "192.0.2.6".parse().unwrap(),
+            server_port: 80,
+        });
+        i
+    };
+    let mut d = document();
+    d.acls.push(Acl {
+        id: "test".into(),
+        enabled: true,
+        selector: Selector {
+            bridge: Some("clients".into()),
+            sources: vec![Source::Mac("02:00:00:00:00:01".into())],
+            transport: Transport::Both,
+            ports: vec![],
+        },
+        action: Access::Bypass,
+    });
+    if stage == "denied" {
+        assert!(resolve(inv, &d, request()).is_err());
+        return;
+    }
+    if stage == "replaced" {
+        assert!(resolve(inv, &d, request()).is_err());
+        let mut r = request();
+        r.policy.published[0].external = "198.51.100.2".parse().unwrap();
+        resolve(inv, &d, r).unwrap();
+        return;
+    }
+    assert!(cold_isolated(inv).is_err());
+    let a = resolve(inv, &d, request()).unwrap();
+    assert_eq!(a.policy().internal.len(), 5);
+    assert_eq!(a.policy().wan, ["wan", "tunnel"]);
+    assert!(a.policy().bypass.is_empty());
+    assert_eq!(
+        a.prepare(&Inventory::default(), transit::Inventory::default(), true)
+            .err(),
+        Some(Error::Changed)
+    );
+    let p = resolve(inv, &d, request())
+        .unwrap()
+        .prepare(&observe().unwrap(), transit::Inventory::default(), true)
+        .unwrap();
+    assert!(p.guarded().nft_batch.contains("ether saddr"));
+    for field in 0..10 {
+        let mut r = request();
+        let v = &mut r.verified;
+        *[
+            &mut v.continuous_identity,
+            &mut v.privileged_services,
+            &mut v.exclusive_marks,
+            &mut v.offload_disabled,
+            &mut v.native_nat,
+            &mut v.loopback_isolated,
+            &mut v.listeners,
+            &mut v.connected_routes,
+            &mut v.docker_ownership,
+            &mut v.source_validation,
+        ][field] = false;
+        assert!(resolve(inv, &d, r).is_err());
+    }
+    let mut r = request();
+    let stale = std::env::var("STALE_INDEX")
+        .map(|s| s.parse().unwrap())
+        .unwrap_or(r.assignments[2].index + 1);
+    assert_ne!(r.assignments[2].index, stale);
+    r.assignments[2].index = stale;
+    assert!(resolve(inv, &d, r).is_err());
+    let mut r = request();
+    r.policy.published[0].wan = "tunnel".into();
+    assert!(resolve(inv, &d, r).is_err());
+    let mut r = request();
+    r.policy.published[0].server = "192.0.2.7".parse().unwrap();
+    assert!(resolve(inv, &d, r).is_err());
+    let mut r = request();
+    r.assignments[1].master = Some(r.assignments[2].index);
+    assert!(resolve(inv, &d, r).is_err());
+    d.acls[0].selector.sources = vec![Source::Ip("192.0.2.1".into())];
+    assert!(resolve(inv, &d, request()).is_err());
+    d.acls[0].selector.sources = vec![Source::Ip("192.0.2.2".into())];
+    resolve(inv, &d, request()).unwrap();
+    d.acls[0].selector.sources = vec![Source::Mac("02:00:00:00:00:01".into())];
+    d.acls[0].selector.bridge = Some("bypass".into());
+    assert!(resolve(inv, &d, request())
+        .unwrap()
+        .prepare(inv, transit::Inventory::default(), true)
+        .is_err());
+    d.acls.clear();
+    for bind in ["0.0.0.0", "::", "198.51.100.1", "192.0.2.2"] {
+        d.listeners[0].bind = bind.parse().unwrap();
+        assert!(resolve(inv, &d, request()).is_err());
+    }
+    d.listeners[0].bind = "::".parse().unwrap();
+    let mut r = request();
+    r.verified.fw4_dual_stack.push(d.listeners[0].port);
+    resolve(inv, &d, r)
+        .unwrap()
+        .prepare(inv, transit::Inventory::default(), true)
+        .unwrap();
+    d.listeners[0].bind = "192.0.2.1".parse().unwrap();
+    resolve(inv, &d, request()).unwrap();
 }

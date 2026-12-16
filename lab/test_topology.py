@@ -13,9 +13,9 @@ class KernelTopology(unittest.TestCase):
     def command(self, command):
         self.net.run("router", command.split())
 
-    def verify(self, stage):
+    def verify(self, stage, *extra):
         try:
-            result = self.net.run("router", ["env", f"STAGE={stage}",
+            result = self.net.run("router", ["env", f"STAGE={stage}", *extra,
                                   os.environ["MINOS_TOPOLOGY_LAB"], "--ignored",
                                   "--exact", "kernel"])
         except subprocess.CalledProcessError as error:
@@ -70,3 +70,82 @@ class KernelTopology(unittest.TestCase):
         self.verify("mq")
         self.command("tc filter add dev lan parent 2: matchall action skbedit mark 42")
         self.verify("conflict")
+
+    def bridge(self, name, port, address):
+        self.command(f"ip link add {name} type bridge")
+        self.command(f"ip addr flush dev {port}")
+        self.command(f"ip link set {port} master {name}")
+        self.command(f"sysctl -qw net.ipv6.conf.{port}.disable_ipv6=1")
+        self.command(f"ip link set {name} up")
+        self.command(f"ip addr add {address}/30 dev {name}")
+
+    def setup_policy(self):
+        for dev in ["all", "default", "lo", *self.net.networks]:
+            self.command(f"sysctl -qw net.ipv4.conf.{dev}.rp_filter=0")
+        self.bridge("clients", "lan", "192.0.2.1")
+        self.bridge("containers", "docker", "192.0.2.5")
+        self.command("ip addr add 2001:db8:1::1/64 dev clients nodad")
+        self.command("ip addr del 198.51.100.1/30 dev wan")
+        self.command("ip addr add 198.51.100.1/30 dev wan valid_lft 600 preferred_lft 500")
+
+    def test_policy(self):
+        self.setup_policy()
+        self.verify("approved")
+        self.command("ip addr del 198.51.100.1/30 dev wan")
+        self.command("ip addr add 198.51.100.2/30 dev wan valid_lft 600 preferred_lft 500")
+        self.verify("replaced")
+        self.command("ip addr del 198.51.100.2/30 dev wan")
+        self.command("ip addr add 198.51.100.1/30 dev wan")
+        self.command("ip addr add 192.0.2.22/24 dev wan")
+        self.verify("denied")
+
+    def test_address_state(self):
+        self.setup_policy()
+        self.verify("approved")
+        self.command("ip addr add 2001:db8:40::1/64 dev wan preferred_lft 0 nodad")
+        self.verify("denied")
+        self.command("ip addr del 2001:db8:40::1/64 dev wan")
+        self.command("ip addr add 10.77.88.2 peer 10.77.88.3 dev clients")
+        self.verify("denied")
+
+    def test_isolation(self):
+        self.setup_policy()
+        self.verify("approved")
+        for dev in ["all", "default", "clients", "docker", "wan"]:
+            self.command(f"sysctl -qw net.ipv4.conf.{dev}.route_localnet=1")
+            self.verify("denied")
+            self.command(f"sysctl -qw net.ipv4.conf.{dev}.route_localnet=0")
+        for control in ["ipv4.conf.all.rp_filter", "ipv6.fwmark_reflect",
+                        "ipv4.conf.lan.accept_local", "ipv4.conf.default.src_valid_mark"]:
+            self.command(f"sysctl -qw net.{control}=1")
+            self.verify("denied")
+            self.command(f"sysctl -qw net.{control}=0")
+        self.command("ip link set clients type bridge vlan_filtering 1")
+        self.verify("denied")
+
+    def test_recreation(self):
+        self.setup_policy()
+        self.verify("approved")
+        previous = self.net.run("router", ["ip", "-o", "link", "show", "containers"])
+        stale_index = int(previous.stdout.split(":")[0])
+        self.command("ip link del containers")
+        self.verify("denied")
+        self.bridge("containers", "docker", "192.0.2.5")
+        self.verify("approved")
+        self.verify("approved", f"STALE_INDEX={stale_index}")
+        self.command("ip link add unknown type dummy")
+        self.verify("denied")
+
+    def test_cold(self):
+        self.setup_policy()
+        self.command("sysctl -qw net.ipv4.ip_forward=0 net.ipv6.conf.all.forwarding=0")
+        self.verify("cold")
+
+    def test_dormant(self):
+        self.setup_policy()
+        self.command("ip link add empty type bridge")
+        self.command("ip addr add 10.77.88.1/24 dev empty")
+        self.command("ip link set empty up")
+        self.verify("approved")
+        self.command("ip link set clients down")
+        self.verify("denied")
