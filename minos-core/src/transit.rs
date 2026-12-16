@@ -75,6 +75,7 @@ impl Link {
 #[derive(Debug, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Policy {
+    pub kill_switch: bool,
     pub transparent_port: Option<u16>,
     pub router_vpn: bool,
     pub wan: Vec<String>,
@@ -90,6 +91,7 @@ pub struct Policy {
 impl Default for Policy {
     fn default() -> Self {
         Self {
+            kill_switch: true,
             transparent_port: None,
             router_vpn: false,
             wan: vec![],
@@ -198,6 +200,7 @@ fn validate_name(s: &str) -> Result<(), Error> {
 
 #[derive(Debug)]
 pub enum Error {
+    MissingGuard,
     Publication,
     Listener,
     Marks,
@@ -239,6 +242,8 @@ pub struct Foreign {
 pub enum Nft {
     #[default]
     Absent,
+    /// Verified last committed generation. When retiring a terminal
+    /// prohibition verify the active forward guard too, or reject inventory.
     Owned,
     Foreign,
 }
@@ -267,6 +272,9 @@ impl Inventory {
 pub struct Plan {
     pub nft_batch: String,
     pub rpdb: Vec<Vec<String>>,
+    /// Inverse by index. For a known failure before nft commit, undo the
+    /// successful prefix in reverse. On uncertain outcome inventory again.
+    pub undo: Vec<Vec<String>>,
 }
 
 pub fn compile(p: &Policy, observed: &Inventory) -> Result<Plan, Error> {
@@ -295,32 +303,70 @@ pub fn compile(p: &Policy, observed: &Inventory) -> Result<Plan, Error> {
     }
     let mut rpdb = commands(p);
     rpdb.retain(|cmd| !existing.remove(cmd));
+    // Keep the old nft guard until the final atomic commit. Only these
+    // two exact terminal rules may be retired by an explicit opt-out.
+    if !p.kill_switch {
+        for family in FAMILIES {
+            let barrier = argv(prohibit(family));
+            if existing.remove(&barrier) {
+                // After a flush first restore the guarded generation.
+                // Otherwise a failed commit could temporarily expose transit.
+                if matches!(observed.nft, Nft::Absent) {
+                    return Err(Error::MissingGuard);
+                }
+                rpdb.push(inverse(&barrier));
+            }
+        }
+    }
     if !existing.is_empty() {
         return Err(Error::Ownership);
     }
     Ok(Plan {
         nft_batch: batch(p, &observed.nft),
+        undo: rpdb.iter().map(|cmd| inverse(cmd)).collect(),
         rpdb,
     })
 }
 
+const FAMILIES: [&str; 2] = ["-4", "-6"];
+
+fn inverse(command: &[String]) -> Vec<String> {
+    // Compiler-generated ip FAMILY rule|route add|del ... only.
+    let mut argv = command.to_owned();
+    argv[3] = match argv[3].as_str() {
+        "add" => "del",
+        "del" => "add",
+        _ => unreachable!(),
+    }
+    .into();
+    argv
+}
+
+fn prohibit(family: &str) -> String {
+    format!("ip {family} rule add priority 15 prohibit protocol 242")
+}
+
+fn argv(cmd: String) -> Vec<String> {
+    cmd.split_ascii_whitespace().map(str::to_owned).collect()
+}
+
 fn commands(p: &Policy) -> Vec<Vec<String>> {
     let mut out = vec![];
-    let mut add = |cmd: String| out.push(cmd.split_ascii_whitespace().map(str::to_owned).collect());
+    let mut add = |cmd| out.push(argv(cmd));
     // Install local continuation before terminal denial in each family.
     // goto preserves later policy rules for ordinary router-originated packets.
-    for family in ["-4", "-6"] {
+    for family in FAMILIES {
         add(format!(
             "ip {family} rule add priority {RESUME} nop protocol 242"
         ));
         add(format!(
             "ip {family} rule add priority 12 iif lo goto {RESUME} protocol 242"
         ));
-        add(format!(
-            "ip {family} rule add priority 15 prohibit protocol 242"
-        ));
+        if p.kill_switch {
+            add(prohibit(family));
+        }
     }
-    for family in ["-4", "-6"] {
+    for family in FAMILIES {
         let proxy = format!("fwmark {:#x}/{:#x}", p.intercept, p.intercept);
         add(format!(
             "ip {family} rule add priority 11 {proxy} prohibit protocol 242"
@@ -424,6 +470,9 @@ fn batch(p: &Policy, state: &Nft) -> String {
     }
     if let Some(port) = p.transparent_port {
         transparent(&mut s, p, port);
+    }
+    if !p.kill_switch {
+        return s;
     }
     s.push_str(
         "add chain inet minos guard { type filter hook forward priority -150; policy drop; }\n",

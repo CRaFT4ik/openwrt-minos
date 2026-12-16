@@ -31,6 +31,58 @@ class Transit(unittest.TestCase):
         self.assertEqual(sock.recv(128), token)
         self.assertEqual(self.capture.count(token) > 0, direct)
 
+    def test_switch_round_trip(self):
+        old = self.s.ssh()
+        for enabled in (True, False, True):
+            self.s.configure(kill_switch=enabled)
+            for host in (WAN, WAN6):
+                for udp in (False, True):
+                    self.exchange(self.s.connect("lan", host, udp=udp))
+            self.exchange(self.s.proxy(10800))
+            self.exchange(self.s.proxy(10801, socks=True), True)
+            self.s.check_ssh(old)
+            self.s.check_ssh(self.s.ssh())
+        for enabled in (True, False):
+            self.s.configure(kill_switch=enabled)
+            self.exchange(self.s.connect())
+            stop(self.s.core)
+            self.s.configure(transparent_port=None, router_vpn=False, kill_switch=enabled)
+            for host in (WAN, WAN6):
+                for udp in (False, True):
+                    if enabled:
+                        self.unavailable("docker", host, udp)
+                    else:
+                        self.exchange(self.s.connect("docker", host, udp=udp), True)
+            self.s.check_ssh(old)
+            self.s.check_ssh(self.s.ssh())
+            self.capture.verify_controls("bypass")
+            if enabled:
+                self.s.start_core(self.s.key, allow_direct=True)
+        self.s.configure(transparent_port=None, router_vpn=False, kill_switch=True)
+        self.unavailable("docker", WAN6, True)
+        self.s.check_ssh(old)
+
+    def test_disabled_does_not_override_fw4(self):
+        nft(self.s.net, """table inet fw4 {
+ chain input { type filter hook input priority filter;
+  iifname lan tcp dport 10801 reject with tcp reset
+ }
+ chain forward { type filter hook forward priority filter;
+  iifname lan oifname wan drop
+ }
+}""")
+        self.s.configure(kill_switch=False)
+        with self.assertRaises(ConnectionRefusedError):
+            self.s.connect("lan", "192.0.2.1", 10801)
+        self.exchange(self.s.connect())
+        stop(self.s.core)
+        self.s.configure(kill_switch=False, transparent_port=None, router_vpn=False)
+        for host in (WAN, WAN6):
+            self.unavailable("lan", host, True)
+            self.exchange(self.s.connect("docker", host, udp=True), True)
+        nft(self.s.net, "delete table inet fw4")
+        self.exchange(self.s.connect(), True)
+
     def test_transparent(self):
         start = len(self.capture.syns)
         for role in ["lan", "docker", "router"]:

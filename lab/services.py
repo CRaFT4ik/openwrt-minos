@@ -99,9 +99,7 @@ class Services:
     def configure(self, **overrides):
         policy = dict(ACTIVE, published=self.published) | overrides
         compiled = plan(policy, self.owned)
-        apply(self.net, compiled)
-        if not self.owned:
-            self.owned = compiled["rpdb"]
+        self.owned = apply(self.net, compiled, self.owned)
 
     def xray(self, role, inbounds, outbounds, rules):
         config = self.tmp / (role + ".json")

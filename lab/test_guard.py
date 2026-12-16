@@ -4,6 +4,7 @@ import secrets
 import subprocess
 import time
 import unittest
+from unittest.mock import patch
 from threading import Event
 from concurrent.futures import ThreadPoolExecutor
 
@@ -40,11 +41,25 @@ def nft(net, batch, stages=(["-c"], [])):
             raise RuntimeError(result.stderr)
 
 
-def apply(net, compiled):
+def apply(net, compiled, owned=None):
     nft(net, compiled["nft_batch"], (["-c"],))
-    for argv in compiled["rpdb"]:
-        net.run("router", argv)
-    nft(net, compiled["nft_batch"], ([],))
+    # Synthetic inventory under exclusive control of this fixture.
+    current = list(owned or [])
+    completed = []
+    try:
+        for argv, undo in zip(compiled["rpdb"], compiled["undo"], strict=True):
+            net.run("router", argv)
+            completed.append(undo)
+            if argv[3] == "add":
+                current.append(argv)
+            else:
+                current.remove(undo)
+        nft(net, compiled["nft_batch"], ([],))
+    except (RuntimeError, ValueError, subprocess.CalledProcessError):
+        for argv in reversed(completed):
+            net.run("router", argv)
+        raise
+    return current
 
 
 class DriverTests(unittest.TestCase):
@@ -140,6 +155,55 @@ for family, addr in [(socket.AF_INET, "198.51.100.2"),
         self.assertEqual(len(counts), 1)
         self.assertGreaterEqual(counts[0], 16)
 
+    def test_partial_switch_rollback(self):
+        owned = self.compiled["rpdb"]
+        for enabled in (False, True):
+            policy = dict(POLICY, kill_switch=enabled)
+            for stage in ("second_family", "commit"):
+                compiled = plan(policy, owned)
+                if stage == "second_family":
+                    compiled["rpdb"][1].append("invalid")
+                    with self.assertRaises(subprocess.CalledProcessError):
+                        apply(self.net, compiled, owned)
+                else:
+                    def fail_commit(net, batch, stages):
+                        if stages == ([],):
+                            batch += "add rule inet minos missing_chain drop\n"
+                        nft(net, batch, stages)
+
+                    with patch(f"{__name__}.nft", fail_commit), self.assertRaises(RuntimeError):
+                        apply(self.net, compiled, owned)
+                for family in ("-4", "-6"):
+                    rule = self.net.run("router", ["ip", family, "rule", "show", "pref", "15"])
+                    self.assertEqual("prohibit" in rule.stdout, not enabled)
+                if enabled:
+                    self.capture.verify_controls("lan")
+                else:
+                    self.blocked("lan")
+            owned = apply(self.net, plan(policy, owned), owned)
+
+    def test_switch_probes(self):
+        # A listener outage alone cannot authorize native fallback. Keep
+        # interception throughout, including while both barriers are off.
+        nft(self.net, """table inet injector {
+ chain pre { type filter hook prerouting priority -160;
+  iifname lan udp dport 443 meta mark set 0x87000010
+ }
+}
+table inet fw4 {}
+""")
+        owned = self.compiled["rpdb"]
+
+        def toggle(step):
+            nonlocal owned
+            policy = dict(POLICY, kill_switch=bool(step % 2), transparent_port=17991)
+            owned = apply(self.net, plan(policy, owned), owned)
+
+        self.churn_with_probes(toggle)
+        self.net.run("router", ["nft", "delete", "table", "inet", "minos"])
+        self.net.run("router", ["nft", "delete", "table", "inet", "injector"])
+        self.blocked("lan")
+
     def test_only_internal_link_routes(self):
         self.net.run("router", ["nft", "flush", "ruleset"])
         for family, src, dst, prefix in [
@@ -173,17 +237,19 @@ for family, addr in [(socket.AF_INET, "198.51.100.2"),
                 run("addr", "add", "192.0.2.5/30", "dev", "docker")
                 run("-6", "addr", "add", "2001:db8:2::1/64", "dev", "docker")
 
-    def replace_and_witness(self, timeout=2):
+    def replace_and_witness(self, timeout=2, before_proxy=False):
         # Each transaction starts fresh counters. Both families must reach
         # this exact generation before the following replacement is allowed.
-        nft(self.net, """delete table inet fw4
+        witness = """delete table inet fw4
 table inet fw4 {
  chain witness { type filter hook prerouting priority -110;
   iifname lan ip daddr 198.51.100.2 udp dport 443 counter
   iifname lan ip6 daddr 2001:db8:4::2 udp dport 443 counter
  }
 }
-""")
+"""
+        # A listener outage drops probes at -150 in prerouting.
+        nft(self.net, witness.replace("-110", "-155") if before_proxy else witness)
         deadline = time.monotonic() + timeout
         while True:
             listing = self.net.run("router", ["nft", "-j", "list", "chain", "inet", "fw4", "witness"])
@@ -196,7 +262,7 @@ table inet fw4 {
                 self.fail(f"missing dual-stack probes during replacement: {counts}")
             time.sleep(.01)
 
-    def churn_with_probes(self):
+    def churn_with_probes(self, transition=None):
         before = len(self.capture.syns)
         token = secrets.token_hex(16)
         ready, stop = Event(), Event()
@@ -210,8 +276,10 @@ table inet fw4 {
             future = pool.submit(stream)
             try:
                 self.assertTrue(ready.wait(5), "probe stream did not start")
-                for _ in range(5):
-                    self.replace_and_witness()
+                for step in range(6):
+                    if transition:
+                        transition(step)
+                    self.replace_and_witness(before_proxy=bool(transition))
             finally:
                 stop.set()
                 future.result(timeout=6)

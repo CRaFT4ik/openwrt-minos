@@ -164,3 +164,35 @@ fn publications_require_unambiguous_endpoints() {
     ambiguous["published"][1]["server_port"] = json!(22);
     assert!(!accepted(ambiguous));
 }
+
+#[test]
+fn switch_delta_is_reversible_and_owned() {
+    let on: Policy = serde_json::from_str("{}").unwrap();
+    let off: Policy = serde_json::from_str(r#"{"kill_switch":false}"#).unwrap();
+    assert!(on.kill_switch && !off.kill_switch);
+    let mut inv = Inventory::default();
+    let enabled = compile(&on, &inv).unwrap();
+    let disabled = compile(&off, &inv).unwrap();
+    assert!(!disabled.nft_batch.contains(" guard "));
+    inv.owned = enabled.rpdb;
+    // After an nft flush never remove the last barrier ahead of commit.
+    assert!(compile(&off, &inv).is_err());
+    inv.nft = Nft::Owned;
+    let disable = compile(&off, &inv).unwrap();
+    assert_eq!(disable.rpdb.len(), 2);
+    for (family, cmd) in ["-4", "-6"].into_iter().zip(&disable.rpdb) {
+        assert_eq!(
+            cmd.join(" "),
+            format!("ip {family} rule del priority 15 prohibit protocol 242")
+        );
+    }
+    inv.owned = disabled.rpdb;
+    assert!(compile(&off, &inv).unwrap().rpdb.is_empty());
+    let enable = compile(&on, &inv).unwrap();
+    assert_eq!(enable.rpdb, disable.undo);
+    assert_eq!(disable.rpdb, enable.undo);
+    inv.owned.push(enable.rpdb[0].clone());
+    assert_eq!(compile(&off, &inv).unwrap().rpdb, disable.rpdb[..1]);
+    inv.owned.last_mut().unwrap().push("unknown".into());
+    assert!(compile(&off, &inv).is_err());
+}
