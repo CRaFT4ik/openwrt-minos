@@ -2,6 +2,7 @@ pub mod api;
 #[cfg(target_os = "linux")]
 pub mod dispatch;
 pub mod dns;
+pub mod download;
 pub mod draft;
 #[cfg(target_os = "linux")]
 pub mod firewall;
