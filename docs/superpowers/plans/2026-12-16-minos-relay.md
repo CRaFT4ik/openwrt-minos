@@ -27,14 +27,14 @@
 
 **Files:** minos-core/src/relay/{mod,wire,session}.rs, minos-core/tests/relay.rs
 
-- [ ] Red tests for incomplete frames, unsupported fragments, IPv6, hostnames, malformed lengths, multiple clients, source changes, unknown response sources and expired control.
-- [ ] Implement bounded state keyed by association, exact source and destination including address type and port. No silent change of endpoint representation. Reserve resource quotas and expire idle sessions without retaining unbounded data.
-- [ ] Verify and commit.
+- [x] Red tests for incomplete frames, unsupported fragments, IPv6, hostnames, malformed lengths, multiple clients, source changes, unknown response sources and expired control.
+- [x] Implement bounded state keyed by association, exact source and destination including address type and port. No silent change of endpoint representation. Reserve resource quotas and expire idle sessions without retaining unbounded data.
+- [x] Verify and commit.
 
 ### Task 2. Local proxy integration
 
 **Files:** minos-core/src/relay/{mod,server}.rs, minos-core/src/xray/inbound.rs, lab/test_relay.py
 
-- [ ] Use actual Xray evidence for first-destination divergence. Reproduce both orders before fixing. Check separate HTTP alias and unchanged direct listener.
-- [ ] Implement local front end and per-destination private Xray sessions. Only permit loopback internal inputs under owned sockets. Keep native HTTP and TCP via controlled upstream, including source semantics. Linux socket behavior, readiness, bounded shutdown and memory on 2 GiB aarch64 are mandatory. Never mutate the input document to silently change a routing decision. Preserve both listener policy and isolation when a second engine handles transparent FakeDNS.
-- [ ] Require import as-is plus live isolated egress assertions for all mixed ports, checks across restart, no stray listening ports and bounded failure. Commit and request whole branch review.
+- [x] Use actual Xray evidence for first-destination divergence. Reproduce both orders before fixing. Check separate HTTP alias and unchanged direct listener.
+- [x] Implement local front end and per-destination private Xray sessions. Only permit loopback internal inputs under owned sockets. Keep native HTTP and TCP via controlled upstream, including source semantics. Linux socket behavior, readiness, bounded shutdown and memory on 2 GiB aarch64 are mandatory. Never mutate the input document to silently change a routing decision. Preserve both listener policy and isolation when a second engine handles transparent FakeDNS.
+- [x] Require import as-is plus live isolated egress assertions for all mixed ports, checks across restart, no stray listening ports and bounded failure. Commit and request whole branch review.
