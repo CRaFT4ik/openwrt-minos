@@ -155,7 +155,21 @@ impl Decoder {
                 }
                 State::Length(ref mut left) | State::Chunk(ref mut left) => {
                     let count = bytes.len().min(*left);
-                    self.response.body.extend_from_slice(&bytes[..count]);
+                    let body = &mut self.response.body;
+                    let needed = body.len() + count;
+                    if needed > body.capacity() {
+                        // Keep amortized growth without overshooting the job cap
+                        // when TLS records arrive in irregular fragments.
+                        let target = body
+                            .capacity()
+                            .saturating_mul(2)
+                            .max(4096)
+                            .max(needed)
+                            .min(self.limit);
+                        body.try_reserve_exact(target - body.len())
+                            .map_err(|_| Error::Limit)?;
+                    }
+                    body.extend_from_slice(&bytes[..count]);
                     bytes = &bytes[count..];
                     *left -= count;
                     if *left == 0 {
@@ -244,6 +258,17 @@ mod tests {
             b"HTTP/1.1 302 Found\r\nLocation: /a\r\nLocation: /b\r\nContent-Length: 0\r\n\r\n"
         )
         .is_err());
+    }
+    #[test]
+    fn irregular_fragments_never_reserve_above_the_payload_limit() {
+        let mut d = Decoder::new(8192);
+        d.push(b"HTTP/1.1 200 OK\r\nContent-Length: 8192\r\n\r\n")
+            .unwrap();
+        for n in [3500, 3500, 1192] {
+            d.push(&vec![0; n]).unwrap();
+            assert!(d.response.body.capacity() <= 8192);
+        }
+        assert_eq!(d.finish().unwrap().body.len(), 8192);
     }
     #[test]
     fn reject_declarations_before_body_and_cap_chunk_count() {
