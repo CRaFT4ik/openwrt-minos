@@ -42,13 +42,23 @@ fn https(s: &str) -> bool {
         return false;
     };
     let authority = rest.split(['/', '?']).next().unwrap_or_default();
+    let valid_port =
+        |p: &str| p.bytes().all(|c| c.is_ascii_digit()) && p.parse::<u16>().is_ok_and(|v| v > 0);
+    if let Some(literal) = authority.strip_prefix('[') {
+        let Some((addr, suffix)) = literal.split_once(']') else {
+            return false;
+        };
+        return addr.parse::<std::net::Ipv6Addr>().is_ok()
+            && (suffix.is_empty() || suffix.strip_prefix(':').is_some_and(valid_port));
+    }
     let (name, port) = authority
         .split_once(':')
         .map_or((authority, None), |(n, p)| (n, Some(p)));
-    host(name)
-        && port.is_none_or(|p| {
-            p.bytes().all(|c| c.is_ascii_digit()) && p.parse::<u16>().is_ok_and(|v| v > 0)
-        })
+    host(name) && port.is_none_or(valid_port)
+}
+fn dns_destination(ip: IpAddr) -> bool {
+    let addr = ip.to_canonical();
+    !addr.is_unspecified() && !addr.is_multicast()
 }
 fn ip(s: &str) -> bool {
     s.len() <= 49
@@ -76,6 +86,28 @@ fn selector(s: &Selector) -> bool {
             Source::Mac(s) => mac(s),
         })
 }
+// Xray limits counted repetitions, including nested products. Other
+// dialect differences still require preflight with the actual Xray binary.
+fn repeat_limit(ast: &regex_syntax::ast::Ast, budget: u32) -> bool {
+    use regex_syntax::ast::{Ast, RepetitionKind, RepetitionRange};
+    match ast {
+        Ast::Repetition(rep) => {
+            let count = match rep.op.kind {
+                RepetitionKind::Range(
+                    RepetitionRange::Exactly(n)
+                    | RepetitionRange::AtLeast(n)
+                    | RepetitionRange::Bounded(_, n),
+                ) => n,
+                _ => 1,
+            };
+            count <= budget && repeat_limit(&rep.ast, budget / count.max(1))
+        }
+        Ast::Group(group) => repeat_limit(&group.ast, budget),
+        Ast::Alternation(alt) => alt.asts.iter().all(|ast| repeat_limit(ast, budget)),
+        Ast::Concat(seq) => seq.asts.iter().all(|ast| repeat_limit(ast, budget)),
+        _ => true,
+    }
+}
 fn domain(d: &Domain) -> bool {
     match d {
         Domain::Full(s) | Domain::Suffix(s) => hostname(s),
@@ -87,7 +119,7 @@ fn domain(d: &Domain) -> bool {
                     .nest_limit(32)
                     .build()
                     .parse(s)
-                    .is_ok()
+                    .is_ok_and(|ast| repeat_limit(&ast, 1000))
         }
     }
 }
@@ -304,6 +336,14 @@ impl Document {
         }
         for (i, a) in self.acls.iter().enumerate() {
             check!(selector(&a.selector), "acls.selector", "invalid", i);
+            if a.enabled && matches!(a.action, Access::Bypass) {
+                check!(
+                    a.selector.bridge.is_some() || !a.selector.sources.is_empty(),
+                    "acls.selector",
+                    "unscoped_bypass",
+                    i
+                );
+            }
             if let Access::Protect { profile, dns: id } = &a.action {
                 check!(
                     profiles.contains_key(profile.as_str()) && dns.contains_key(id.as_str()),
@@ -333,6 +373,7 @@ impl Document {
         for (i, d) in self.dns.iter().enumerate() {
             check!(
                 d.bootstrap.len() <= 16
+                    && d.bootstrap.iter().copied().all(dns_destination)
                     && d.hosts.len() <= 1024
                     && d.hosts.iter().all(|m| hostname(&m.domain)
                         && !m.addresses.is_empty()
@@ -347,8 +388,7 @@ impl Document {
                     Resolver::System => true,
                     Resolver::TunnelTcp { upstream, node } =>
                         upstream.port() > 0
-                            && !upstream.ip().is_unspecified()
-                            && !upstream.ip().is_multicast()
+                            && dns_destination(upstream.ip())
                             && nodes.get(node.as_str()).is_some_and(|&i| !matches!(
                                 self.nodes[i].settings,
                                 NodeSettings::Shunt { .. }

@@ -293,3 +293,132 @@ fn subscription_and_vision() {
     d.subscriptions[0].schedule.minute = 60;
     assert!(d.validate().is_err());
 }
+#[test]
+fn active_bypass_requires_source_or_bridge() {
+    let mut d = Document::default();
+    d.acls.push(Acl {
+        id: "scope".into(),
+        enabled: true,
+        action: Access::Bypass,
+        selector: Selector {
+            sources: vec![],
+            bridge: None,
+            ports: vec![],
+            transport: Transport::Both,
+        },
+    });
+    assert!(d.validate().is_err());
+    d.acls[0].selector.transport = Transport::Tcp;
+    assert!(d.validate().is_err());
+    d.acls[0].selector.ports.push(Range { start: 53, end: 53 });
+    assert!(d.validate().is_err());
+    d.acls[0].enabled = false;
+    d.validate().unwrap();
+    d.acls[0].enabled = true;
+    d.acls[0].selector.ports.clear();
+    d.acls[0].selector.transport = Transport::Both;
+    d.acls[0].selector.bridge = Some("br-dkr-lan".into());
+    d.validate().unwrap();
+    d.acls[0].selector.bridge = None;
+    d.acls[0]
+        .selector
+        .sources
+        .push(Source::Ip("192.0.2.1".into()));
+    d.validate().unwrap();
+}
+
+#[test]
+fn mapped_dns_destinations() {
+    let mut d = Document::default();
+    d.nodes.push(Node {
+        id: "out".into(),
+        subscription: None,
+        settings: NodeSettings::Socks {
+            host: "example.org".into(),
+            port: 1080,
+            auth: None,
+        },
+    });
+    d.dns[0].hosts.push(Mapping {
+        domain: "sink.example".into(),
+        addresses: vec!["0.0.0.0".parse().unwrap()],
+    });
+    for (addr, valid) in [
+        ("2001:db8::1", true),
+        ("::ffff:192.0.2.1", true),
+        ("::ffff:0.0.0.0", false),
+        ("::ffff:224.0.0.1", false),
+        ("ff02::1", false),
+        ("::", false),
+    ] {
+        let ip = addr.parse().unwrap();
+        d.dns[0].resolver = Resolver::TunnelTcp {
+            upstream: std::net::SocketAddr::new(ip, 53),
+            node: "out".into(),
+        };
+        assert_eq!(d.validate().is_ok(), valid);
+        d.dns[0].resolver = Resolver::System;
+        d.dns[0].bootstrap = vec![ip];
+        assert_eq!(d.validate().is_ok(), valid);
+        d.dns[0].bootstrap.clear();
+    }
+}
+#[test]
+fn bracketed_ipv6_doh() {
+    let mut d = Document::default();
+    for (authority, valid) in [
+        ("[2001:db8::1]", true),
+        ("[2001:db8::1]:443", true),
+        ("[::1]:0", false),
+        ("[::1]:65536", false),
+        ("[::1]:", false),
+        ("[::1]junk", false),
+        ("[::1", false),
+        ("::1", false),
+        ("user@[::1]", false),
+        ("[::1]@host", false),
+        ("[192.0.2.1]", false),
+    ] {
+        d.dns[0].resolver = Resolver::Doh {
+            endpoint: format!("https://{authority}/dns-query").into(),
+            route: Route::Direct,
+        };
+        assert_eq!(d.validate().is_ok(), valid);
+    }
+}
+
+#[test]
+fn regex_repetition_bounds() {
+    let mut d = Document::default();
+    d.rules.push(Rule {
+        id: "sites".into(),
+        alternatives: vec![Alternative {
+            selector: Selector {
+                sources: vec![],
+                bridge: None,
+                ports: vec![],
+                transport: Transport::Both,
+            },
+            domains: vec![],
+            exclude_domains: vec![],
+            ips: vec![],
+            protocols: vec![],
+        }],
+    });
+    for (pattern, valid) in [
+        ("a{1000}", true),
+        ("a{1001}", false),
+        ("a{1001,}", false),
+        ("a{1,1001}", false),
+        ("(a{50}|b){20}", true),
+        ("x(ab{51}|c){20}", false),
+        (r"a\{1001\}", true),
+    ] {
+        d.rules[0].alternatives[0].domains = vec![Domain::Regexp(pattern.into())];
+        d.rules[0].alternatives[0].exclude_domains.clear();
+        assert_eq!(d.validate().is_ok(), valid);
+        d.rules[0].alternatives[0].domains = vec![Domain::Full("example.org".into())];
+        d.rules[0].alternatives[0].exclude_domains = vec![Domain::Regexp(pattern.into())];
+        assert_eq!(d.validate().is_ok(), valid);
+    }
+}

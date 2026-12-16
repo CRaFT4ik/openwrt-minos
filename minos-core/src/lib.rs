@@ -1,2 +1,2 @@
-pub mod transit;
 pub mod model;
+pub mod transit;
