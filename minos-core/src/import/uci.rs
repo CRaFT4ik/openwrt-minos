@@ -137,7 +137,11 @@ impl Section {
         }
         if !self.options.is_empty() {
             p.unsupported(Some(self.index), "unknown_option", true)
-        } else {
+        } else if !p
+            .unsupported
+            .iter()
+            .any(|f| f.blocking && f.section == Some(self.index))
+        {
             p.mapped.push(self.index)
         }
         Ok(())

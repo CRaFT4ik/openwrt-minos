@@ -416,18 +416,7 @@ fn test_redaction() {
     }
 }
 fn replace(v: &mut Value, id: &str, key: &str, value: Value) {
-    let row = v["sections"]
-        .as_array_mut()
-        .unwrap()
-        .iter_mut()
-        .find(|r| r["id"] == id)
-        .unwrap();
-    row["options"]
-        .as_array_mut()
-        .unwrap()
-        .iter_mut()
-        .find(|o| o[0] == key)
-        .unwrap()[1] = value;
+    options(v, id).iter_mut().find(|o| o[0] == key).unwrap()[1] = value;
 }
 #[test]
 fn ambiguous_identifiers_and_missing_references() {
@@ -489,4 +478,151 @@ fn headers_and_legacy_dns_are_private() {
     assert!(!serde_json::to_string(&d.public())
         .unwrap()
         .contains("private-"));
+}
+
+fn options<'a>(v: &'a mut Value, id: &str) -> &'a mut Vec<Value> {
+    v["sections"]
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .find(|r| r["id"] == id)
+        .unwrap()["options"]
+        .as_array_mut()
+        .unwrap()
+}
+
+#[test]
+fn transit_cannot_borrow_listener_evidence() {
+    let mut v = fixture();
+    replace(&mut v, "main", "default_node", json!("alias"));
+    v["runtime"]["fallback"] = json!("alias");
+    assert!(blocked(&v));
+    let mut v = fixture();
+    replace(&mut v, "main", "warp", json!("alias"));
+    v["runtime"]["rules"][4]["route"] = json!("alias");
+    assert!(blocked(&v));
+}
+
+#[test]
+fn secondary_listener_needs_observed_routes() {
+    let mut v = fixture();
+    options(&mut v, "alias").extend([json!(["ad", "_direct"]), json!(["default_node", "n1"])]);
+    for i in 1..=2 {
+        v["runtime"]["listeners"][i][2] = json!("alias");
+    }
+    assert!(blocked(&v));
+    replace(&mut v, "alias", "default_node", json!("n2"));
+    assert!(blocked(&v));
+}
+#[test]
+fn empty_alias_must_not_hide_active_options() {
+    let mut v = fixture();
+    options(&mut v, "alias").push(json!(["fakedns", "1"]));
+    assert!(blocked(&v));
+    let mut v = fixture();
+    replace(&mut v, "alias", "enable_geoview_ip", json!("1"));
+    assert!(blocked(&v));
+}
+#[test]
+fn matching_group_without_provenance() {
+    let mut v = fixture();
+    options(&mut v, "n1").retain(|pair| pair[0] != "add_mode");
+    assert!(blocked(&v));
+}
+#[test]
+fn empty_group_cannot_link() {
+    for name in ["", "  "] {
+        let mut v = fixture();
+        replace(&mut v, "sub", "remark", json!(name));
+        for i in 1..=7 {
+            replace(&mut v, &format!("n{i}"), "group", json!(name));
+        }
+        assert!(blocked(&v));
+    }
+}
+#[test]
+fn dns_hosts_are_case_insensitive() {
+    let mut v = fixture();
+    replace(
+        &mut v,
+        "g",
+        "dns_hosts",
+        json!("one.invalid 192.0.2.1\nONE.invalid 192.0.2.2"),
+    );
+    assert!(blocked(&v));
+}
+#[test]
+fn observed_main_and_terminal_listeners() {
+    for target in ["main", "n1"] {
+        let mut v = fixture();
+        options(&mut v, "alias").push(json!(["default_node", "_direct"]));
+        replace(&mut v, "proxy", "node", json!(target));
+        for i in 1..=2 {
+            v["runtime"]["listeners"][i][2] = json!(target);
+        }
+        assert!(!blocked(&v));
+    }
+}
+
+#[test]
+fn preserve_manual_provenance_and_multiple_dns_addresses() {
+    let mut v = fixture();
+    replace(&mut v, "n1", "add_mode", json!("1"));
+    replace(
+        &mut v,
+        "g",
+        "dns_hosts",
+        json!("one.invalid 192.0.2.1 192.0.2.2"),
+    );
+    let d = run(&v).unwrap().into_candidate().unwrap();
+    assert!(d
+        .nodes
+        .iter()
+        .find(|n| n.id == "n1")
+        .unwrap()
+        .subscription
+        .is_none());
+    assert_eq!(d.dns[0].hosts[0].addresses.len(), 2);
+    let mut second = v["sections"][4].clone();
+    second["id"] = json!("second");
+    v["sections"].as_array_mut().unwrap().push(second);
+    assert!(blocked(&v));
+}
+
+#[test]
+fn unsupported_fixed_value_is_not_mapped() {
+    let mut v = fixture();
+    let rows = v["sections"].as_array_mut().unwrap();
+    let idx = rows.len();
+    rows.extend([
+        section("global_haproxy", "ha", json!({"balancing_enable":"0"})),
+        section(
+            "global_forwarding",
+            "fw",
+            json!({
+"accept_icmp":"0","accept_icmpv6":"0","ipv6_tproxy":"0","prefer_nft":"1",
+"tcp_proxy_way":"tproxy","tcp_redir_ports":"1:65535","udp_redir_ports":"1:65535"}),
+        ),
+        section(
+            "global_app",
+            "app",
+            json!({"geoview_file":"synthetic","xray_file":"synthetic"}),
+        ),
+        section(
+            "global_other",
+            "other",
+            json!({"auto_detection_time":"0","show_node_info":"1"}),
+        ),
+        section(
+            "global_subscribe",
+            "defaults",
+            json!({"filter_keyword_mode":"1"}),
+        ),
+        section("global_singbox", "singbox", json!({})),
+    ]);
+    assert!(!blocked(&v));
+    replace(&mut v, "ha", "balancing_enable", json!("1"));
+    let p = run(&v).unwrap();
+    assert!(!p.mapped.contains(&idx));
+    assert!(p.into_candidate().is_none());
 }

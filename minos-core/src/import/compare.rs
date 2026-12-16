@@ -65,6 +65,20 @@ pub(super) fn check(d: &Document, r: &Runtime, p: &mut Preview) -> Parsed<()> {
         .iter()
         .find(|m| m.id == d.default_profile)
         .ok_or(Malformed)?;
+    // The observer attests only the main policy. A freedom result on
+    // a local listener cannot establish how a transit shunt behaves.
+    for route in main
+        .bindings
+        .iter()
+        .filter(|b| b.enabled)
+        .map(|b| &b.route)
+        .chain([&main.fallback])
+    {
+        if matches!(route,Route::Node(id) if d.profiles.iter().any(|m|m.id==*id)) {
+            p.unsupported(None, "unobserved_shunt", true);
+            break;
+        }
+    }
     let mut rules = r.rules.iter();
     for b in main.bindings.iter().filter(|b| b.enabled) {
         let rule = d.rules.iter().find(|x| x.id == b.rule).ok_or(Malformed)?;

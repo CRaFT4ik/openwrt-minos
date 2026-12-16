@@ -147,6 +147,9 @@ fn profile(s: &mut Section, d: &Document, x: &Xray, p: &mut Preview) -> Parsed<P
         .transpose()?
         .unwrap_or(false);
     if s.flag("write_ipset_direct")? {
+        if s.id != d.default_profile {
+            return Err(Unsupported);
+        }
         p.difference("direct_ipset_replaced")
     }
     let default = s.optional("default_node")?;
@@ -237,14 +240,18 @@ fn node(
                 s.expect(key, v)?
             }
             let group = s.optional("group")?;
+            if group.as_ref().is_some_and(|g| g.trim().is_empty()) {
+                return Err(Malformed);
+            }
+            let mut ids = groups.iter().filter(|(g, _)| Some(&g.0) == group.as_ref());
             match s.optional("add_mode")?.as_deref() {
                 Some("2") => {
-                    let mut ids = groups.iter().filter(|(g, _)| Some(&g.0) == group.as_ref());
                     subscription = Some(ids.next().ok_or(Malformed)?.1.clone());
                     if ids.next().is_some() {
                         return Err(Duplicate);
                     }
                 }
+                None if ids.next().is_some() => return Err(Malformed),
                 None | Some("1") => {}
                 _ => return Err(Unsupported),
             }
@@ -345,7 +352,10 @@ fn updates(s: &mut Section, d: &mut Document, p: &mut Preview) -> Parsed<()> {
     s.finish(p, "v2ray_location_asset", "")
 }
 fn subscription(s: &mut Section, d: &mut Document, p: &mut Preview) -> Parsed<(Secret, String)> {
-    let group = s.get("remark")?.into();
+    let group = s.get("remark")?;
+    if group.trim().is_empty() {
+        return Err(Malformed);
+    }
     s.expect("access_mode", "direct")?;
     let insecure = s.flag("allowInsecure")?;
     if insecure {
@@ -362,7 +372,7 @@ fn subscription(s: &mut Section, d: &mut Document, p: &mut Preview) -> Parsed<(S
         exclude: vec![],
     });
     s.finish(p,"expired_date hysteria_down_mbps hysteria_up_mbps md5 rem_traffic","boot_update=0 hysteria2_type=global ss_type=global trojan_type=global vless_type=global vmess_type=global")?;
-    Ok((group, s.id.clone()))
+    Ok((group.into(), s.id.clone()))
 }
 
 fn acl(s: &mut Section, active: bool, r: &Runtime, p: &mut Preview) -> Parsed<Acl> {
@@ -429,9 +439,13 @@ fn dns(g: &mut Section, r: &Runtime, p: &mut Preview) -> Parsed<Vec<DnsProfile>>
         bootstrap.push(ip(v)?)
     }
     let mut hosts = vec![];
+    let mut names = std::collections::HashSet::new();
     for line in g.list("dns_hosts") {
         let mut parts = line.split_whitespace();
-        let domain = parts.next().ok_or(Malformed)?.into();
+        let domain = parts.next().ok_or(Malformed)?.to_owned();
+        if !names.insert(domain.to_ascii_lowercase()) {
+            return Err(Duplicate);
+        }
         let addresses = parts.map(ip).collect::<Parsed<_>>()?;
         hosts.push(Mapping { domain, addresses });
     }
@@ -474,7 +488,16 @@ fn proxy(s: &mut Section, d: &mut Document, active: bool, p: &mut Preview) -> Pa
     let enabled = s.flag("enabled")? && active;
     let id = s.get("node")?;
     let target = match d.profiles.iter().find(|m| m.id == id) {
-        Some(m) if m.bindings.is_empty() && matches!(m.fallback, Route::Direct) => Route::Direct,
+        Some(m) if m.id == d.default_profile => Route::Profile(id),
+        Some(m)
+            if m.bindings.is_empty()
+                && !m.fake_dns
+                && !m.geoview_ip
+                && matches!(m.fallback, Route::Direct) =>
+        {
+            Route::Direct
+        }
+        Some(_) if enabled => return Err(Unsupported),
         Some(_) => Route::Profile(id),
         None => route(id),
     };
