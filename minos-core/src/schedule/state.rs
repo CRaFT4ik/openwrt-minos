@@ -52,6 +52,8 @@ pub struct Status {
     pub automatic: bool,
     pub blocked: bool,
     pub ready: bool,
+    /// Due in this window even while another job holds the sole permit.
+    pub due: bool,
     /// Calendar bounds independent of dispatch or prior completion.
     pub latest: Option<Occurrence>,
     pub next: Option<Occurrence>,
@@ -523,14 +525,16 @@ impl Scheduler {
                     .check
                     .then(|| calendar.window(job.schedule, tick.clock))
                     .transpose()?;
+                let due = !job.blocked
+                    && self.active.as_ref().is_none_or(|active| active.key != *key)
+                    && window.is_some_and(|w| row.ready(w.latest, tick.clock.unix));
                 Ok(Status {
                     target: job.target,
                     enabled: job.schedule.check,
                     automatic: job.schedule.automatic,
                     blocked: job.blocked,
-                    ready: self.active.is_none()
-                        && !job.blocked
-                        && window.is_some_and(|w| row.ready(w.latest, tick.clock.unix)),
+                    ready: self.active.is_none() && due,
+                    due,
                     latest: window.map(|w| w.latest),
                     next: window.map(|w| w.next),
                     attempts: row.attempts,
