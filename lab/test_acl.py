@@ -28,6 +28,8 @@ def configure(svc, policy, rules, l2=(), dispatch=None, reservation=None):
     foreign = dict(reserved_bits=0, tables=[], rules=[])
     observed = dict(v4=foreign, v6=foreign, owned=svc.owned.rpdb if svc.owned else [],
                     nft=svc.owned.nft if svc.owned else "absent")
+    if dispatch is not None:
+        dispatch = dict(dispatch, loopback_isolated=True)
     request = dict(dispatch=dispatch, policy=dict(policy, bypass=[]), observed=observed, acl=dict(rules=rules, l2=l2),
                    capture=dict(ingress=["lan", "docker"], mode="forced", block_853=True))
     if reservation:
@@ -103,20 +105,23 @@ class OrderedAcl(unittest.TestCase):
             self.assertIn(exc.errno, (errno.EHOSTUNREACH, errno.EACCES, errno.ENETUNREACH))
             self.assertFalse(any(syn[2:4] == (host, 5353) for syn in self.tap.syns[before:]))
 
-    def start_origins(self, bindings):
+    def start_origins(self, bindings, addresses=("127.0.0.1", "::1")):
         inbound, outbound, routing = [], [], []
         for binding, answer in zip(bindings, [31, 32, 33], strict=True):
             tag = str(answer)
             port = 18000 + answer
             proc = self.s.launch("router", "python3", "-c", dns.RESPONDER, str(port), tag)
             self.s.ready(proc, "router", port)
-            inbound.append(dict(protocol="dokodemo-door", tag=tag, port=binding["port"],
-                                listen="::", settings=dict(network="tcp,udp", followRedirect=True),
-                                streamSettings=dict(sockopt=dict(tproxy="tproxy"))))
+            tags = []
+            for index, address in enumerate(addresses):
+                tags.append(f"{tag}-{index}")
+                inbound.append(dict(protocol="dokodemo-door", tag=tags[-1], port=binding["port"],
+                                    listen=address, settings=dict(network="tcp,udp", followRedirect=True),
+                                    streamSettings=dict(sockopt=dict(tproxy="tproxy"))))
             outbound.append(dict(protocol="freedom", tag=tag, streamSettings=dict(
                 sockopt=dict(mark=1 << 26)), settings=dict(
                     finalRules=[dict(action="allow")], redirect=f"127.0.0.1:{port}")))
-            routing.append(dict(type="field", inboundTag=[tag], outboundTag=tag))
+            routing.append(dict(type="field", inboundTag=tags, outboundTag=tag))
         core = self.s.xray("router", inbound, outbound, routing)
         for binding in bindings:
             self.s.ready(core, "router", binding["port"])
@@ -127,7 +132,9 @@ class OrderedAcl(unittest.TestCase):
         bindings = [dict(origin=origin, port=17991 + i)
                     for i, origin in enumerate(["client", "router", dict(acl="first")])]
         rules = [rule("first", "lan", action=PROTECT), rule("direct", "docker")]
-        core = self.start_origins(bindings)
+        # Deliberately leave a wildcard listener behind the INPUT fence
+        # to test its independent enforcement, including during retirement.
+        core = self.start_origins(bindings, addresses=("::",))
         for binding in bindings:
             self.responder("wan", binding["port"])
         # Positive control without the fence, each dedicated sink is reachable.

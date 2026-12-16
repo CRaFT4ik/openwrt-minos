@@ -33,6 +33,10 @@ pub struct Prepared<'a> {
 /// Explicit allocations and approvals from the controller. The loopback
 /// resolver is the verified endpoint for the document's shared DNS profile.
 pub struct Settings<'a> {
+    /// Attest under lock for the lifetime of the transparent engine that
+    /// route_localnet is off for all, default and every untrusted interface
+    /// (including newly created links), and no DNAT exposes loopback services.
+    pub loopback_isolated: bool,
     pub resolver: SocketAddr,
     pub transparent: Vec<Transparent>,
     pub transit_fake: Option<FakePool>,
@@ -148,6 +152,7 @@ impl<'a> Prepared<'a> {
             &self.ordered,
             doc.client_vpn,
             &s.transparent,
+            s.loopback_isolated,
         )
         .map_err(|_| Error::Transit)?;
         // Both engine compilers validate the base policy. Only the exact
@@ -176,13 +181,14 @@ impl<'a> Prepared<'a> {
             };
             let mut transparent = doc.clone();
             transparent.listeners.clear();
-            let config = xray::compile(
+            let config = xray::compile_engine(
                 &transparent,
                 &self.policy,
                 &self.inventory,
                 &mut pinned,
                 accepted_insecure,
                 &inputs,
+                xray::Binding::Loopback,
             )?;
             Some(
                 Candidate::new(config, &doc.health, s.probe_ip, s.transit_probe, &[])

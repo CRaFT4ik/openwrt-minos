@@ -33,6 +33,31 @@ pub fn compile(
     accepted_insecure: &[&str],
     inputs: &Inputs,
 ) -> Result<PrivateConfig, Error> {
+    compile_engine(
+        doc,
+        policy,
+        inventory,
+        resolve,
+        accepted_insecure,
+        inputs,
+        Binding::Legacy,
+    )
+}
+
+pub(crate) enum Binding {
+    Legacy,
+    Loopback,
+}
+
+pub(crate) fn compile_engine(
+    doc: &Document,
+    policy: &transit::Policy,
+    inventory: &transit::Inventory,
+    resolve: impl FnMut(&str) -> Option<IpAddr>,
+    accepted_insecure: &[&str],
+    inputs: &Inputs,
+    binding: Binding,
+) -> Result<PrivateConfig, Error> {
     let mut config = outbound::compile(
         doc,
         policy,
@@ -41,7 +66,7 @@ pub fn compile(
         &inputs.reserved(),
         accepted_insecure,
     )?;
-    inbound::install(doc, policy, inputs, &mut config, None)?;
+    inbound::install(doc, policy, inputs, &mut config, binding, None)?;
     Ok(config)
 }
 #[cfg(target_os = "linux")]

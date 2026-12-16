@@ -10,6 +10,7 @@ use serde::Deserialize;
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Dispatch {
+    loopback_isolated: bool,
     client_vpn: bool,
     transparent: Vec<Binding>,
 }
@@ -71,6 +72,7 @@ fn main() -> Result<(), String> {
             input.acl.as_ref().ok_or("dispatch requires acl")?,
             d.client_vpn,
             &bindings,
+            d.loopback_isolated,
         )
     } else {
         match (input.acl, input.capture) {

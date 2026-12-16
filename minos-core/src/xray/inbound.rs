@@ -98,6 +98,7 @@ pub(super) fn install(
     policy: &transit::Policy,
     i: &Inputs,
     c: &mut PrivateConfig,
+    binding: super::Binding,
     #[allow(unused_mut, unused_variables)] mut adapter: Option<Adapter<'_>>,
 ) -> Result<(), Error> {
     // The existing one-port diversion can only select the default client.
@@ -187,10 +188,16 @@ pub(super) fn install(
             return Err(Error::Listener);
         }
         let profile = selection(doc, &t.origin)?;
-        let socket = json!({"listen":"::","port":t.port,"protocol":"dokodemo-door",
+        let addresses: &[&str] = match binding {
+            super::Binding::Legacy => &["::"],
+            super::Binding::Loopback => &["127.0.0.1", "::1"],
+        };
+        for address in addresses {
+            let socket = json!({"listen":address,"port":t.port,"protocol":"dokodemo-door",
             "settings":{"network":"tcp,udp","followRedirect":true},
             "streamSettings":{"sockopt":{"tproxy":"tproxy","mark":policy.socket}}});
-        program.add(socket, &Route::Profile(profile.to_owned()))?;
+            program.add(socket, &Route::Profile(profile.to_owned()))?;
+        }
     }
     program.finish(i)
 }

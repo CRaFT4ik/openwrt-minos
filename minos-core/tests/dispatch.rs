@@ -20,6 +20,7 @@ fn binding(origin: Origin, port: u16) -> Transparent {
 }
 fn settings() -> Settings<'static> {
     Settings {
+        loopback_isolated: true,
         transparent: vec![binding(Origin::Client, 17991)],
         resolver: "127.0.0.1:21553".parse().unwrap(),
         transit_fake: None,
@@ -70,6 +71,13 @@ fn imported_settings() -> Settings<'static> {
     s
 }
 #[test]
+fn missing_loopback_attestation_blocks_activation() {
+    let mut s = imported_settings();
+    s.loopback_isolated = false;
+    assert!(matches!(compile(&imported(), s), Err(Error::Transit)));
+}
+
+#[test]
 fn import_preserves_both_bridges_dns_and_all_engines() {
     let mut d = imported();
     let guard = prepare(&d).unwrap();
@@ -81,7 +89,12 @@ fn import_preserves_both_bridges_dns_and_all_engines() {
     let live = compile(&d, imported_settings()).unwrap();
     assert!(live.transit().is_some() && live.local().is_some());
     for port in ["17991", "17992"] {
-        assert!(live.plan().nft_batch.contains(port));
+        for target in ["ip to 127.0.0.1:", "ip6 to [::1]:"] {
+            assert!(live
+                .plan()
+                .nft_batch
+                .contains(&format!("tproxy {target}{port}")));
+        }
     }
     d.listeners.clear();
     let mut s = imported_settings();
@@ -185,6 +198,33 @@ fn synthetic_settings() -> Settings<'static> {
     ]);
     s
 }
+#[test]
+fn each_origin_consumes_four_runtime_sockets() {
+    for count in [128, 129] {
+        let mut d = synthetic();
+        let mut s = synthetic_settings();
+        for index in 3..count {
+            let mut acl = d.acls[0].clone();
+            acl.id = format!("origin-{index}");
+            s.transparent
+                .push(binding(Origin::Acl(acl.id.clone()), 18000 + index));
+            d.acls.push(acl);
+        }
+        let policy = Policy {
+            internal: vec![link("lan", "192.0.2.0"), link("docker", "192.0.3.0")],
+            ..Policy::default()
+        };
+        let bound = Prepared::new(&d, policy, Inventory::default(), vec![], false)
+            .unwrap()
+            .bind(s, |_| None, &[]);
+        if count == 128 {
+            bound.unwrap();
+        } else {
+            assert!(matches!(bound, Err(Error::Listener)));
+        }
+    }
+}
+
 #[test]
 fn no_partial_binding_or_dns_substitution() {
     let mut d = synthetic();

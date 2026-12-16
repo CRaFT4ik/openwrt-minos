@@ -175,7 +175,7 @@ fn requires_exact_origin_coverage_and_unique_ports() {
             .into_iter()
             .map(|(origin, port)| Transparent { origin, port })
             .collect();
-        compile_with_dispatch(p, &Inventory::default(), None, a, clients, &bindings).is_ok()
+        compile_with_dispatch(p, &Inventory::default(), None, a, clients, &bindings, true).is_ok()
     };
     let full = || vec![(Client, 1), (Router, 2), (Acl("client".into()), 3)];
     assert!(valid(&p, &a, true, full()));

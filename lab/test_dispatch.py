@@ -1,6 +1,7 @@
 """Set MINOS_DISPATCH_LAB to cargo test --test dispatch --no-run's executable."""
 import json
 import os
+from pathlib import Path
 import select
 import socket
 import subprocess
@@ -8,7 +9,7 @@ import tempfile
 import unittest
 
 from lab import test_acl, test_dns_capture as dns
-from lab.test_guard import apply
+from lab.test_guard import apply, nft
 from lab.test_xray_policy import assets
 
 
@@ -49,6 +50,17 @@ class Generated(unittest.TestCase):
         self.exercise(False)
 
     def exercise(self, local):
+        net = self.s.net
+        for dev in ("all", "default", *net.networks):
+            key = f"net.ipv4.conf.{dev}.route_localnet"
+            self.assertEqual(net.run("router", ["sysctl", "-n", key]).stdout.strip(), "0")
+        # Require positive ICMP port-unreachable evidence for each UDP
+        # probe. Disable rate limiting only in this disposable router.
+        net.run("router", ["sysctl", "-qw", "net.ipv4.icmp_ratelimit=0",
+                           "net.ipv6.icmp.ratelimit=0"])
+        self.s.tmp = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        ssh = self.s.ssh()
+        self.s.check_ssh(ssh)
         self.responder("wan", 5454)
         for host, udp in dns.CASES:
             self.query(host, udp, dns.DIRECT, "router", port=5454)
@@ -88,6 +100,36 @@ class Generated(unittest.TestCase):
                 else:
                     with self.assertRaises(ConnectionRefusedError):
                         self.s.connect("router", "127.0.0.1", 10800)
+        # Only the disposable router child loses its firewall. Keep the
+        # engines running until every socket has been challenged.
+        self.assertNotEqual(net.run("router", ["readlink", "/proc/self/ns/net"]).stdout.strip(),
+                            os.readlink("/proc/self/ns/net"))
+        self.s.check_ssh(ssh)
+        nft(net, "flush ruleset\n")
+        for host, udp in dns.CASES:
+            address = "2001:db8:1::1" if ":" in host else "192.0.2.1"
+            for port in range(17991, 17994):
+                with self.subTest(address=address, udp=udp, port=port):
+                    with self.s.socket("lan", address, udp) as sock:
+                        sock.settimeout(1)
+                        with self.assertRaises(ConnectionRefusedError):
+                            sock.connect((address, port))
+                            if udp:
+                                sock.sendall(os.urandom(24))
+                                sock.recv(128)
+        listeners = net.run("router", ["ss", "-Hlnut"]).stdout.splitlines()
+        for port in range(17991, 17994):
+            endpoints = [(row[0], row[4]) for line in listeners if
+                         (row := line.split())[4].endswith(f":{port}")]
+            self.assertCountEqual(endpoints, [(proto, f"{address}:{port}")
+                                              for proto in ("tcp", "udp")
+                                              for address in ("127.0.0.1", "[::1]")])
+        if local:
+            with self.s.connect("router", "127.0.0.1", 10800) as sock:
+                sock.sendall(bytes.fromhex("050100"))
+                self.assertEqual(sock.recv(2, socket.MSG_WAITALL), bytes([5, 0]))
+        self.s.check_ssh(ssh)
+        self.s.check_ssh(self.s.ssh())
         proc.stdin.write("done\n")
         proc.stdin.flush()
         self.assertEqual(proc.wait(timeout=5), 0)

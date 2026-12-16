@@ -206,6 +206,7 @@ impl Local<'_> {
             policy,
             self.inputs,
             &mut config,
+            super::Binding::Legacy,
             Some(inbound::Adapter {
                 next: self.first_private,
                 fronts: &mut fronts,

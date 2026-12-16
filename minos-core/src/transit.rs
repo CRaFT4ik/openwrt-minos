@@ -356,6 +356,8 @@ pub fn compile_reserved(
 /// Bind exactly the active origins to controller-approved listeners. Before
 /// changing bindings, guard transit and retire old engine sockets. TPROXY
 /// can otherwise select established sockets ahead of the requested listener.
+/// loopback_isolated attests the controller preconditions documented on
+/// dispatch::Settings. Only pair this plan with loopback-only sockets.
 pub fn compile_with_dispatch(
     p: &Policy,
     observed: &Inventory,
@@ -363,7 +365,11 @@ pub fn compile_with_dispatch(
     ordered: &acl::Ordered,
     client_vpn: bool,
     transparent: &[crate::xray::Transparent],
+    loopback_isolated: bool,
 ) -> Result<Plan, Error> {
+    if !transparent.is_empty() && !loopback_isolated {
+        return Err(Error::Listener);
+    }
     let dispatch = acl::Dispatch::bind(p, ordered, client_vpn, transparent)?;
     compile_inner(p, observed, capture, Some(ordered), Some(dispatch))
 }
@@ -637,12 +643,19 @@ fn transparent(s: &mut String, p: &Policy, rules: &[acl::Match], dispatch: &acl:
     {
         writeln!(s, "add chain inet minos deliver_{port}").unwrap();
         // A failed tproxy expression skips the rest of the rule.
-        writeln!(
-            s,
-            "add rule inet minos deliver_{port} meta l4proto {{ tcp, udp }} \
-             tproxy to :{port} meta mark set meta mark | {mark:#x} accept"
-        )
-        .unwrap();
+        let targets: &[&str] = if p.transparent_port.is_some() {
+            &["to "]
+        } else {
+            &["ip to 127.0.0.1", "ip6 to [::1]"]
+        };
+        for target in targets {
+            writeln!(
+                s,
+                "add rule inet minos deliver_{port} meta l4proto {{ tcp, udp }} \
+                 tproxy {target}:{port} meta mark set meta mark | {mark:#x} accept"
+            )
+            .unwrap();
+        }
         writeln!(s, "add rule inet minos deliver_{port} drop").unwrap();
     }
     if let Some(port) = dispatch.router {
