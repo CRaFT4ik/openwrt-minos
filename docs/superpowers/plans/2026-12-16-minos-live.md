@@ -16,5 +16,5 @@
 
 **Files:** minos-core/src/{transaction,service,rescue}*, minos-cli, lab, openwrt, docs/luci.md.
 
-- [ ] Verify missing authority, cold order, real process ownership, dual-stack blocked fallback, proxy sockets, opt-out and rearm, service outage, rejection, crash/recovery and no false green state. No synthetic Review success, fake probe or broad trust in a release binary.
-- [ ] Wire startup into procd on a real guest through the same private service and RPC. Preserve defaults. Preflight support in provider, verify product outputs under real controller at runtime, identify remaining limits. Exercise at least one browser-driven end-to-end change. Run targeted tests and independent review.
+- [x] Verify missing authority, cold order, real process ownership, dual-stack blocked fallback, proxy sockets, opt-out and rearm, service outage, rejection, crash/recovery and no false green state. No synthetic Review success, fake probe or broad trust in a release binary.
+- [x] Wire startup into procd on a real guest through the same private service and RPC. Preserve defaults. Preflight support in provider, verify product outputs under real controller at runtime, identify remaining limits. Exercise at least one browser-driven end-to-end change. Run targeted tests and independent review.
