@@ -91,9 +91,9 @@ for source,target in [('192.0.2.6','198.51.100.1'),('2001:db8:2::2','2001:db8:4:
     s.sendto(b'pin',(target,{dport}))
 """])
 
-    def counts(self):
+    def counts(self, role="router", table="probe"):
         time.sleep(0.15)
-        body = self.net.run("router", "nft -nj list table inet probe".split()).stdout
+        body = self.net.run(role, ["nft", "-nj", "list", "table", "inet", table]).stdout
         return [v["counter"]["packets"] for entry in json.loads(body)["nftables"]
                 for v in entry.get("rule", {}).get("expr", []) if "counter" in v]
 
@@ -151,9 +151,22 @@ for source,target in [('192.0.2.6','198.51.100.1'),('2001:db8:2::2','2001:db8:4:
 
     def test_same_index_wan(self):
         self.install("reserve")
+        self.net.run("wan", ["nft", """
+table inet peer {
+ chain input {
+ type filter hook input priority filter;
+ ip saddr 192.0.2.6 udp dport 443 counter
+ ip6 saddr 2001:db8:2::2 udp dport 443 counter
+ meta nfproto ipv4 udp dport 11007 counter
+ meta nfproto ipv6 udp dport 11007 counter
+ }
+}
+"""])
         self.send("docker", 11001, 443)
         self.send("wan", 11007, 8443)
-        self.assertEqual(self.counts()[4:7], [2, 2, 2])
+        self.send("docker", 8000, 11007)
+        self.assertEqual(self.counts()[3:7], [2, 2, 2, 2])
+        self.assertEqual(self.counts("wan", "peer"), [1, 1, 1, 1])
         index = self.index("wan")
         self.command("ip link del wan")
         self.command(f"ip link add wan index {index} type veth peer name eth0 netns {self.net.names['wan']}")
@@ -164,12 +177,18 @@ for source,target in [('192.0.2.6','198.51.100.1'),('2001:db8:2::2','2001:db8:4:
         for cmd in ["ip link set eth0 up", "ip addr add 198.51.100.2/30 dev eth0",
                     "ip addr add 2001:db8:4::2/64 dev eth0 nodad"]:
             self.net.run("wan", cmd.split())
+        for family, target in [("-4", "198.51.100.2"), ("-6", "2001:db8:4::2")]:
+            self.net.run("router", ["ping", family, "-c1", "-W1", target])
         self.send("docker", 11003, 443)
         self.send("docker", 8000, 11007)
         self.send("wan", 11008, 8443)
         after = self.counts()
         self.assertEqual(after[8], 4)
+        # Both bypass and exact DNAT replies still qualify in prerouting.
+        # Neither may reach the peer through the replacement WAN.
+        self.assertEqual([after[0], after[3]], [4, 4])
         self.assertEqual(after[4:7], [2, 2, 2])
+        self.assertEqual(self.counts("wan", "peer"), [1, 1, 1, 1])
 
     def test_existing_mapping(self):
         self.send("wan", 11005, 8443)
