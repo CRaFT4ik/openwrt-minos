@@ -13,7 +13,7 @@ const MAX_INPUT: usize = 8192;
 
 fn methods() -> Value {
     let edit = json!({"tab":"String","payload":"String"});
-    json!({"status":{},"events":{},"jobs":{"payload":"String"},"catalog":{"payload":"String"},"review":edit,"cancel":edit,"submit":edit})
+    json!({"status":{},"events":{},"site":{},"jobs":{"payload":"String"},"catalog":{"payload":"String"},"review":edit,"cancel":edit,"submit":edit})
 }
 
 // rpcd supplies the session as reserved metadata. It is never in the
@@ -36,7 +36,7 @@ fn forward(dir: &Path, method: Method, input: &[u8]) -> Result<Reply, Error> {
         return Err(Error::Malformed);
     }
     let request: Envelope = serde_json::from_slice(input).map_err(|_| Error::Malformed)?;
-    if matches!(method, Method::Status | Method::Events) {
+    if matches!(method, Method::Status | Method::Events | Method::Site) {
         if request.tab.is_some() || request.payload.is_some() {
             return Err(Error::Malformed);
         }
@@ -104,6 +104,7 @@ pub fn rpcd() -> ExitCode {
                 Some("status") => Method::Status,
                 Some("events") => Method::Events,
                 Some("jobs") => Method::Jobs,
+                Some("site") => Method::Site,
                 Some("catalog") => Method::Catalog,
                 Some("review") => Method::Review,
                 Some("cancel") => Method::Cancel,

@@ -105,7 +105,7 @@ fn require(ok: bool) -> Result<()> {
 pub fn cold_isolated(inv: &Inventory) -> Result<()> {
     controls(inv, false)
 }
-fn controls(inv: &Inventory, active: bool) -> Result<()> {
+pub(super) fn controls(inv: &Inventory, active: bool) -> Result<()> {
     require(inv.ip_forward == active && !inv.fwmark_reflect4 && !inv.fwmark_reflect6)?;
     for name in ["all", "default"]
         .into_iter()
@@ -131,7 +131,7 @@ fn controls(inv: &Inventory, active: bool) -> Result<()> {
     Ok(())
 }
 
-fn validate_link(link: &Link, role: Role) -> Result<()> {
+pub(super) fn validate_link(link: &Link, role: Role) -> Result<()> {
     require(
         link.hardware_type == 1
             && link.flags & libc::IFF_POINTOPOINT as u32 == 0
@@ -179,7 +179,7 @@ fn usable(a: &Address) -> Result<()> {
     )
 }
 
-fn network(a: &Address) -> Result<Option<IpNet>> {
+pub(super) fn network(a: &Address) -> Result<Option<IpNet>> {
     usable(a)?;
     if matches!(a.local,IpAddr::V6(v) if v.is_unicast_link_local()) {
         require(a.scope == 253 && a.prefix == 64)?;

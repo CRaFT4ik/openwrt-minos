@@ -6,6 +6,7 @@
 pub mod groups;
 mod linux;
 mod observe;
+pub(crate) mod site;
 mod watch;
 pub use crate::rpdb::Error;
 pub use observe::observe;

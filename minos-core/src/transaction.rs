@@ -15,7 +15,7 @@ mod run;
 // primitives, but has its own directory, writer and ownership record.
 pub(crate) use journal::{identity, Identity, Pair};
 pub(crate) use lock::Writer;
-pub(crate) use run::exchange;
+pub(crate) use run::{exchange, exchange_limited};
 
 #[cfg(test)]
 mod tests {

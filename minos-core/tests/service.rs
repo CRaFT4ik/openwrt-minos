@@ -1423,6 +1423,20 @@ impl Runtime for Outage {
     }
 }
 #[test]
+fn site_is_read_only_without_caller_arguments() {
+    let t = Temp::new();
+    let _handle = t.start(Unavailable);
+    assert_eq!(
+        call(&t.0, Method::Site, None, None, r#"{"command":"private"}"#).unwrap_err(),
+        Error::Malformed
+    );
+    assert_eq!(
+        call(&t.0, Method::Site, Some(A), Some(B), "{}").unwrap_err(),
+        Error::Malformed
+    );
+    assert_eq!(t.status().unwrap()["revision"], "0");
+}
+#[test]
 fn idle_recovery_invalidates_previews_and_stop_cancels_wait() {
     for recover in [false, true] {
         let t = Temp::new();

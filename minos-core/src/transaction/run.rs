@@ -68,7 +68,16 @@ fn nonblock(pipe: &impl AsRawFd) -> Result<()> {
     Ok(())
 }
 
-pub(crate) fn exchange(mut cmd: Command, input: &[u8], limit: Duration) -> Result<Vec<u8>> {
+pub(crate) fn exchange(cmd: Command, input: &[u8], limit: Duration) -> Result<Vec<u8>> {
+    exchange_limited(cmd, input, limit, MAX)
+}
+
+pub(crate) fn exchange_limited(
+    mut cmd: Command,
+    input: &[u8],
+    limit: Duration,
+    cap: usize,
+) -> Result<Vec<u8>> {
     if input.len() > MAX {
         return Err(Limit);
     }
@@ -143,7 +152,7 @@ pub(crate) fn exchange(mut cmd: Command, input: &[u8], limit: Duration) -> Resul
                 }
                 Ok(0) => {}
                 Ok(n) => {
-                    if bytes.len() + n > MAX {
+                    if bytes.len() + n > cap.min(MAX) {
                         return Err(Limit);
                     }
                     bytes.extend_from_slice(&buf[..n]);
@@ -160,6 +169,13 @@ pub(crate) fn exchange(mut cmd: Command, input: &[u8], limit: Duration) -> Resul
         let _ = child.wait();
     }
     result
+}
+
+#[test]
+fn command_specific_output_limit() {
+    let run = |n| exchange_limited(Command::new("/bin/cat"), b"abcd", Duration::from_secs(2), n);
+    assert_eq!(run(3), Err(Error::Limit));
+    assert_eq!(run(4).unwrap(), b"abcd");
 }
 
 #[test]

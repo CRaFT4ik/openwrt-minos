@@ -36,6 +36,7 @@ const CAPACITY: usize = 32;
 pub enum Method {
     Status,
     Events,
+    Site,
     Jobs,
     Catalog,
     Review,
@@ -237,6 +238,7 @@ pub enum Reply {
     Events {
         events: Vec<Event>,
     },
+    Site(crate::topology::site::Report),
     Jobs(runner::Page),
     Catalog(crate::draft::Catalog),
     Review(Review),
@@ -259,6 +261,7 @@ struct Entry {
 struct Controller {
     // Drop and join the cancellable worker before surrendering either owner.
     runner: runner::Runner,
+    site: crate::topology::site::Cache,
     store: Store,
     runtime: Box<dyn Runtime>,
     edits: HashMap<Scope, Entry>,
@@ -291,6 +294,7 @@ impl Controller {
             uncertain: false,
             history: events::Journal::new(),
             runner: runner::Runner::default(),
+            site: Default::default(),
         })
     }
     fn prune(&mut self, at: Duration) {
@@ -462,6 +466,10 @@ impl Controller {
         self.store.check_confirmed().map_err(|_| Uncertain)?;
         let d = self.store.load().map_err(|_| Uncertain)?;
         match method {
+            Method::Site => {
+                let _: Empty = decode(payload)?;
+                Ok(Reply::Site(self.site.read(&d)))
+            }
             Method::Jobs => Ok(Reply::Jobs(self.runner.page(&d, payload)?)),
             Method::Catalog => Ok(Reply::Catalog(crate::draft::Catalog::read(&d, payload)?)),
             Method::Status => {
