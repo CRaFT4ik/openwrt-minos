@@ -97,7 +97,7 @@ return baseclass.extend({
 			const waiting = conflict && base.revision === latest.revision;
 			const locked = !editable || !base || !!busy || !!targetRevision || conflict;
 			for (const k of keys) {
-				const value = online && !targetRevision ? runtime?.[k] : null;
+				const value = online && !targetRevision && !waiting ? runtime?.[k] : null;
 				const label = lookup(k === 'kill_switch' ? protection : routing, value, 'Нет данных');
 				facts[k].classList.toggle('minos-error', value === 'error');
 				show(facts[k], 'Сейчас · ' + label);

@@ -158,17 +158,39 @@ test('a late review cannot restore consent after interrupted polling', async t =
 	assert.ok(await button(p, /Проверить/).isEnabled());
 });
 
-test('server conflict requires a newer snapshot before editing again', async t => {
-	const p = await open(t);
-	await p.evaluate(() => mount({ ...options, review() { throw 'conflict'; } }));
-	await box(p, 'VPN для клиентов').click();
-	await button(p, /Проверить/).click();
-	await p.evaluate(() => panel.update(snapshot));
-	assert.ok(await button(p, /Отменить/).isDisabled());
-	await p.evaluate(() => panel.update({ ...snapshot, revision: '9007199254740993' }));
-	await button(p, /Отменить/).click();
-	assert.ok(await box(p, 'VPN для клиентов').isChecked());
-});
+for (const stage of ['review', 'prepare']) {
+	test(`${stage} conflict hides stale facts until a newer snapshot arrives`, async t => {
+		const p = await open(t);
+		await p.evaluate(stage => {
+			snapshot.runtime.kill_switch = 'active';
+			mount({ ...options, [stage]() { throw 'conflict'; } });
+		}, stage);
+		const view = p.locator('#view');
+		const router = box(p, 'VPN для роутера');
+		const cancel = button(p, /Отменить/);
+		assert.match(await view.innerText(), /Защита действует/);
+		await router.click();
+		await button(p, /Проверить/).click();
+		if (stage === 'prepare')
+			await button(p, /Подтвердить/).click();
+
+		for (let poll = 0; poll <= 2; poll++) {
+			if (poll) await p.evaluate(() => panel.update(snapshot));
+			assert.match(await view.innerText(), /Конфликт версий. Ожидаем/);
+			assert.equal(await p.getByText('Сейчас · Нет данных', { exact: true }).count(), 3);
+			assert.ok(await cancel.isDisabled());
+		}
+		await p.evaluate(() => panel.update({ ...snapshot, revision: '9007199254740993',
+			policy: { ...snapshot.policy, kill_switch: false }, runtime: { kill_switch: 'off' } }));
+		assert.match(await view.innerText(), /Защита отключена/);
+		assert.match(await view.innerText(), /Конфликт версий. Отмените/);
+		assert.ok(await router.isChecked());
+		await cancel.click();
+		assert.equal(await router.isChecked(), false);
+		assert.equal(await box(p, 'Kill Switch').isChecked(), false);
+		assert.doesNotMatch(await view.innerText(), /Конфликт версий/);
+	});
+}
 
 test('missing disarm warning never yields a confirmable draft', async t => {
 	const p = await open(t);
