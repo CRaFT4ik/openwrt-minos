@@ -26,7 +26,7 @@ pub(crate) const LOCAL: u32 = 21001;
 pub(crate) const INTERNAL: u32 = 21002;
 pub(crate) const RESUME: u32 = 100;
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Link {
     pub dev: String,
@@ -35,14 +35,14 @@ pub struct Link {
 }
 
 /// Explicit address bypass scoped to its trusted ingress.
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Source {
     pub dev: String,
     pub address: IpAddr,
 }
 
-#[derive(Clone, Copy, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd)]
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, Eq, Ord, PartialEq, PartialOrd)]
 #[serde(rename_all = "lowercase")]
 pub enum Transport {
     Tcp,
@@ -51,7 +51,7 @@ pub enum Transport {
 
 /// Verified native forwarding for connections without an ingress mark.
 /// Never infer a publication from an arbitrary conntrack DNAT status.
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Publication {
     pub wan: String,
@@ -75,7 +75,7 @@ impl Link {
     }
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Policy {
     pub kill_switch: bool,

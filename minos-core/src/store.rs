@@ -252,6 +252,14 @@ impl Store {
         Ok(doc)
     }
 
+    pub(crate) fn confirmed_disarm(&self, revision: u64) -> bool {
+        !self.state.pending
+            && revision != 0
+            && self.state.confirmed == revision
+            && self
+                .load()
+                .is_ok_and(|d| d.revision == revision && !d.kill_switch)
+    }
     pub fn load(&self) -> Result<Document> {
         if self.poisoned {
             return Err(StoreError::Io);

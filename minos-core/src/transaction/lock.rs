@@ -94,6 +94,9 @@ impl Writer {
         Ok(writer)
     }
 
+    pub(super) fn directory(&self) -> &Path {
+        self.path.parent().unwrap()
+    }
     pub(super) fn check(&self) -> io::Result<()> {
         require(self.pid == std::process::id())?;
         same(&self.net, Path::new(NET))?;
@@ -120,7 +123,18 @@ impl Writer {
 
     #[cfg(test)]
     pub(super) fn lab(dir: &Path) -> Self {
-        Self::open(dir, Path::new(NET)).unwrap()
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(1);
+        loop {
+            match Self::open(dir, Path::new(NET)) {
+                Err(e)
+                    if e.kind() == io::ErrorKind::WouldBlock
+                        && std::time::Instant::now() < deadline =>
+                {
+                    std::thread::sleep(std::time::Duration::from_millis(1))
+                }
+                result => return result.unwrap(),
+            }
+        }
     }
 }
 #[test]
