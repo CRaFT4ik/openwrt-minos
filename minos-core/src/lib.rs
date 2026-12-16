@@ -2,6 +2,7 @@ pub mod api;
 pub mod draft;
 pub mod import;
 pub mod model;
+pub mod relay;
 #[cfg(target_os = "linux")]
 pub mod store;
 pub mod transit;
