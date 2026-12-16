@@ -4,6 +4,8 @@ version = "0.1.0"
 edition = "2021"
 
 [dependencies]
+ipnet = "2"
+regex-syntax = { version = "0.8", default-features = false, features = ["std"] }
 serde = { version = "1", features = ["derive"] }
 
 [dev-dependencies]
