@@ -189,3 +189,24 @@ class DnsCapture(unittest.TestCase):
             self.query("2001:db8:1::1", udp, LOCAL)
             self.query("198.51.100.1", udp, None)
             self.query("2001:db8:4::1", udp, None)
+
+    def test_local_853_dnat(self):
+        self.responder("router", 853)
+        nft(self.s.net, """table inet native {
+ chain pre {
+  type nat hook prerouting priority -100; policy accept;
+  ip daddr 198.51.100.1 meta l4proto { tcp, udp } th dport 853 dnat ip to 198.51.100.2:5353
+  ip6 daddr 2001:db8:4::1 meta l4proto { tcp, udp } th dport 853 dnat ip6 to [2001:db8:4::2]:5353
+ }
+}
+""")
+        configure(self.s, self.policy, mode="disabled", block=False)
+        flows = [(addr, udp, self.query(addr, udp, DIRECT, port=853))
+                 for addr in ("198.51.100.1", "2001:db8:4::1") for udp in (False, True)]
+        configure(self.s, self.policy, mode="disabled")
+        before = len(self.tap.syns)
+        for addr, udp, sock in flows:
+            self.query("2001:db8:1::1" if ":" in addr else "192.0.2.1", udp, LOCAL, port=853)
+            self.query(addr, udp, None, port=853, existing=sock)
+            self.query(addr, udp, None, port=853)
+        self.assertFalse(any(syn[3] == 5353 for syn in self.tap.syns[before:]))

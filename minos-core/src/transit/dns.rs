@@ -61,11 +61,21 @@ impl Capture {
             p.trusted
         );
         let pre = format!("add rule inet minos pre {scope}");
+        // NAT only evaluates the first packet. Verify the actual destination
+        // after native DNAT even for established sessions with a stale binding.
+        if self.block_853 || self.mode == Mode::Forced {
+            writeln!(s, "add chain inet minos dns_check {{ type filter hook prerouting priority -90; policy accept; }}").unwrap();
+        }
+        let post = format!("add rule inet minos dns_check {scope}");
         // No conntrack tuple exists for these packets. Test the wire port.
         let invalid = format!("{pre} ct state {{ invalid, untracked }} th dport");
         if self.block_853 {
             writeln!(s, "{invalid} 853 drop").unwrap();
-            writeln!(s, "{pre} ct direction original ct original proto-dst 853 fib daddr type != local drop").unwrap();
+            // A local service may stay local, but DNAT must not forward it.
+            let dot = "ct direction original ct original proto-dst 853";
+            writeln!(s, "{pre} {dot} fib daddr type != local drop").unwrap();
+            writeln!(s, "{post} {dot} fib daddr type local return").unwrap();
+            writeln!(s, "{post} {dot} drop").unwrap();
         }
         if self.mode == Mode::Disabled {
             return;
@@ -86,10 +96,7 @@ impl Capture {
         )
         .unwrap();
 
-        // NAT only evaluates the first packet. Verify the actual destination
-        // after native DNAT even for established sessions with a stale binding.
-        writeln!(s, "add chain inet minos dns_check {{ type filter hook prerouting priority -90; policy accept; }}").unwrap();
-        let check = format!("add rule inet minos dns_check {scope} {request}");
+        let check = format!("{post} {request}");
         writeln!(s, "{check} th dport 53 fib daddr type local return").unwrap();
         writeln!(s, "{check} drop").unwrap();
     }
