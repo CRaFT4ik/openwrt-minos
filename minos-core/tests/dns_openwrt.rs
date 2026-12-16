@@ -342,3 +342,31 @@ fn primary_bindings_cannot_be_upstream_dependencies() {
     }
     assert!(check("192.0.2.6:53").unwrap().inventory.complete);
 }
+
+#[test]
+fn explicit_tls_endpoint_requires_exact_live_flags() {
+    let mut v = manual();
+    let mut p = running();
+    v["proxy"][0]["force_http1"] = json!("1");
+    v["proxy"][0]["ca_certs_file"] = json!("/etc/minos-ca.pem");
+    v["proxy"][1]["resolver_url"] = json!("https://198.51.100.2:8443/dns-query");
+    p[0].argv[2] = "https://198.51.100.2:8443/dns-query".into();
+    assert!(inspect(v.clone(), &p, verified()).is_err());
+    p[0].argv
+        .splice(7..7, ["-x", "-C", "/etc/minos-ca.pem"].map(String::from));
+    assert!(inspect(v.clone(), &p, verified()).is_ok());
+    p[0].argv[9] = "/tmp/file".into();
+    assert!(inspect(v.clone(), &p, verified()).is_err());
+    p[0].argv[9] = "/etc/minos-ca.pem".into();
+    for host in [
+        "example:0",
+        "example:65536",
+        "example:",
+        "example:4:5",
+        "example:08443",
+    ] {
+        p[0].argv[2] = format!("https://{host}/dns-query");
+        v["proxy"][1]["resolver_url"] = json!(p[0].argv[2]);
+        assert!(inspect(v.clone(), &p, verified()).is_err());
+    }
+}

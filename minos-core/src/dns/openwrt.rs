@@ -41,6 +41,9 @@ pub struct Attestation {
 pub struct Endpoint {
     pub listener: SocketAddr,
     pub resolver_url: String,
+    /// Inventory only. The caller must separately approve and attest any CA file.
+    pub ca_certs_file: Option<String>,
+    pub force_http1: bool,
     pub bootstrap: Vec<SocketAddr>,
     /// Explicit ECS query parameter. Says nothing about provider policy.
     pub ecs: bool,
@@ -90,6 +93,8 @@ struct Dns {
 struct Main {
     dnsmasq_config_update: String,
     force_dns: String,
+    force_http1: Option<String>,
+    ca_certs_file: Option<String>,
     listen_addr: Option<String>,
     user: Option<String>,
     group: Option<String>,
@@ -148,6 +153,16 @@ fn ecs(url: &str) -> Check<bool> {
         .and_then(|v| v.split_once('/'))
         .map(|(h, _)| h)
         .ok_or(invalid)?;
+    let host = match host.split_once(':') {
+        Some((host, port)) => {
+            let number: u16 = port.parse().map_err(|_| Failure::Endpoint)?;
+            if number == 0 || port != number.to_string() {
+                return Err(Failure::Endpoint);
+            }
+            host
+        }
+        None => host,
+    };
     if host.is_empty()
         || !host
             .bytes()
@@ -186,6 +201,19 @@ fn endpoint(main: &Main, i: Instance, running: &[ProxyProcess]) -> Check<Endpoin
     {
         return Err(err());
     }
+    let force_http1 = flag(main.force_http1.as_deref().unwrap_or("0"))?;
+    if let Some(path) = &main.ca_certs_file {
+        let name = path.strip_prefix("/etc/").ok_or_else(err)?;
+        if name.starts_with('.')
+            || !name.ends_with(".pem")
+            || name.len() > 128
+            || !name
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'-' | b'_'))
+        {
+            return Err(err());
+        }
+    }
     if !running.is_empty() {
         let p = running
             .iter()
@@ -210,6 +238,12 @@ fn endpoint(main: &Main, i: Instance, running: &[ProxyProcess]) -> Check<Endpoin
             .as_deref()
             .or(main.group.as_deref())
             .unwrap_or("nogroup");
+        if force_http1 {
+            expected.push("-x");
+        }
+        if let Some(path) = &main.ca_certs_file {
+            expected.extend(["-C", path.as_str()]);
+        }
         expected.extend(["-u", user, "-g", group]);
         if p.argv != expected || addr != "127.0.0.1" {
             return Err(err());
@@ -217,6 +251,8 @@ fn endpoint(main: &Main, i: Instance, running: &[ProxyProcess]) -> Check<Endpoin
     }
     Ok(Endpoint {
         listener,
+        force_http1,
+        ca_certs_file: main.ca_certs_file.clone(),
         ecs: ecs(&i.resolver_url)?,
         resolver_url: i.resolver_url,
         bootstrap: bootstrap(&i.bootstrap_dns)?,
@@ -252,6 +288,8 @@ fn package(rows: Vec<Value>, running: &[ProxyProcess]) -> Check<Package> {
                     true
                 }
                 "dnsmasq_config_update"
+                | "force_http1"
+                | "ca_certs_file"
                 | "force_dns"
                 | "canary_domains_icloud"
                 | "canary_domains_mozilla"
