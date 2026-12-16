@@ -204,6 +204,14 @@ fn reject_impossible_proxy_or_backup_state() {
     r.proxy = Proxy::Absent;
     assert!(!r.valid());
     r.proxy = Proxy::Stopped;
+    r.state = State::Mismatch;
+    r.listeners = 0;
+    r.bootstrap = 1;
+    r.ecs = 1;
+    assert!(r.valid());
+    r.ecs = 2;
+    assert!(!r.valid());
+    r.ecs = 1;
     r.backup = true;
     assert!(!r.valid());
 }

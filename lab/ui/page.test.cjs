@@ -182,7 +182,8 @@ test('DNS inventory suppresses placeholder and stale or malformed counts',async 
 	for(const patch of [{revision:'99'},{proxy:'private.example'},{exceptions:-1},{ecs:1.5},{reason:'https://private.example'},
 		{listeners:17},{servers:129},{exceptions:4097},{ecs:17},{bootstrap:513},{proxy:'absent'},{automatic:true},
 		{force_dns:true},{backup:true},{no_resolv:false},{servers:2},{intent:'tunnel'},
-		{state:'unconfirmed',proxy:'absent',listeners:0},{bootstrap:0},{ecs:4},{state:'mismatch',backup:true}]){
+		{state:'unconfirmed',proxy:'absent',listeners:0},{bootstrap:0},{ecs:4},{state:'mismatch',backup:true},
+		{state:'mismatch',proxy:'stopped',listeners:0,bootstrap:1,ecs:2}]){
 		await p.evaluate(patch=>window.resolverReply=()=>({result:{...dnsState,state:'aligned',reason:'none',...patch}}),patch);
 		await poll(p);
 		assert.match(await section.innerText(),/Нет актуальных данных/);

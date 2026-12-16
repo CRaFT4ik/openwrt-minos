@@ -124,7 +124,7 @@ impl Report {
             Proxy::Absent => {
                 self.bootstrap == 0 && self.ecs == 0 && !self.automatic && !self.force_dns
             }
-            Proxy::Stopped => self.bootstrap > 0,
+            Proxy::Stopped => self.bootstrap > 0 && self.ecs <= self.bootstrap,
             Proxy::Running => {
                 self.ecs <= self.listeners
                     && self.bootstrap >= self.listeners
