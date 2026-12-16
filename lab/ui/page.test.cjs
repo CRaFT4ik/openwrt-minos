@@ -141,6 +141,30 @@ async function accessPanel(t, options) {
 	return [p,p.locator('#minos-access')];
 }
 
+test('peer busy replies retry catalogue reads without replaying submissions',async t=>{
+	const [p,area] = await accessPanel(t);
+	await p.evaluate(()=>{
+		const original=window.accessReply;
+		window.busyReads=0;
+		window.attempts=0;
+		window.accessReply=(method,body)=>{
+			if (method==='catalog' && body.section==='route_profiles' && ++busyReads<=2) return {error:'busy'};
+			if (method==='submit') { attempts++; return {error:'busy'}; }
+			return original(method,body);
+		};
+	});
+	await area.getByText('Профили маршрутизации',{exact:true}).click();
+	await area.getByRole('button',{name:'Изменить'}).click({timeout:2600});
+	assert.equal(await p.evaluate(()=>busyReads),3);
+	await area.getByLabel('Если ничего не подошло').selectOption({label:'Блокировать'});
+	await area.getByRole('button',{name:'Проверить'}).click();
+	await area.getByRole('checkbox',{name:/Подтверждаю/}).check();
+	await area.getByRole('button',{name:'Применить'}).click();
+	await p.waitForFunction(()=>attempts===1);
+	await p.waitForTimeout(1200);
+	assert.equal(await p.evaluate(()=>attempts),1);
+});
+
 test('sources-panel rejects multiple pasted links even after input line folding',async t=>{
 	const [p,area] = await accessPanel(t,{secure:true});
 	await area.getByText('Узлы',{exact:true}).click();

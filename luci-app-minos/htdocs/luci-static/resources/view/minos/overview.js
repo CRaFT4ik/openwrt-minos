@@ -40,11 +40,11 @@ async function editor() {
 	return null;
 }
 
-async function bounded(promise) {
+async function bounded(promise, budget = 5000) {
 	let timer;
 	try {
 		return await Promise.race([promise, new Promise((_, reject) => {
-			timer = window.setTimeout(() => reject('timeout'), 5000);
+			timer = window.setTimeout(() => reject('timeout'), budget);
 		})]);
 	}
 	finally {
@@ -55,7 +55,19 @@ async function bounded(promise) {
 async function request(method, ...args) {
 	let response;
 	try {
-		response = await bounded(method(...args));
+		// Health checks briefly occupy the controller. Retry only explicit
+		// busy replies on reads, within the original freshness window.
+		const delays = method === catalog || method === status ? [100, 250, 500] : [];
+		const end = Date.now() + 5000;
+		for (let i = 0; ; i++) {
+			const remaining = end - Date.now();
+			if (remaining <= 0) throw 'timeout';
+			response = await bounded(method(...args), remaining);
+			if (i >= delays.length || response?.error !== 'busy' ||
+				Object.keys(response).length !== 1 || document.hidden) break;
+			await new Promise(resolve => window.setTimeout(resolve, delays[i]));
+			if (document.hidden) break;
+		}
 	}
 	catch (_) {
 		throw method === submit ? 'uncertain' : 'unavailable';
