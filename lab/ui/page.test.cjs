@@ -55,7 +55,9 @@ async function open(t, { width = 1100, missing = '', mode = '' } = {}) {
 			calls.push({object,method,params,args});
 			if (object === 'session' && method === 'access') {
 				if (missing === 'transport') throw new Error('private');
-				return {access:args[2] !== missing};
+				if (window.pauseAccess && args[2] === 'submit')
+					return new Promise(resolve => { window.resumeAccess = () => resolve({ access: true }); });
+				return {access:args[2] !== missing && args[2] !== window.revoked};
 			}
 			if (method === 'status') {
 				if (statusMode === 'offline') throw new Error('private');
@@ -241,3 +243,60 @@ test('rejection cannot reuse the last runtime evidence for a new approval', asyn
 	await poll(p);
 	assert.equal(await button(p, 'Подтвердить').count(), 0);
 });
+
+for (const stage of ['review', 'submit', 'response']) {
+	test('denial during ' + stage + ' locks editing until reload', async t => {
+		const p = await open(t);
+		await box(p, 'Kill Switch').click();
+		if (stage !== 'review') {
+			await button(p, 'Проверить изменения').click();
+			await box(p, /риск/).check();
+		}
+		await p.evaluate(stage => {
+			if (stage === 'response') window.submitFailure = 'denied';
+			else window.revoked = 'submit';
+		}, stage);
+		await button(p, stage === 'review' ? 'Проверить изменения' : 'Подтвердить').click();
+		await p.evaluate(() => { window.revoked = ''; });
+		await poll(p);
+		await poll(p);
+		assert.match(await view(p).innerText(), /Недостаточно прав/);
+		assert.match(await view(p).innerText(), /Только чтение/);
+		assert.equal(await button(p, 'Проверить изменения').count(), 0);
+		assert.equal(await button(p, 'Подтвердить').count(), 0);
+		assert.equal(await box(p, /риск/).count(), 0);
+		assert.ok(await box(p, 'Kill Switch').isDisabled());
+		assert.ok(await box(p, 'Kill Switch').isChecked());
+		assert.equal(await p.evaluate(() => calls.filter(c => c.method === 'submit').length), stage === 'response' ? 1 : 0);
+		assert.equal(await p.evaluate(() => calls.filter(c => c.method === 'review').length), stage === 'review' ? 0 : 1);
+	});
+}
+
+for (const loss of ['hidden', 'partial', 'conflict']) {
+	test('permission check cannot outlive ' + loss + ' during confirmation', async t => {
+		const p = await open(t);
+		await box(p, 'Kill Switch').click();
+		await button(p, 'Проверить изменения').click();
+		await box(p, /риск/).check();
+		await p.evaluate(() => { window.pauseAccess = true; });
+		await button(p, 'Подтвердить').click();
+		await p.evaluate(async loss => {
+			if (loss === 'hidden') {
+				Object.defineProperty(document, 'hidden', { value: true, configurable: true });
+				document.dispatchEvent(new Event('visibilitychange'));
+				delete document.hidden;
+			}
+			else {
+				if (loss === 'partial') statusMode = 'partial';
+				if (loss === 'conflict') snapshot.revision = '9007199254740994';
+				await refresh();
+			}
+			statusMode = '';
+			await refresh();
+			window.resumeAccess?.();
+		}, loss);
+		await poll(p);
+		assert.equal(await p.evaluate(() => calls.filter(c => c.method === 'submit').length), 0);
+		assert.equal(await box(p, /риск/).count(), 0);
+	});
+}

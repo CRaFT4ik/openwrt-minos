@@ -63,10 +63,10 @@ function guide() {
 }
 
 return baseclass.extend({
-	create({ canEdit, review, prepare, cancel } = {}) {
-		const editable = canEdit === true && [review, prepare, cancel].every(fn => typeof fn === 'function');
+	create({ canEdit, review, prepare, cancel, authorize } = {}) {
+		let editable = canEdit === true && [review, prepare, cancel].every(fn => typeof fn === 'function');
 		let latest, base, selected, editId, busy, unavailable, reviewTimer;
-		let canApply = false;
+		let canApply = false, revoked = false;
 		let targetRevision, runtime;
 		let generation = 0;
 		let online = false, conflict = false, message = '';
@@ -142,7 +142,8 @@ return baseclass.extend({
 			const issue = !online && !hint && lookup(errors, unavailable, 'Данные недоступны. Ожидаем обновления.');
 			show(alert, [
 				waiting ? 'Конфликт версий. Ожидаем новые настройки.' : conflict && 'Конфликт версий. Отмените черновик и проверьте актуальные настройки.',
-				issue !== message && issue,
+				revoked && errors.denied,
+				issue !== message && issue !== errors.denied && issue,
 				message
 			].filter(Boolean).join(' '));
 			consent.hidden = !editId || !disarm || !canApply;
@@ -186,7 +187,18 @@ return baseclass.extend({
 				conflict = true;
 		}
 
+		function revoke() {
+			editable = false;
+			revoked = true;
+			if (latest)
+				restore();
+			else
+				invalidate();
+		}
+
 		function update(data, error) {
+			if (error === 'denied')
+				revoke();
 			let available = !!data && validRevision(data.revision) &&
 				keys.every(k => typeof data.policy?.[k] === 'boolean');
 			if (available && latest && BigInt(data.revision) < BigInt(latest.revision)) {
@@ -229,7 +241,9 @@ return baseclass.extend({
 			}
 			catch (error) {
 				invalidate();
-				if (error === 'conflict')
+				if (error === 'denied')
+					revoke();
+				else if (error === 'conflict')
 					conflict = true;
 				else
 					message = lookup(errors, error, errors.unavailable);
@@ -272,6 +286,14 @@ return baseclass.extend({
 		confirm.addEventListener('click', submit);
 
 		async function send() {
+			// Let polls and visibility changes invalidate the current review
+			// while LuCI rechecks all write permissions. Never resume stale consent.
+			if (authorize) {
+				const ticket = generation;
+				await authorize();
+				if (ticket !== generation || !editable || !online || conflict)
+					return;
+			}
 			const header = { version: 1, base_revision: base.revision };
 			const delta = patch();
 			if (editId) {

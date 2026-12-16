@@ -12,15 +12,26 @@ const review = rpc.declare({ object: 'minos', method: 'review', params: ['tab', 
 const submit = rpc.declare({ object: 'minos', method: 'submit', params: ['tab', 'payload'], reject: true });
 const cancel = rpc.declare({ object: 'minos', method: 'cancel', params: ['tab', 'payload'], reject: true });
 
+async function verifyPermissions() {
+	let rights;
+	try {
+		rights = await Promise.all(['review', 'cancel', 'submit'].map(method =>
+			bounded(access('ubus', 'minos', method))));
+	}
+	catch (_) {
+		throw 'unavailable';
+	}
+	if (!rights.every(r => r?.access === true))
+		throw 'denied';
+}
+
 // Neither the tab nonce nor the approval survives a page reload. LuCI
 // supplies the authenticated editor independently of the method arguments.
 async function editor() {
 	try {
-		const rights = await Promise.all(['review', 'cancel', 'submit'].map(method =>
-			bounded(access('ubus', 'minos', method))));
-		if (rights.every(r => r?.access === true))
-			return Array.from(window.crypto.getRandomValues(new Uint8Array(16)),
-				n => n.toString(16).padStart(2, '0')).join('');
+		await verifyPermissions();
+		return Array.from(window.crypto.getRandomValues(new Uint8Array(16)),
+			n => n.toString(16).padStart(2, '0')).join('');
 	}
 	catch (_) {}
 	return null;
@@ -79,9 +90,14 @@ return view.extend({
 	},
 
 	render([tab, initial]) {
-		let epoch = 0, submitting = false, expiry;
+		let epoch = 0, submitting = false, expiry, freshUntil;
 		const panel = overview.create({
 			canEdit: !!tab,
+			async authorize() {
+				await verifyPermissions();
+				if (document.hidden || Date.now() >= freshUntil)
+					throw 'expired_edit';
+			},
 			review: body => request(review, tab, JSON.stringify(body)),
 			async prepare(body) {
 				// A status request started before the apply cannot restore
@@ -110,6 +126,7 @@ return view.extend({
 
 		function display({ data, error, expires }) {
 			window.clearTimeout(expiry);
+			freshUntil = expires || 0;
 			const remaining = Math.min(5000, expires - Date.now());
 			if (data && remaining > 0) {
 				panel.update(data);
