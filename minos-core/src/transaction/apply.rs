@@ -523,6 +523,7 @@ impl Machine {
                     verified(groups::consumers(mask, None))?;
                     verified(self.log.writer.clear_group(index, &g.links[&index], group))?;
                 }
+                require(!group_present(g, index, group)?)?;
                 self.log.change(Change::Observed(Outcome::Applied))?;
             }
             self.log.change(Change::Discard(t))?;
@@ -558,10 +559,16 @@ fn lookup(g: &Generation, cmd: &[String]) -> Option<usize> {
         .position(|(f, e)| e.command(f) == cmd)
 }
 fn group_present(g: &Generation, index: u32, group: u32) -> Result<bool> {
-    let links = verified(topology::observe())?.links;
-    Ok(links
-        .get(&index)
-        .is_some_and(|l| l.name == g.links[&index] && l.group == group))
+    // Only namespace-wide absence releases a claim. A rename, move or
+    // duplicate makes the assignment ambiguous, even after a pending add.
+    let mut present = false;
+    for (id, link) in verified(topology::observe())?.links {
+        if link.group == group {
+            require(id == index && g.links.get(&index) == Some(&link.name))?;
+            present = true;
+        }
+    }
+    Ok(present)
 }
 fn complete(log: &Log, t: Target) -> Result<()> {
     let g = log.state().get(t)?;

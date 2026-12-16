@@ -215,6 +215,11 @@ fn kernel() {
         fail_retirement: false,
         lose_barrier: std::cell::Cell::new(0),
     };
+    if let (false, Ok(phase)) = (guest, std::env::var("MINOS_GROUP_RENAME")) {
+        renamed_group(m, &lab, &phase, open);
+        fs::remove_dir_all(path).unwrap();
+        return;
+    }
     if !guest && std::env::var_os("MINOS_ENGINES").is_some() {
         lab.fail_launch = true;
         assert!(m.apply(&lab, true).is_err());
@@ -347,4 +352,102 @@ fn kernel() {
     if !guest {
         fs::remove_dir_all(path).unwrap();
     }
+}
+
+fn renamed_group(mut m: Machine, lab: &Lab, phase: &str, open: impl Fn(bool) -> Log) {
+    let link = |args: &[&str]| {
+        assert!(std::process::Command::new("ip")
+            .args(["link", "set", "dev"])
+            .args(args)
+            .status()
+            .unwrap()
+            .success())
+    };
+    let mut e = Watch::subscribe().unwrap().acquire().unwrap();
+    let id = |name: &str| {
+        *e.inventory()
+            .links
+            .iter()
+            .find(|(_, l)| l.name == name)
+            .unwrap()
+            .0
+    };
+    let (index, other) = (id("tunnel"), id("wan"));
+    let p = transit::Policy::default();
+    let reservation = m
+        .pool
+        .reserve(
+            &mut e,
+            &[(index, "tunnel")],
+            groups::Checks {
+                policy: &p,
+                active: None,
+                exclusive: true,
+                opaque_users_excluded: true,
+                durable_range: true,
+            },
+        )
+        .unwrap();
+    m.log
+        .change(Change::Begin {
+            policy: p.clone(),
+            revision: 0,
+            links: rpdb::observe().unwrap().links,
+            store: None,
+        })
+        .unwrap();
+    let mut group = 0;
+    reservation
+        .assign(e, |writes| {
+            group = writes[0].group();
+            m.log
+                .change(Change::Intent(
+                    Candidate,
+                    Effect::Group {
+                        index,
+                        group,
+                        add: true,
+                    },
+                    None,
+                ))
+                .unwrap();
+            m.log.writer.assign(&writes[0])?;
+            if phase == "recorded" {
+                m.log.change(Change::Observed(Outcome::Applied)).unwrap();
+            }
+            Ok(())
+        })
+        .unwrap();
+    drop(m.log);
+    link(&["wan", "group", "55555"]);
+    link(&["tunnel", "down"]);
+    link(&["tunnel", "name", "renamed"]);
+    let mut m = Machine::new(open(false), m.store).unwrap();
+    let ambiguous = |m: &mut Machine| {
+        let before = topology::observe().unwrap();
+        assert!(m.retire(lab).is_err());
+        assert!(m.log.state().degraded);
+        assert!(topology::observe().unwrap() == before);
+        if phase == "pending" {
+            assert!(matches!(
+                m.log.state().pending,
+                Some((Candidate, Effect::Group { add: true, .. }))
+            ));
+        } else {
+            assert_eq!(m.log.state().get(Candidate).unwrap().groups[&index], group);
+        }
+    };
+    ambiguous(&mut m);
+    link(&["renamed", "name", "tunnel"]);
+    link(&["wan", "group", &group.to_string()]);
+    ambiguous(&mut m);
+    link(&["tunnel", "group", "0"]);
+    ambiguous(&mut m);
+    link(&["wan", "group", "55555"]);
+    link(&["tunnel", "group", &group.to_string()]);
+    m.retire(lab).unwrap();
+    let links = topology::observe().unwrap().links;
+    assert_eq!(links[&index].group, 0);
+    assert_eq!(links[&other].group, 55555);
+    assert!(m.log.state().candidate.is_none());
 }

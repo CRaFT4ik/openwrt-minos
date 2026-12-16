@@ -57,6 +57,11 @@ class Transaction(unittest.TestCase):
     def test_interrupted(self):
         self.run_stage(["MINOS_FAULTS=1"])
 
+    def test_group_recovery(self):
+        for phase in ["pending", "recorded"]:
+            with self.subTest(phase=phase):
+                self.run_stage([f"MINOS_GROUP_RENAME={phase}"])
+
     @unittest.skipUnless(os.environ.get("MINOS_TOOLS"), "requires isolated Xray")
     def test_engines(self):
         self.run_stage(["MINOS_ENGINES=1"])
