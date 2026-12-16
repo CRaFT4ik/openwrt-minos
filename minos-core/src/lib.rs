@@ -7,6 +7,7 @@ pub mod draft;
 pub mod firewall;
 pub mod import;
 pub mod model;
+mod private;
 pub mod relay;
 #[cfg(target_os = "linux")]
 pub mod rpdb;

@@ -304,3 +304,71 @@ fn legacy_large_lists_remain_readable_without_unbounded_refresh() {
     doc.validate().unwrap();
     assert!(parse(&s, LINK.as_bytes()).is_err());
 }
+
+fn inherited_snapshot(count: usize, word: &str) -> Result<(), minos_core::import::ImportError> {
+    let mut v = snapshot::fixture();
+    let rows = v["sections"].as_array_mut().unwrap();
+    let template = rows
+        .iter()
+        .find(|r| r["kind"] == "subscribe_list")
+        .unwrap()
+        .clone();
+    for index in 1..count {
+        let mut row = template.clone();
+        row["id"] = json!(format!("sub{index}"));
+        let group = row["options"]
+            .as_array_mut()
+            .unwrap()
+            .iter_mut()
+            .find(|pair| pair[0] == "remark")
+            .unwrap();
+        group[1] = json!(format!("group{index}"));
+        rows.push(row);
+    }
+    let list = vec![word; 256];
+    rows.push(snapshot::section(
+        "global_subscribe",
+        "defaults",
+        json!({
+            "filter_keyword_mode":"3","filter_keep_list":list,"filter_discard_list":list,
+        }),
+    ));
+    let report = preview(Snapshot::decode(&serde_json::to_vec(&v).unwrap())?)?;
+    assert_eq!(report.into_candidate().unwrap().subscriptions.len(), count);
+    Ok(())
+}
+
+#[test]
+fn budget_private_expansion_before_replicating_global_lists() {
+    use minos_core::import::ImportError::Limit;
+    let escaped = "\\\"".repeat(128);
+    inherited_snapshot(8, &escaped).unwrap();
+    inherited_snapshot(32, &"x".repeat(256)).unwrap();
+    assert_eq!(inherited_snapshot(32, &escaped), Err(Limit));
+    assert_eq!(inherited_snapshot(64, &"x".repeat(256)), Err(Limit));
+    assert_eq!(inherited_snapshot(129, "x"), Err(Limit));
+}
+#[test]
+fn shared_keyword_prefixes_suffixes_and_empty_lists() {
+    let mut s = sub(4);
+    s.include = vec!["💬|💬ok|💬ok".into(), "aa|aaa|aaaa".into()];
+    s.exclude = vec!["no💬|not💬|baaa".into()];
+    for (name, allowed) in [
+        ("💬ok", true),
+        ("not💬ok", false),
+        ("aaa", true),
+        ("baaaa", false),
+        ("miss", false),
+    ] {
+        assert_eq!(
+            parse(&s, format!("{LINK}#{name}").as_bytes()).is_ok(),
+            allowed
+        );
+    }
+    s.exclude.clear();
+    s.include.clear();
+    for (mode, allow) in [(0, true), (1, true), (2, false), (3, true), (4, false)] {
+        s.filter_mode = mode;
+        assert_eq!(parse(&s, LINK.as_bytes()).is_ok(), allow);
+    }
+}

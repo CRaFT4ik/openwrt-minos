@@ -1,8 +1,7 @@
 //! Exclusive, single-controller store. Each immutable slot contains an entire
 //! private Document. One atomic state record selects both current and fallback.
-use crate::model::{Auth, Document, NodeSettings, Resolver};
+use crate::{model::Document, private::MAX_DOCUMENT};
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
 use std::{
     fs::{self, File, OpenOptions},
     io::{self, Read, Write},
@@ -29,7 +28,6 @@ impl From<io::Error> for StoreError {
     }
 }
 
-const MAX_DOCUMENT: u64 = 8 * 1024 * 1024;
 const STATE: &str = "state";
 const TEMP: &str = "writing";
 const SLOTS: [&str; 2] = ["generation-a", "generation-b"];
@@ -344,52 +342,8 @@ fn checkpoint() {
     }
 }
 
-// Keep the ordinary Serialize/Debug implementations masked. Only this
-// private writer can restore the raw fields in the on-disk representation.
 fn encode(doc: &Document) -> Result<Vec<u8>> {
-    fn auth(value: &mut Value, a: &Option<Auth>) {
-        if let Some(a) = a {
-            value["auth"] = json!({"username":a.username.0,"password":a.password.0});
-        }
-    }
-    let mut value = serde_json::to_value(doc).map_err(|_| StoreError::Invalid)?;
-    for (i, node) in doc.nodes.iter().enumerate() {
-        let settings = &mut value["nodes"][i]["settings"];
-        match &node.settings {
-            NodeSettings::Shunt { .. } => {}
-            NodeSettings::Socks { host, auth: a, .. } => {
-                settings["socks"]["host"] = json!(host.0);
-                auth(&mut settings["socks"], a);
-            }
-            NodeSettings::VlessRealityVision(v) => {
-                let fields = &mut settings["vless_reality_vision"];
-                fields["host"] = json!(v.host.0);
-                fields["uuid"] = json!(v.uuid.0);
-                fields["sni"] = json!(v.sni.0);
-                fields["public_key"] = json!(v.public_key.0);
-                fields["short_id"] = json!(v.short_id.0);
-                fields["spider_x"] = json!(v.spider_x.as_ref().map(|s| &s.0));
-            }
-        }
-    }
-    for (i, l) in doc.listeners.iter().enumerate() {
-        auth(&mut value["listeners"][i], &l.auth);
-    }
-    for (i, d) in doc.dns.iter().enumerate() {
-        if let Resolver::Doh { endpoint, .. } = &d.resolver {
-            value["dns"][i]["resolver"]["doh"]["endpoint"] = json!(endpoint.0);
-        }
-    }
-    for (i, s) in doc.subscriptions.iter().enumerate() {
-        let row = &mut value["subscriptions"][i];
-        row["url"] = json!(s.url.0);
-        row["hwid"] = json!(s.hwid.as_ref().map(|s| &s.0));
-        row["user_agent"] = json!(s.user_agent.as_ref().map(|s| &s.0));
-        row["include"] = s.include.iter().map(|s| json!(s.0)).collect();
-        row["exclude"] = s.exclude.iter().map(|s| json!(s.0)).collect();
-    }
-    value["health"]["probe"] = json!(doc.health.probe.as_ref().map(|s| &s.0));
-    let bytes = serde_json::to_vec(&value).map_err(|_| StoreError::Invalid)?;
+    let bytes = crate::private::encode(doc).map_err(|_| StoreError::Invalid)?;
     if bytes.len() as u64 > MAX_DOCUMENT {
         return Err(StoreError::TooLarge);
     }

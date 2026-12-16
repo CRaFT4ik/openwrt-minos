@@ -351,7 +351,6 @@ fn updates(s: &mut Section, d: &mut Document, p: &mut Preview) -> Parsed<()> {
     }
     s.finish(p, "v2ray_location_asset", "")
 }
-#[derive(Clone)]
 struct Keywords {
     mode: u8,
     include: Vec<Secret>,
@@ -371,6 +370,39 @@ fn keywords(s: &mut Section, global: bool) -> Parsed<Keywords> {
         exclude: s.keywords("filter_discard_list")?,
     })
 }
+fn inherit(d: &mut Document, defaults: Keywords) -> Parsed<()> {
+    let count = d
+        .subscriptions
+        .iter()
+        .filter(|s| s.filter_mode == 5)
+        .count();
+    if count == 0 {
+        return Ok(());
+    }
+    // Measure the additional escaped bytes over the two empty array
+    // placeholders, including quotes and separators. Modes are one digit.
+    let growth = |list: &[Secret]| -> Parsed<usize> {
+        let borrowed: Vec<_> = list.iter().map(|s| s.0.as_str()).collect();
+        serde_json::to_vec(&borrowed)
+            .map_err(|_| Malformed)?
+            .len()
+            .checked_sub(2)
+            .ok_or(Limit)
+    };
+    let extra = growth(&defaults.include)?
+        .checked_add(growth(&defaults.exclude)?)
+        .and_then(|n| n.checked_mul(count))
+        .ok_or(Limit)?;
+    if !crate::private::fits_import(d, extra) {
+        return Err(Limit);
+    }
+    for s in d.subscriptions.iter_mut().filter(|s| s.filter_mode == 5) {
+        s.filter_mode = defaults.mode;
+        s.include = defaults.include.clone();
+        s.exclude = defaults.exclude.clone();
+    }
+    Ok(())
+}
 fn subscription(
     s: &mut Section,
     d: &mut Document,
@@ -386,32 +418,25 @@ fn subscription(
     if insecure {
         p.unsupported(Some(s.index), "insecure_subscription", false)
     }
-    let local = keywords(s, false)?;
-    // Flatten explicit inherited settings before storing. Old snapshots
-    // without a global section retain unresolved mode 5, blocking refresh.
-    let effective = if local.mode == 5 {
-        match defaults {
-            Some(global) => {
-                if !local.include.is_empty() || !local.exclude.is_empty() {
-                    p.ignore(s, "inactive_local_keywords");
-                }
-                global.clone()
-            }
-            None if local.include.is_empty() && local.exclude.is_empty() => local,
-            None => return Err(Unsupported),
+    let mut local = keywords(s, false)?;
+    // Mode 5 remains a placeholder until the entire document is budgeted.
+    if local.mode == 5 && (!local.include.is_empty() || !local.exclude.is_empty()) {
+        if defaults.is_none() {
+            return Err(Unsupported);
         }
-    } else {
-        local
-    };
+        p.ignore(s, "inactive_local_keywords");
+        local.include.clear();
+        local.exclude.clear();
+    }
     d.subscriptions.push(Subscription {
         id: s.id.clone(),
         url: s.get("url")?.into(),
         hwid: s.optional("hwid")?.map(Secret::from),
         user_agent: s.optional("user_agent")?.map(Secret::from),
         schedule: schedule(s, !insecure, false)?,
-        filter_mode: effective.mode,
-        include: effective.include,
-        exclude: effective.exclude,
+        filter_mode: local.mode,
+        include: local.include,
+        exclude: local.exclude,
     });
     s.finish(p,"expired_date hysteria_down_mbps hysteria_up_mbps md5 rem_traffic","boot_update=0 hysteria2_type=global ss_type=global trojan_type=global vless_type=global vmess_type=global")?;
     Ok((group.into(), s.id.clone()))
@@ -652,6 +677,9 @@ pub(super) fn convert(
         .any(|l| l.exposure() == Exposure::Firewall4)
     {
         p.difference("firewall4_input")
+    }
+    if let Some(global) = defaults {
+        inherit(&mut d, global)?;
     }
     p.mapped.sort_unstable();
     Ok(d)
