@@ -104,7 +104,7 @@ impl Check {
     }
 
     // Deliberately narrow wire profile: one echoed question and one direct
-    // answer, no other sections. Only the question-start pointer is needed.
+    // answer, optionally followed by a single empty EDNS0 OPT record.
     fn valid(&self, q: &[u8], r: &[u8]) -> bool {
         let end = q.len();
         if r.len() < end
@@ -112,13 +112,23 @@ impl Check {
             || r[..2] != q[..2]
             || r[2] & !0x04 != 0x81
             || r[3] & !0xa0 != 0
-            || r[4..12] != [0, 1, 0, 1, 0, 0, 0, 0]
+            || r[4..11] != [0, 1, 0, 1, 0, 0, 0]
             || r[12..end] != self.question
         {
             return false;
         }
         let (name, kind) = self.question.split_at(self.question.len() - 4);
-        let rr = &r[end..];
+        let rr = match (r[11], &r[end..]) {
+            (0, rr) => rr,
+            // Root owner, type OPT, advertised size, no extended RCODE,
+            // version, flags or options. Never increase our receive limit.
+            (1, [rr @ .., 0, 0, 41, hi, lo, 0, 0, 0, 0, 0, 0])
+                if (512..=4096).contains(&u16::from_be_bytes([*hi, *lo])) =>
+            {
+                rr
+            }
+            _ => return false,
+        };
         let Some(fields) = rr
             .strip_prefix(&[192, 12])
             .or_else(|| rr.strip_prefix(name))

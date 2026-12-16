@@ -278,3 +278,48 @@ fn zero_budget_cannot_send() {
         std::io::ErrorKind::WouldBlock
     );
 }
+
+const EMPTY_OPT: [u8; 11] = [0, 0, 41, 2, 0, 0, 0, 0, 0, 0, 0];
+
+#[test]
+fn accepts_single_empty_edns0_opt() {
+    let (addr, w) = serve("127.0.0.1:0", 1, &[209, 0, 0, 4], |mut s, mut r| {
+        r[11] = 1;
+        r.extend(EMPTY_OPT);
+        s.write_all(&[0, r.len() as u8]).unwrap();
+        s.write_all(&r).unwrap();
+    });
+    assert_eq!(check().listener(addr, LIMIT), Ok(()));
+    w.join().unwrap();
+}
+
+#[test]
+fn rejects_malformed_opt_and_extended_errors() {
+    udp_case(|r| {
+        r[11] = 1;
+        let mut opt = EMPTY_OPT;
+        opt[3] = 17;
+        r.extend(opt);
+    });
+    for i in 0..11 {
+        if i == 4 {
+            continue;
+        }
+        udp_case(move |r| {
+            r[11] = 1;
+            let mut opt = EMPTY_OPT;
+            opt[i] ^= if i == 3 { 2 } else { 1 };
+            r.extend(opt);
+        });
+    }
+    udp_case(|r| {
+        r[11] = 1;
+        r.extend(EMPTY_OPT);
+        r.push(0);
+    });
+    udp_case(|r| {
+        r[11] = 2;
+        r.extend(EMPTY_OPT);
+        r.extend(EMPTY_OPT);
+    });
+}
