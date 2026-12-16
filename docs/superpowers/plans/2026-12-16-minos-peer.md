@@ -16,5 +16,5 @@
 
 **Files:** minos-core/src/{transaction,service,xray}, minos-cli, lab, docs/luci.md.
 
-- [ ] Verify refusal for unsupported policy and loss of authority. Confirm actual peer data and distinct interface evidence from the ARM guest. Keep the system honest after lost health or process failure. Include both direct bypass and protected controls.
-- [ ] Verify targeted tests, QA and independent review before integration. Distinguish isolated evidence from production readiness.
+- [x] Verify refusal for unsupported policy and loss of authority. Confirm actual peer data and distinct interface evidence from the ARM guest. Keep the system honest after lost health or process failure. Include both direct bypass and protected controls.
+- [x] Verify targeted tests, QA and independent review before integration. Distinguish isolated evidence from production readiness.
