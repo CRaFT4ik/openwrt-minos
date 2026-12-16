@@ -812,6 +812,20 @@ impl Supervisor {
         self
     }
     #[cfg(feature = "isolated-rescue")]
+    pub(crate) fn peer_success(&self, id: &str) -> Result<Instant, Fault> {
+        let probes = &self
+            .running
+            .as_ref()
+            .ok_or(Fault::Engine)?
+            .candidate
+            .plan
+            .probes;
+        if probes.len() != 1 {
+            return Err(Fault::Config);
+        }
+        probes.get(id).ok_or(Fault::Config)?.success()
+    }
+    #[cfg(feature = "isolated-rescue")]
     pub(crate) fn renew_peer(
         &mut self,
         id: &str,

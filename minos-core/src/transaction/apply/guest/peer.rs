@@ -82,6 +82,34 @@ mod tests {
         }
     }
     #[test]
+    fn paired_renewal_joins_and_rechecks_even_the_first_result() {
+        let old = Instant::now() - Duration::from_secs(10);
+        let mut pair = [old, Instant::now()];
+        let same = pair;
+        let stamp = |at: &Instant| Ok(*at);
+        assert!(renew_pair(&mut pair, stamp, |_| Ok(())).is_err());
+        assert_eq!(pair, same);
+        let complete = std::sync::atomic::AtomicU8::new(0);
+        assert!(renew_pair(&mut pair, stamp, |at| {
+            complete.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if *at == old {
+                return Err(invalid());
+            }
+            *at = Instant::now();
+            Ok(())
+        })
+        .is_err());
+        assert_eq!(complete.load(std::sync::atomic::Ordering::SeqCst), 2);
+        renew_pair(&mut pair, stamp, |at| {
+            *at = Instant::now();
+            Ok(())
+        })
+        .unwrap();
+        let recent = pair;
+        renew_pair(&mut pair, stamp, |_| panic!("duplicate qualification")).unwrap();
+        assert_eq!(pair, recent);
+    }
+    #[test]
     fn pin_both_prerequisites() {
         let marker = pins(b"test-ca", b"tool");
         assert_ne!(marker, pins(b"test-ca", b"changed"));
@@ -188,6 +216,26 @@ pub(super) fn admitted(d: &Document, authorized: bool) -> bool {
         base.profiles[0].fallback = Path::Block;
     }
     supported(&base)
+}
+/// Keep both independent engines in the same cycle. Neither an early
+/// failure nor a slow companion may detach a helper from the writer.
+pub(super) fn renew_pair<T: Send>(
+    pair: &mut [T; 2],
+    stamp: impl Fn(&T) -> Result<Instant>,
+    refresh: impl Fn(&mut T) -> Result<()> + Sync,
+) -> Result<()> {
+    let [transit, local] = pair;
+    let oldest = stamp(transit)?.min(stamp(local)?);
+    if oldest.elapsed() >= Duration::from_secs(4) {
+        std::thread::scope(|scope| -> Result<()> {
+            let other = std::thread::Builder::new().spawn_scoped(scope, || refresh(transit))?;
+            let result = refresh(local);
+            other.join().map_err(|_| invalid())??;
+            result
+        })?;
+    }
+    let oldest = stamp(transit)?.min(stamp(local)?);
+    require(oldest.elapsed() < Duration::from_secs(10))
 }
 pub(super) fn health() -> Health {
     Health {

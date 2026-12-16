@@ -59,18 +59,16 @@ impl Probe {
     // A commissioned active path needs more frequent proof than the
     // initial two-engine startup window. Never retry a failed probe here.
     #[cfg(feature = "isolated-rescue")]
-    pub fn renew(&mut self, url: &str, ca: &Path, dir: &Path) -> Result<(), Fault> {
-        let now = Instant::now();
-        if self.state(now) != HealthState::Healthy {
+    pub fn success(&self) -> Result<Instant, Fault> {
+        if self.state(Instant::now()) != HealthState::Healthy {
             return Err(Fault::Payload);
         }
-        if self
-            .last
-            .is_some_and(|last| now.duration_since(last) < Duration::from_secs(4))
-        {
-            return Ok(());
-        }
-        self.measure(url, Some(ca), Some(dir), now + self.timeout)
+        self.last.ok_or(Fault::Payload)
+    }
+    #[cfg(feature = "isolated-rescue")]
+    pub fn renew(&mut self, url: &str, ca: &Path, dir: &Path) -> Result<(), Fault> {
+        self.success()?;
+        self.measure(url, Some(ca), Some(dir), Instant::now() + self.timeout)
     }
     fn measure(
         &mut self,
@@ -277,7 +275,7 @@ mod tests {
         assert_eq!(check(&mut p), Err(Fault::Payload));
         p.record(Ok(()));
         let last = p.last;
-        assert_eq!(check(&mut p), Ok(()));
+        assert_eq!(p.success().ok(), last);
         assert_eq!(p.last, last);
         p.last = Some(Instant::now() - interval);
         assert_eq!(check(&mut p), Err(Fault::Payload));
