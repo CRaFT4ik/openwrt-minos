@@ -61,7 +61,7 @@ fn listener(l: &Listener) -> Result<Value, Error> {
         settings["accounts"] = json!([{"user":a.username.0,"pass":a.password.0}]);
     }
     Ok(
-        json!({"listen":l.bind,"port":l.port,"protocol":if http{"http"}else{"mixed"},"settings":settings}),
+        json!({"listen":l.bind.to_canonical(),"port":l.port,"protocol":if http{"http"}else{"mixed"},"settings":settings}),
     )
 }
 
@@ -153,7 +153,8 @@ pub(super) fn install(
                     return Err(Error::Unsupported);
                 }
                 program.check_relay(&l.route)?;
-                if l.bind.is_unspecified() && !a.dual_stack.contains(&l.port) {
+                let bind = l.bind.to_canonical();
+                if bind.is_unspecified() && !a.dual_stack.contains(&l.port) {
                     return Err(Error::Listener);
                 }
                 let port = a.next;
@@ -165,7 +166,7 @@ pub(super) fn install(
                 {
                     return Err(Error::Listener);
                 }
-                let front = crate::relay::server::Front::new(SocketAddr::new(l.bind, l.port), port)
+                let front = crate::relay::server::Front::new(SocketAddr::new(bind, l.port), port)
                     .map_err(|_| Error::Listener)?;
                 // HTTP has its own parser and cannot negotiate UDP. Only the
                 // adapter can authenticate to the UDP-capable inbound.

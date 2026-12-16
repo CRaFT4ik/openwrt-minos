@@ -71,7 +71,10 @@ impl<'a> Prepared<'a> {
             .iter()
             .find(|d| d.id == doc.default_dns)
             .ok_or(Error::Dns)?;
-        if !matches!(dns.resolver, Resolver::System | Resolver::Dnsmasq { .. })
+        // Routing profiles can reverse Xray's own synthetic addresses.
+        // Serving synthetic answers to shared DNS clients needs a separate path.
+        if dns.fake_dns
+            || !matches!(dns.resolver, Resolver::System | Resolver::Dnsmasq { .. })
             || doc.acls.iter().any(|a| {
                 a.enabled
                     && matches!(&a.action, Access::Protect { dns, .. } if dns != &doc.default_dns)
@@ -168,19 +171,6 @@ impl<'a> Prepared<'a> {
                     .map_err(|_| Error::Listener)?,
             )
         };
-        // Xray expands an IPv4 wildcard to dual stack, even if the
-        // document also names a specific IPv6 address on the same port.
-        for listener in doc
-            .listeners
-            .iter()
-            .filter(|l| l.enabled && l.bind.is_unspecified())
-        {
-            if doc.listeners.iter().any(|other| {
-                other.enabled && other.port == listener.port && other.id != listener.id
-            }) {
-                return Err(Error::Listener);
-            }
-        }
         let local = if doc.listeners.iter().any(|l| l.enabled) {
             let inputs = Inputs {
                 resolver: s.resolver,

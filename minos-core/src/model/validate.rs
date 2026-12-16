@@ -178,10 +178,8 @@ fn collides(a: &Listener, b: &Listener) -> bool {
         && b.enabled
         && a.port == b.port
         && a.transport().overlaps(b.transport())
-        && (x == y
-            || x.is_ipv6() && x.is_unspecified()
-            || y.is_ipv6() && y.is_unspecified()
-            || x.is_ipv4() && y.is_ipv4() && (x.is_unspecified() || y.is_unspecified()))
+        // Both Xray and the relay expand either wildcard to dual stack.
+        && (x == y || x.is_unspecified() || y.is_unspecified())
 }
 
 // Profile references include indirect edges through shunt nodes.

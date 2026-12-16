@@ -282,16 +282,6 @@ fn engines() {
 }
 
 #[test]
-fn rejects_local_dual_stack_collision() {
-    let mut d = Document::default();
-    d.listeners[0].bind = "0.0.0.0".parse().unwrap();
-    let mut other = d.listeners[0].clone();
-    other.id = "v6".into();
-    other.bind = "::1".parse().unwrap();
-    d.listeners.push(other);
-    assert!(compile(&d, settings()).is_err());
-}
-#[test]
 #[ignore = "run via lab/test_dispatch.py in router namespace"]
 fn imported_configs() {
     use minos_core::xray::runtime::Supervisor;
@@ -312,4 +302,60 @@ fn unsupported_default_dns_must_not_fall_back_to_shared_resolver() {
     let mut doc = imported();
     doc.default_dns = "legacy".into();
     assert!(compile(&doc, imported_settings()).is_err());
+}
+
+#[test]
+fn shared_fake_answers_require_a_dedicated_resolver_path() {
+    for mut d in [Document::default(), imported()] {
+        let active = d.default_dns.clone();
+        let mut unused = d.dns.iter().find(|p| p.id == active).unwrap().clone();
+        unused.id = "unused".into();
+        unused.fake_dns = true;
+        d.dns.push(unused);
+        prepare(&d).unwrap();
+        d.dns.iter_mut().find(|p| p.id == active).unwrap().fake_dns = true;
+        assert!(matches!(prepare(&d), Err(Error::Dns)));
+    }
+}
+
+#[test]
+fn mapped_wildcard_requires_native_dual_stack_approval() {
+    let mut d = Document::default();
+    d.listeners[0].bind = "::ffff:0.0.0.0".parse().unwrap();
+    let mut s = settings();
+    s.dual_stack = &[];
+    assert!(matches!(compile(&d, s), Err(Error::Listener)));
+    compile(&d, settings()).unwrap();
+}
+
+#[test]
+fn mapped_wildcard_requires_relay_dual_stack_approval() {
+    let mut d = imported();
+    d.listeners
+        .iter_mut()
+        .find(|l| l.port == 10800)
+        .unwrap()
+        .bind = "::ffff:0.0.0.0".parse().unwrap();
+    let mut s = imported_settings();
+    s.dual_stack = &[10801, 10802];
+    assert!(matches!(compile(&d, s), Err(Error::Listener)));
+    compile(&d, imported_settings()).unwrap();
+}
+
+#[test]
+fn all_approved_wildcards_conflict_with_specific_ipv6() {
+    let mut d = Document::default();
+    let mut other = d.listeners[0].clone();
+    other.id = "other".into();
+    other.bind = "::1".parse().unwrap();
+    d.listeners.push(other);
+    for addr in ["::ffff:0.0.0.0", "0.0.0.0", "::"] {
+        d.listeners[0].bind = addr.parse().unwrap();
+        assert!(d.validate().is_err(), "{addr}");
+        assert!(compile(&d, settings()).is_err());
+    }
+    d.listeners[0].bind = "::ffff:127.0.0.1".parse().unwrap();
+    compile(&d, settings()).unwrap();
+    d.listeners[1].bind = "127.0.0.1".parse().unwrap();
+    assert!(d.validate().is_err());
 }

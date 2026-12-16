@@ -268,13 +268,14 @@ impl Candidate {
                 .parse()
                 .map_err(|_| Fault::Config)?;
             let port = inbound["port"].as_u64().ok_or(Fault::Config)? as u16;
+            let ip = ip.to_canonical();
             let ip = if ip.is_unspecified() && inbound["settings"]["followRedirect"] != true {
                 if !dual_stack.contains(&port) {
                     return Err(Fault::Config);
                 }
                 IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED)
             } else {
-                ip.to_canonical()
+                ip
             };
             let addr = SocketAddr::new(ip, port);
             sockets.insert(Socket { addr, udp: false });
