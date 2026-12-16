@@ -8,8 +8,10 @@ import unittest
 
 
 def inventory():
+    # ip netns list reports unrelated named namespaces from other labs.
+    # This worker uses only an anonymous namespace. Check the caller directly.
     commands = [
-        ["nft", "list", "ruleset"], ["ip", "netns", "list"], ["ip", "address"],
+        ["nft", "list", "ruleset"], ["ip", "address"],
         *[["ip", family, *query] for family in ("-4", "-6")
           for query in (["route", "show", "table", "all"], ["rule"])],
     ]
