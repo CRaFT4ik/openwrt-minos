@@ -126,20 +126,20 @@ struct Chain {
     rules: Vec<Value>,
 }
 
-fn require(valid: bool) -> Result<()> {
+pub(super) fn require(valid: bool) -> Result<()> {
     valid.then_some(()).ok_or(Invalid)
 }
-fn fields(v: &Value, keys: &[&str]) -> bool {
+pub(super) fn fields(v: &Value, keys: &[&str]) -> bool {
     v.as_object()
         .is_some_and(|o| o.len() == keys.len() && keys.iter().all(|k| o.contains_key(*k)))
 }
-fn single(v: &Value) -> Result<(&str, &Value)> {
+pub(super) fn single(v: &Value) -> Result<(&str, &Value)> {
     let obj = v.as_object().ok_or(Invalid)?;
     require(obj.len() == 1)?;
     let (k, v) = obj.iter().next().ok_or(Invalid)?;
     Ok((k, v))
 }
-fn name(v: &Value) -> Result<&str> {
+pub(super) fn name(v: &Value) -> Result<&str> {
     v.as_str()
         .filter(|s| !s.is_empty() && s.len() <= 64)
         .ok_or(Invalid)

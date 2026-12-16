@@ -1,6 +1,6 @@
 #![cfg(target_os = "linux")]
 use minos_core::{
-    firewall::{Controller, Error, Receipt, Scope},
+    firewall::{assess, observe, Controller, Error, Receipt, Scope},
     transit::{self, Inventory, Nft, Policy},
 };
 use serde_json::{json, Value};
@@ -240,7 +240,7 @@ fn kernel_receipt() {
             let changed = transit::compile(&p, &i).unwrap();
             assert!(Receipt::install(&changed, scope, &mut replay).is_err());
         }
-        i.nft = Receipt::reopen(&r.bytes(), scope, &list).unwrap();
+        i.nft = observe(&p, Some((&r.bytes(), scope))).unwrap();
         assert_eq!(matches!(i.nft, Nft::OwnedGuarded), p.kill_switch);
         if let Some((saved, previous)) = old {
             assert!(Receipt::reopen(&saved, previous, &list).is_err());
@@ -311,4 +311,162 @@ fn rejects_partial_extra_dormant_and_unsupported_objects() {
     echo["nftables"].as_array_mut().unwrap().pop();
     c.0 = serde_json::to_vec(&echo).unwrap();
     assert!(Receipt::install(&p, SCOPE, &mut c).is_err());
+}
+
+fn docker(expr: Value) -> Value {
+    json!({"nftables":[{"metainfo":{"version":"1.1.7","release_name":"lab","json_schema_version":1}},
+ {"table":{"family":"ip","name":"filter","handle":1}},
+ {"chain":{"family":"ip","table":"filter","name":"FORWARD","handle":1,"type":"filter","hook":"forward","prio":0,"policy":"drop"}},
+ {"chain":{"family":"ip","table":"filter","name":"DOCKER","handle":2}},
+ {"rule":{"family":"ip","table":"filter","chain":"FORWARD","handle":3,"expr":[{"jump":{"target":"DOCKER"}}]}},
+ {"rule":{"family":"ip","table":"filter","chain":"DOCKER","handle":4,"expr":expr}}]})
+}
+fn check_pair(a: &Value, b: &Value) -> Result<Nft, Error> {
+    assess(
+        &Policy::default(),
+        None,
+        a.to_string().as_bytes(),
+        b.to_string().as_bytes(),
+    )
+}
+#[test]
+fn rejects_restores_maps_and_overlapping_mark_users() {
+    for (reg, other) in [("meta", "ct"), ("ct", "meta")] {
+        let key = json!({reg:{"key":"mark"}});
+        let write = |v: Value| docker(json!([{"mangle":{"key":key,"value":v}}]));
+        let safe = write(json!({"|":[{"&":[key,4294967042u32]},2]}));
+        assert!(matches!(check_pair(&safe, &safe), Ok(Nft::Absent)));
+        for value in [
+            json!({other:{"key":"mark"}}),
+            json!(0),
+            json!({"&":[key,255]}),
+            json!({"^":[key,33554432]}),
+            json!({"map":{"key":key,"data":{"set":[[1,2]]}}}),
+        ] {
+            let v = write(value);
+            assert!(check_pair(&v, &v).is_err());
+        }
+        let read = |mask: u32| {
+            docker(json!([{"match":{"op":"!=","left":{"&":[key,mask]},"right":1}},{"return":null}]))
+        };
+        assert!(check_pair(&read(3), &read(3)).is_ok());
+        assert!(check_pair(&read(1 << 24), &read(1 << 24)).is_err());
+    }
+}
+#[test]
+fn rejects_unsupported_modes_and_stale_state_but_accepts_counter_drift() {
+    let a = docker(json!([{"counter":{"bytes":3,"packets":1}},{"accept":null}]));
+    let mut b = a.clone();
+    b["nftables"][5]["rule"]["expr"][0]["counter"]["packets"] = json!(2);
+    assert!(check_pair(&a, &b).is_ok());
+    b["nftables"][2]["chain"]["policy"] = json!("accept");
+    assert!(matches!(check_pair(&a, &b), Err(Error::Changed)));
+    for (path, val) in [
+        ("/2/chain/type", json!("unknown")),
+        ("/4/rule/expr/0/jump/target", json!("FORWARD")),
+        ("/2/chain/hook", json!("ingress")),
+        ("/2/chain/policy", json!("bogus")),
+        ("/5/rule/chain", json!("orphan")),
+        ("/5/rule/expr/0/counter/bytes", json!(-1)),
+    ] {
+        let mut v = a.clone();
+        *v["nftables"].pointer_mut(path).unwrap() = val;
+        assert!(check_pair(&v, &v).is_err());
+    }
+    for stmt in [
+        json!({"flow":{"op":"add","flowtable":"@ft"}}),
+        json!({"xt":{}}),
+        json!({"vmap":{"key":{"ct":{"key":"state"}},"data":{"set":[[2,{"flow":{}}]]}}}),
+    ] {
+        let v = docker(json!([stmt]));
+        assert!(check_pair(&v, &v).is_err());
+    }
+    let mut ft = a;
+    ft["nftables"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"flowtable":{"family":"ip","table":"filter","name":"ft","handle":6}}));
+    assert!(matches!(check_pair(&ft, &ft), Err(Error::Offload)));
+}
+#[test]
+fn requires_receipt_and_expected_presence() {
+    let p = Policy::default();
+    let mut c = capture(fixture());
+    let r = Receipt::install(
+        &transit::compile(&p, &Inventory::default()).unwrap(),
+        SCOPE,
+        &mut c,
+    )
+    .unwrap();
+    let active = Some((&r.bytes(), SCOPE));
+    assert!(matches!(
+        assess(&p, active, &c.1, &c.1),
+        Ok(Nft::OwnedGuarded)
+    ));
+    assert!(assess(&p, None, &c.1, &c.1).is_err());
+    let empty = docker(json!([{"drop":null}])).to_string();
+    assert!(assess(&p, active, empty.as_bytes(), empty.as_bytes()).is_err());
+}
+#[test]
+#[ignore]
+fn vm_fw4() {
+    let read = |kind| {
+        std::fs::read(format!(
+            "{}/minos-synthetic-{kind}.json",
+            std::env::var("MINOS_TOOLS").unwrap()
+        ))
+        .unwrap()
+    };
+    let a = read("fw4");
+    assert!(matches!(
+        assess(&Policy::default(), None, &a, &a),
+        Ok(Nft::Absent)
+    ));
+    let b = read("flow");
+    assert!(matches!(
+        assess(&Policy::default(), None, &b, &b),
+        Err(Error::Offload)
+    ));
+}
+#[test]
+#[ignore]
+fn kernel_foreign() {
+    assert_eq!(std::env::var("MINOS_FIREWALL_LAB").unwrap(), "isolated");
+    let check = || observe(&Policy::default(), None);
+    assert!(matches!(check(), Ok(Nft::Absent)));
+    nft(
+        &["-f", "-"],
+        "table inet sample {
+ chain test {
+ type filter hook prerouting priority -120; policy accept;
+ meta mark set meta mark & 0xFFFFFF00 | 2
+ ct mark set ct mark & 0xFFFFFF00 | 0x42
+ }
+}
+",
+    )
+    .unwrap();
+    assert!(matches!(check(), Ok(Nft::Absent)));
+    nft(
+        &["-f", "-"],
+        "add rule inet sample test meta mark set ct mark\n",
+    )
+    .unwrap();
+    assert!(matches!(check(), Err(Error::Conflict)));
+}
+
+#[test]
+fn xt_compatibility_is_narrow() {
+    for (mode, name, safe) in [
+        ("match", "addrtype", true),
+        ("match", "conntrack", true),
+        ("target", "MASQUERADE", true),
+        ("target", "DNAT", true),
+        ("target", "CONNMARK", false),
+        ("match", "mark", false),
+        ("target", "addrtype", false),
+    ] {
+        let v = docker(json!([{"xt":{"type":mode,"name":name}}]));
+        assert_eq!(check_pair(&v, &v).is_ok(), safe);
+    }
 }

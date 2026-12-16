@@ -1,0 +1,92 @@
+use super::{assess, Active, Error, Result};
+use crate::transit::{Nft, Policy};
+use std::{
+    io::{ErrorKind, Read},
+    os::{fd::OwnedFd, unix::net::UnixStream},
+    process::{Command, Stdio},
+    thread::sleep,
+    time::{Duration, Instant},
+};
+
+/// Read-only. See [assess] for required locks, trust boundary and separate checks.
+pub fn observe(policy: &Policy, active: Active<'_>) -> Result<Nft> {
+    let list = || {
+        let mut nft = Command::new("/usr/sbin/nft");
+        nft.args(["-nj", "list", "ruleset"])
+            .env_clear()
+            .current_dir("/");
+        read(nft, Duration::from_secs(3))
+    };
+    assess(policy, active, &list()?, &list()?)
+}
+
+fn read(mut command: Command, budget: Duration) -> Result<Vec<u8>> {
+    let end = Instant::now() + budget;
+    let stream = || {
+        let (reader, peer) = UnixStream::pair().map_err(|_| Error::Io)?;
+        reader.set_nonblocking(true).map_err(|_| Error::Io)?;
+        Ok((reader, Stdio::from(OwnedFd::from(peer))))
+    };
+    let (mut output, stdout) = stream()?;
+    let (mut errors, stderr) = stream()?;
+    let mut child = command
+        .stdin(Stdio::null())
+        .stdout(stdout)
+        .stderr(stderr)
+        .spawn()
+        .map_err(|_| Error::Io)?;
+    drop(command);
+    let result = (|| {
+        let mut bytes = Vec::new();
+        let mut chunk = [0; 16384];
+        loop {
+            if Instant::now() >= end {
+                return Err(Error::Limit);
+            }
+            match errors.read(&mut [0]) {
+                Ok(0) => {}
+                Err(e) if e.kind() == ErrorKind::WouldBlock => {}
+                _ => return Err(Error::Io),
+            }
+            match output.read(&mut chunk) {
+                Ok(0) => {
+                    if let Some(status) = child.try_wait().map_err(|_| Error::Io)? {
+                        if status.success() && matches!(errors.read(&mut [0]), Ok(0)) {
+                            return Ok(bytes);
+                        }
+                        return Err(Error::Io);
+                    }
+                }
+                Ok(n) => {
+                    if bytes.len() + n > super::MAX_BYTES {
+                        return Err(Error::Limit);
+                    }
+                    bytes.extend_from_slice(&chunk[..n]);
+                    continue;
+                }
+                Err(e) if e.kind() == ErrorKind::WouldBlock => {}
+                _ => return Err(Error::Io),
+            }
+            sleep(Duration::from_millis(1));
+        }
+    })();
+    if result.is_err() {
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+    result
+}
+#[test]
+fn process_bounds() {
+    let mut slow = Command::new("/bin/sleep");
+    slow.arg("10");
+    assert_eq!(read(slow, Duration::from_millis(50)), Err(Error::Limit));
+    assert_eq!(
+        read(Command::new("/usr/bin/yes"), Duration::from_secs(2)),
+        Err(Error::Limit)
+    );
+    assert_eq!(
+        read(Command::new("/bin/false"), Duration::from_secs(2)),
+        Err(Error::Io)
+    );
+}

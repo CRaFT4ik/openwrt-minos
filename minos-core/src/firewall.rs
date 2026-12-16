@@ -6,6 +6,12 @@ use serde::{
 };
 use serde_json::Value;
 use std::fmt;
+mod foreign;
+mod observe;
+pub use foreign::assess;
+pub use observe::observe;
+pub type Active<'a> = Option<(&'a [u8; 32], Scope)>;
+const MAX_BYTES: usize = 4 * 1024 * 1024;
 mod receipt;
 pub(crate) use receipt::Seal;
 pub use receipt::{Controller, Receipt, Scope};
@@ -16,13 +22,15 @@ pub enum Error {
     Limit,
     Io,
     Changed,
+    Conflict,
+    Offload,
 }
 type Result<T> = std::result::Result<T, Error>;
 
 // Reject duplicate keys before serde_json can overwrite earlier values.
 // Keep serde_json's recursion limit and cap total nodes before allocation.
 fn decode(bytes: &[u8]) -> Result<Vec<Value>> {
-    if bytes.len() > 4 * 1024 * 1024
+    if bytes.len() > MAX_BYTES
         || bytes
             .iter()
             .filter(|b| matches!(b, b'{' | b'[' | b','))
