@@ -7,6 +7,8 @@ pub mod import;
 pub mod model;
 pub mod relay;
 #[cfg(target_os = "linux")]
+pub mod rpdb;
+#[cfg(target_os = "linux")]
 pub mod store;
 pub mod transit;
 pub mod xray;
