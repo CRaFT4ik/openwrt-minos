@@ -130,6 +130,11 @@ fn route(h: &[u8], family: u8) -> Result<Route> {
                 r.oif = Some(index);
             }
             6 => r.metric = Some(word(v)?),
+            // RTA_PREFSRC on kernel IPv4 local/broadcast routes selects a
+            // source for local output. Keep it unsupported on owned routes.
+            7 if r.table == 255 && family == 2 => {
+                prefix(v, family, 32)?;
+            }
             12 => {
                 if v.len() != 32 {
                     return Err(Invalid);
@@ -466,6 +471,21 @@ mod tests {
             assert!(route(&message(&attr)[16..], 2).is_err());
         }
     }
+    #[test]
+    fn preferred_source_is_metadata_only_in_the_kernel_local_table() {
+        let mut data = message(&[8, 0, 7, 0, 127, 0, 0, 1])[16..].to_vec();
+        data[7] = 2;
+        assert!(!route(&data, 2).unwrap().unsupported);
+        data[4] = 0;
+        assert!(route(&data, 2).unwrap().unsupported);
+        data[4] = 255;
+        for kind in [5, 8, 9, 18, 22, 30, 99] {
+            data[14] = kind;
+            assert!(route(&data, 2).unwrap().unsupported);
+        }
+        assert!(route(&message(&[4, 0, 7, 0])[16..], 2).is_err());
+    }
+
     #[test]
     fn volatile_cache_data_is_not_authority() {
         let mut attrs = vec![36, 0, 12, 0];

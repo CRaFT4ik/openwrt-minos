@@ -249,8 +249,10 @@ impl Journal {
         }
         for r in &inv.routes {
             let foreign = family(&mut result, r.family)?;
+            if r.table == 255 && !safe_local_route(r) {
+                return Err(Error::Conflict);
+            }
             if !matches!(r.table, LOCAL | INTERNAL) {
-                // Route extensions in unrelated tables cannot select a reserved table.
                 foreign.tables.push(r.table);
             } else {
                 let index = *self.routes.get(r).ok_or(Error::Conflict)?;
@@ -274,6 +276,30 @@ impl Journal {
             },
             result,
         ))
+    }
+}
+
+// Priority zero consults RT_TABLE_LOCAL before any Minos rule. A successful
+// unicast lookup there would bypass even an intact prohibit barrier.
+fn safe_local_route(r: &Route) -> bool {
+    if r.unsupported || r.flags != 0 {
+        return false;
+    }
+    match (r.family, r.kind) {
+        (_, 2 | 6..=8) => true, // local delivery or terminal rejection
+        (2, 3) => true,         // IPv4 broadcast
+        // IPv6 subnet-router anycast has metric zero. Linux normalizes
+        // userspace metric zero to 1024 even with protocol kernel, and
+        // such an anycast route can forward instead of delivering locally.
+        (10, 4) => matches!(
+            r.dst,
+            Some((std::net::IpAddr::V6(_), 128)) if r.protocol == 2 && r.metric == Some(0)
+        ),
+        (10, 5) => matches!(
+            r.dst,
+            Some((std::net::IpAddr::V6(addr), 8)) if r.protocol == 2 && addr.octets()[0] == 0xff
+        ),
+        _ => false,
     }
 }
 

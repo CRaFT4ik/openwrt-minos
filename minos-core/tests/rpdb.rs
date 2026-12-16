@@ -177,6 +177,72 @@ fn exact_records() {
     assert!(j.inspect(&inv).is_err());
 }
 #[test]
+fn priority_zero_cannot_forward_before_the_barrier() {
+    let j = Journal::cold(&Policy::default()).unwrap();
+    for (family, network, len) in [(2, "198.51.100.0", 24), (10, "2001:db8:4::", 64)] {
+        for dst in [None, Some((network.parse().unwrap(), len))] {
+            let mut inv = cold();
+            inv.routes.push(Route {
+                family,
+                table: 255,
+                protocol: 2,
+                kind: 1,
+                oif: Some(4),
+                dst,
+                ..Default::default()
+            });
+            assert_eq!(j.inspect(&inv).unwrap_err(), Error::Conflict);
+            inv.routes[0].table = 254;
+            assert_eq!(j.inspect(&inv).unwrap().matched(), 0);
+        }
+    }
+}
+
+#[test]
+fn priority_zero_allows_only_known_nonforwarding_routes() {
+    let j = Journal::cold(&Policy::default()).unwrap();
+    for (family, kind, addr, len, scope) in [
+        (2, 2, "127.0.0.0", 8, 254),
+        (2, 3, "127.255.255.255", 32, 253),
+        (10, 2, "::1", 128, 0),
+        (10, 4, "fe80::", 128, 0),
+        (10, 5, "ff00::", 8, 0),
+        (10, 7, "fd00::", 48, 0),
+    ] {
+        let mut inv = cold();
+        inv.routes.push(Route {
+            family,
+            table: 255,
+            protocol: if kind == 7 { 4 } else { 2 },
+            kind,
+            scope,
+            dst: Some((addr.parse().unwrap(), len)),
+            metric: (kind == 4).then_some(0),
+            oif: Some(1),
+            ..Default::default()
+        });
+        assert_eq!(j.inspect(&inv).unwrap().matched(), 0);
+        for change in [
+            (|r: &mut Route| r.unsupported = true) as fn(&mut Route),
+            |r| r.flags = 0x80000000,
+            |r| r.kind = 99,
+            |r| {
+                r.kind = 4;
+                r.metric = Some(1024);
+            },
+            |r| {
+                r.kind = 5;
+                r.dst = Some(("2001:db8::".parse().unwrap(), 64));
+            },
+        ] {
+            let mut changed = inv.clone();
+            change(&mut changed.routes[0]);
+            assert_eq!(j.inspect(&changed).unwrap_err(), Error::Conflict);
+        }
+    }
+}
+
+#[test]
 fn foreign_rules() {
     let j = Journal::cold(&Policy::default()).unwrap();
     let mut inv = cold();
