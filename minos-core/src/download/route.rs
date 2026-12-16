@@ -86,7 +86,7 @@ impl Lease<'_> {
     }
 }
 
-pub(super) struct Pinned<'a, 's, C> {
+pub(crate) struct Pinned<'a, 's, C> {
     controller: &'s mut C,
     source: &'a Document,
     epoch: u64,

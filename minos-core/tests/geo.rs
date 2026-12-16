@@ -315,3 +315,208 @@ fn offline_distribution() {
     let summary = validate(&Document::default(), &ip, &site).unwrap();
     assert!(summary.geoip.categories > 0 && summary.geosite.categories > 0);
 }
+
+#[cfg(all(target_os = "linux", debug_assertions))]
+mod exchange {
+    use super::*;
+    use minos_core::{
+        download::{Client, Controller, Error as DownloadError, Evidence, Lease, Path},
+        geo::{self, Check, Grant, Job},
+        model::{Component, Node, NodeSettings, Route, Schedule, Update, UpdateSource, Weekday},
+    };
+    use std::{
+        cell::Cell,
+        io::Read,
+        net::{IpAddr, Ipv4Addr, SocketAddr},
+        os::unix::fs::MetadataExt,
+        time::Duration,
+    };
+    use tokio::time::Instant;
+
+    struct Lab<'a> {
+        doc: &'a Document,
+        index: usize,
+        port: u16,
+        epoch: &'a Cell<u64>,
+    }
+    impl Controller for Lab<'_> {
+        fn lease(&self) -> Result<Lease<'_>, DownloadError> {
+            static NETWORK: std::sync::LazyLock<ipnet::IpNet> =
+                std::sync::LazyLock::new(|| "192.168.0.0/16".parse().unwrap());
+            let route = &self.doc.updates[self.index].schedule.route;
+            let Route::Node(node) = route else { panic!() };
+            Ok(Lease {
+                evidence: Evidence {
+                    source: self.doc,
+                    route,
+                    local: &[IpAddr::V4(Ipv4Addr::LOCALHOST)],
+                    excluded: std::slice::from_ref(&NETWORK),
+                },
+                epoch: self.epoch.get(),
+                time_verified: true,
+                path: Path::Socks {
+                    node,
+                    listener: SocketAddr::from((Ipv4Addr::LOCALHOST, self.port)),
+                },
+            })
+        }
+        async fn resolve(
+            &mut self,
+            host: &str,
+            _deadline: Instant,
+        ) -> Result<Vec<IpAddr>, DownloadError> {
+            assert!(matches!(
+                host,
+                "api.github.com" | "github.com" | "release-assets.githubusercontent.com"
+            ));
+            Ok(vec![IpAddr::from([11, 12, 13, 14])])
+        }
+    }
+
+    #[test]
+    #[ignore = "lab/test_geo.py under unshare -n"]
+    fn isolated_geo() {
+        assert_ne!(std::fs::metadata("/proc/self").unwrap().uid(), 0);
+        let mut input = String::new();
+        std::io::stdin().read_to_string(&mut input).unwrap();
+        let (control, roots) = input.split_once('\n').unwrap();
+        let fields: Vec<_> = control.split_whitespace().collect();
+        let mode = fields[0];
+        let client = Client::test_roots(roots.as_bytes()).unwrap();
+        let mut doc = Document::default();
+        for (i, component) in [Component::Geoip, Component::Geosite]
+            .into_iter()
+            .enumerate()
+        {
+            let id = format!("selected{i}");
+            doc.nodes.push(Node {
+                id: id.clone(),
+                subscription: None,
+                settings: NodeSettings::Socks {
+                    host: "node.invalid".into(),
+                    port: 443,
+                    auth: None,
+                },
+            });
+            doc.updates.push(Update {
+                component,
+                source: UpdateSource::Runetfreedom,
+                schedule: Schedule {
+                    check: mode != "disabled",
+                    automatic: i == 0 || !matches!(mode, "review" | "manual-only" | "wrong-proof"),
+                    weekday: Weekday::Daily,
+                    hour: i as u8,
+                    minute: 0,
+                    route: Route::Node(id),
+                },
+            });
+        }
+        let epoch = Cell::new(1);
+        let mut ip = Lab {
+            doc: &doc,
+            index: 0,
+            port: fields[1].parse().unwrap(),
+            epoch: &epoch,
+        };
+        let mut site = Lab {
+            doc: &doc,
+            index: 1,
+            port: fields[2].parse().unwrap(),
+            epoch: &epoch,
+        };
+        let timeout = Duration::from_secs(3);
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async {
+                let other = doc.clone();
+                let mut other_route = Lab {
+                    doc: &other,
+                    index: 1,
+                    port: site.port,
+                    epoch: &epoch,
+                };
+                let proof = match mode {
+                    "different-doc" => Some(
+                        geo::check(
+                            &client,
+                            &other,
+                            Component::Geosite,
+                            &mut other_route,
+                            Check::Manual,
+                            timeout,
+                        )
+                        .await
+                        .unwrap(),
+                    ),
+                    "review" | "review-changed" | "upgrade" | "same" | "older" | "conflict" => {
+                        Some(
+                            geo::check(
+                                &client,
+                                &doc,
+                                Component::Geosite,
+                                &mut site,
+                                Check::Manual,
+                                timeout,
+                            )
+                            .await
+                            .unwrap(),
+                        )
+                    }
+                    "wrong-proof" => Some(
+                        geo::check(
+                            &client,
+                            &doc,
+                            Component::Geoip,
+                            &mut ip,
+                            Check::Scheduled,
+                            timeout,
+                        )
+                        .await
+                        .unwrap(),
+                    ),
+                    _ => None,
+                };
+                let grant = match mode {
+                    "review" | "review-changed" | "wrong-proof" | "different-doc" => {
+                        Grant::Reviewed(proof.as_ref().unwrap())
+                    }
+                    "check-only" => Grant::CheckOnly,
+                    _ => Grant::Automatic,
+                };
+                let installed = if matches!(mode, "same" | "older" | "conflict" | "upgrade") {
+                    Some(proof.as_ref().unwrap().release())
+                } else {
+                    None
+                };
+                let result = geo::download(
+                    &client,
+                    &doc,
+                    Job {
+                        controller: &mut ip,
+                        grant: Grant::Automatic,
+                    },
+                    Job {
+                        controller: &mut site,
+                        grant,
+                    },
+                    installed,
+                    timeout,
+                )
+                .await;
+                match mode {
+                    "ok" | "review" | "upgrade" => {
+                        let pair = result.unwrap().unwrap();
+                        assert_eq!(pair.release().tag(), "202612160935");
+                        assert_eq!(pair.summary().geosite.records, 1);
+                        pair.recheck().unwrap();
+                        epoch.set(2);
+                        assert!(pair.recheck().is_err());
+                    }
+                    "same" => assert!(result.unwrap().is_none()),
+                    _ => assert!(result.is_err()),
+                }
+            });
+    }
+}

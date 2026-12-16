@@ -65,6 +65,36 @@ pub struct Request<'a> {
     pub(super) initial: Endpoint,
     allowed: Vec<Origin>,
     headers: String,
+    #[cfg(target_os = "linux")]
+    geo: Option<Geo>,
+}
+
+#[cfg(target_os = "linux")]
+enum Geo {
+    Metadata(usize),
+    Asset,
+}
+
+#[cfg(target_os = "linux")]
+fn asset_redirect(url: &str) -> bool {
+    let Some(rest) = url.strip_prefix(
+        "https://release-assets.githubusercontent.com/github-production-release-asset/",
+    ) else {
+        return false;
+    };
+    let route = rest.split('?').next().unwrap_or_default();
+    let Some((repo, file)) = route.split_once('/') else {
+        return false;
+    };
+    !repo.starts_with('0')
+        && repo.bytes().all(|b| b.is_ascii_digit())
+        && repo.parse::<u64>().is_ok()
+        && !file.is_empty()
+        && file != "."
+        && file != ".."
+        && file
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
 }
 impl fmt::Debug for Request<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -194,6 +224,40 @@ impl<'a> Request<'a> {
             concat!("User-Agent: Minos/", env!("CARGO_PKG_VERSION"), "\r\n").into(),
         )
     }
+    #[cfg(target_os = "linux")]
+    pub(crate) fn geo_metadata(
+        source: &'a Document,
+        component: Component,
+        url: &str,
+        limit: usize,
+    ) -> Result<Self, Error> {
+        let mut r = Self::update(source, component, url, &[])?;
+        r.geo = Some(Geo::Metadata(limit));
+        Ok(r)
+    }
+    #[cfg(target_os = "linux")]
+    pub(crate) fn geo_asset(
+        source: &'a Document,
+        component: Component,
+        url: &str,
+    ) -> Result<Self, Error> {
+        let mut r = Self::update(
+            source,
+            component,
+            url,
+            &["https://release-assets.githubusercontent.com"],
+        )?;
+        r.geo = Some(Geo::Asset);
+        Ok(r)
+    }
+    #[cfg(target_os = "linux")]
+    pub(super) fn update_limit(&self) -> usize {
+        match self.geo {
+            Some(Geo::Metadata(limit)) => limit,
+            _ => 32 << 20,
+        }
+    }
+
     fn new(
         source: &'a Document,
         job: Job<'a>,
@@ -217,6 +281,8 @@ impl<'a> Request<'a> {
             initial,
             allowed,
             headers,
+            #[cfg(target_os = "linux")]
+            geo: None,
         };
         plan.head(&plan.initial)?;
         Ok(plan)
@@ -248,6 +314,14 @@ impl<'a> Request<'a> {
     pub(super) fn follow(&self, history: &mut Vec<Endpoint>, location: &str) -> Result<(), Error> {
         if history.len() > 5 {
             return Err(Error::Redirect);
+        }
+        #[cfg(target_os = "linux")]
+        match self.geo {
+            Some(Geo::Metadata(_)) => return Err(Error::Redirect),
+            Some(Geo::Asset) if history.len() != 1 || !asset_redirect(location) => {
+                return Err(Error::Redirect)
+            }
+            _ => {}
         }
         let next = history.last().ok_or(Error::Redirect)?.resolve(location)?;
         if history.contains(&next) {

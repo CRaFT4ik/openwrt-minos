@@ -6,6 +6,15 @@ use std::collections::BTreeMap;
 
 mod dat;
 
+#[cfg(target_os = "linux")]
+mod pair;
+#[cfg(target_os = "linux")]
+mod release;
+#[cfg(target_os = "linux")]
+pub use pair::{check, download, Candidate, Check, Checked, Grant, Job};
+#[cfg(target_os = "linux")]
+pub use release::Release;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Error {
@@ -13,6 +22,11 @@ pub enum Error {
     Invalid,
     Limit,
     Missing,
+    Metadata,
+    Conflict,
+    Integrity,
+    Denied,
+    Download(crate::download::Error),
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize)]

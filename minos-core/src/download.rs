@@ -15,9 +15,13 @@ mod route;
 #[cfg(target_os = "linux")]
 mod subscription;
 #[cfg(target_os = "linux")]
+pub(crate) use route::Pinned;
+#[cfg(target_os = "linux")]
 pub use route::{Controller, Lease, Path};
 #[cfg(target_os = "linux")]
 pub use subscription::{Grant, Review};
+#[cfg(target_os = "linux")]
+pub(crate) use tls::deadline;
 
 pub use request::{Evidence, Hardware, Headers, Request};
 

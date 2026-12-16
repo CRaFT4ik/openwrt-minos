@@ -47,6 +47,9 @@ impl std::fmt::Debug for Artifact<'_> {
     }
 }
 impl Artifact<'_> {
+    pub(crate) fn geo_bytes(&self) -> &[u8] {
+        &self.body
+    }
     pub fn len(&self) -> usize {
         self.body.len()
     }
@@ -62,7 +65,7 @@ pub struct Client(Arc<ClientConfig>);
 const MAX_ROOTS: usize = 2 << 20;
 static SLOTS: Semaphore = Semaphore::const_new(2);
 
-pub(super) fn deadline(timeout: Duration) -> Result<Instant, Error> {
+pub(crate) fn deadline(timeout: Duration) -> Result<Instant, Error> {
     if timeout.is_zero() || timeout > Duration::from_secs(60) {
         return Err(Error::Timeout);
     }
@@ -126,7 +129,7 @@ impl Client {
         self.fetch_until(request, transport, deadline(timeout)?)
             .await
     }
-    pub(super) async fn fetch_until<'a>(
+    pub(crate) async fn fetch_until<'a>(
         &self,
         request: Request<'a>,
         transport: &mut impl Transport,
@@ -135,7 +138,7 @@ impl Client {
         let permit = SLOTS.try_acquire().map_err(|_| Error::Busy)?;
         let limit = match request.job {
             Job::Subscription(_) => 4 * 1024usize.pow(2).div_ceil(3) + 2,
-            Job::Update(_) => 32 << 20,
+            Job::Update(_) => request.update_limit(),
         };
         let mut budget = Budget {
             deadline,
