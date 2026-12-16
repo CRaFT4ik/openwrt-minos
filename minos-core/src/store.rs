@@ -279,7 +279,24 @@ impl Store {
         Ok(self.state.high.checked_add(1))
     }
 
-    pub fn stage(&mut self, mut candidate: Document, expected_revision: u64) -> Result<u64> {
+    pub fn stage(&mut self, candidate: Document, expected_revision: u64) -> Result<u64> {
+        self.stage_candidate(candidate, expected_revision, false)
+    }
+
+    pub(crate) fn stage_refresh(
+        &mut self,
+        candidate: Document,
+        expected_revision: u64,
+    ) -> Result<u64> {
+        self.stage_candidate(candidate, expected_revision, true)
+    }
+
+    fn stage_candidate(
+        &mut self,
+        mut candidate: Document,
+        expected_revision: u64,
+        refresh: bool,
+    ) -> Result<u64> {
         if self.poisoned {
             return Err(StoreError::Io);
         }
@@ -289,10 +306,13 @@ impl Store {
         if self.state.pending {
             return Err(StoreError::Busy);
         }
-        self.load()?;
+        let current = self.load()?;
         let high = self.state.high.checked_add(1).ok_or(StoreError::Invalid)?;
         candidate.revision = high;
         candidate.validate().map_err(|_| StoreError::Invalid)?;
+        if !crate::subscription::valid_node_ids(&current, &candidate, refresh) {
+            return Err(StoreError::Invalid);
+        }
         let bytes = encode(&candidate)?;
         self.publish(State { high, ..self.state })?;
         self.replace(SLOTS[usize::from(!self.state.slot)], &bytes)?;

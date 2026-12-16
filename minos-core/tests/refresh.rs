@@ -315,6 +315,98 @@ mod staging {
             accepted_insecure: &IDS,
         }
     }
+    fn with_extra(id: &str, manual: bool) -> Document {
+        let d = imported();
+        let body = format!("{}\n{}", feed(), line(8));
+        let mut d = preview(&d, "sub", body.as_bytes())
+            .unwrap()
+            .candidate()
+            .clone();
+        let n = d.nodes.last_mut().unwrap();
+        n.id = id.into();
+        if manual {
+            n.subscription = None;
+        }
+        d.validate().unwrap();
+        d
+    }
+    #[test]
+    fn ordinary_stage_cannot_issue_or_resurrect_reserved_ids() {
+        let root = Temp::new();
+        let mut store = Store::open_for_test(&root.0).unwrap();
+        let before = root.files();
+        for manual in [true, false] {
+            for generation in [1, 3, u64::MAX - 1, u64::MAX] {
+                let forged = with_extra(&format!("r{generation:016x}-0000"), manual);
+                assert!(store.stage(forged, 0).is_err());
+                assert_eq!(root.files(), before);
+            }
+        }
+        let r = store.stage(imported(), 0).unwrap();
+        store.confirm(r).unwrap();
+        let d = store.load().unwrap();
+        let body = format!("{}\n{}", feed(), line(8).replace("n8.invalid", "192.0.2.1"));
+        let p = store.preview_refresh(&d, "sub", body.as_bytes()).unwrap();
+        let r = p.stage(&mut store, review(), |_| true).unwrap().unwrap();
+        store.confirm(r).unwrap();
+        let mut edited = store.load().unwrap();
+        let id = edited.nodes.last().unwrap().id.clone();
+        for host in ["substitute.invalid", "::ffff:192.0.2.1"] {
+            let mut substituted = edited.clone();
+            vision(&mut substituted, &id).host = host.into();
+            substituted.validate().unwrap();
+            assert!(store.stage(substituted, r).is_err());
+        }
+        let mut reassigned = edited.clone();
+        reassigned.nodes.last_mut().unwrap().subscription = None;
+        assert!(store.stage(reassigned, r).is_err());
+        vision(&mut edited, &id).timeout_secs = 75;
+        let r = store.stage(edited.clone(), r).unwrap();
+        store.confirm(r).unwrap();
+        let r = store.stage(imported(), r).unwrap();
+        store.confirm(r).unwrap();
+        drop(store);
+        let mut store = Store::open_for_test(&root.0).unwrap();
+        assert!(store.stage(edited, r).is_err());
+    }
+    #[test]
+    fn legacy_future_ids_cannot_disappear_before_their_generation_burns() {
+        for manual in [true, false] {
+            let root = Temp::new();
+            drop(root.init(with_extra("legacy-node", manual)));
+            let slot = root.0.join("generation-b");
+            let id = "r0000000000000003-0000";
+            let data = fs::read_to_string(&slot)
+                .unwrap()
+                .replace("legacy-node", id);
+            fs::write(slot, data).unwrap();
+            let mut store = Store::open_for_test(&root.0).unwrap();
+            let mut d = store.load().unwrap();
+            assert!(d.nodes.iter().any(|n| n.id == id));
+            let before = root.files();
+            assert!(preview(&d, "sub", feed().as_bytes()).is_err());
+            assert!(store
+                .preview_refresh(&d, "sub", changed().as_bytes())
+                .is_err());
+            assert!(store.stage(imported(), d.revision).is_err());
+            assert_eq!(root.files(), before);
+            d.start_delay_secs += 1;
+            let r = store.stage(d.clone(), d.revision).unwrap();
+            assert_eq!(r, 2);
+            store.rollback(r).unwrap();
+            let r = store.stage(imported(), d.revision).unwrap();
+            assert_eq!(r, 3);
+            store.confirm(r).unwrap();
+            drop(store);
+            let mut store = Store::open_for_test(&root.0).unwrap();
+            let d = store.load().unwrap();
+            let input = format!("{}\n{}", feed(), line(9));
+            let p = store.preview_refresh(&d, "sub", input.as_bytes()).unwrap();
+            let r = p.stage(&mut store, review(), |_| true).unwrap().unwrap();
+            store.confirm(r).unwrap();
+            assert!(!store.load().unwrap().nodes.iter().any(|n| n.id == id));
+        }
+    }
     fn changed() -> String {
         feed().replace("private.invalid", "new.invalid")
     }

@@ -33,5 +33,7 @@ pub fn parse(subscription: &Subscription, body: &[u8]) -> Result<Feed, Error> {
 }
 mod refresh;
 #[cfg(target_os = "linux")]
+pub(crate) use refresh::valid_node_ids;
+#[cfg(target_os = "linux")]
 pub use refresh::Approval;
 pub use refresh::{preview, Changes, Refresh};
