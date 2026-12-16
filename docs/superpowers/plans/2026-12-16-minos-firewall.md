@@ -27,12 +27,12 @@
 
 **Files:** minos-core/src/{lib,transit,firewall}.rs, minos-core/src/firewall/receipt.rs, minos-core/tests/firewall.rs, lab/test_firewall.py
 
-- [ ] Red tests against actual transaction echo, numeric list data, conditional guards and tamper cases including duplicate components, reordered rules, priority and mark changes, unauthorized extra chains, boot/generation mismatch, stale table after replacement and missing objects.
-- [ ] Implement bounded typed comparison and guard proof from trusted compiler context, transaction echo and independent readback. Verify the actual guard semantics. No public ability to identify ownership based on name or an unverified table. Exercise real generated ACL, DNS, IPv4/IPv6, transparent and guard-only plans with nft under isolated lab. Commit.
+- [x] Red tests against actual transaction echo, numeric list data, conditional guards and tamper cases including duplicate components, reordered rules, priority and mark changes, unauthorized extra chains, boot/generation mismatch, stale table after replacement and missing objects.
+- [x] Implement bounded typed comparison and guard proof from trusted compiler context, transaction echo and independent readback. Verify the actual guard semantics. No public ability to identify ownership based on name or an unverified table. Exercise real generated ACL, DNS, IPv4/IPv6, transparent and guard-only plans with nft under isolated lab. Commit.
 
 ### Task 2. Foreign marks, offload and read-only kernel capture
 
 **Files:** minos-core/src/firewall.rs, minos-core/src/firewall/{foreign,observe}.rs, minos-core/examples/firewall_lab.rs, minos-core/tests/firewall.rs, lab/test_firewall.py
 
-- [ ] Red tests for foreign nft packet and ct writes, reads, maps, restores, flowtables and offload rules, unsupported state, stale snapshots, process timeout or oversize. Include current OpenWrt fw4 and synthetic Docker chain shapes.
-- [ ] Implement bounded read-only numeric capture and assessment of kernel rules, classify owned generation via receipt, no activation if unknown. Produce redacted evidence and explicit external prerequisites for legacy xtables, tc, offload and topology. Verify disposable ARM VM and isolated namespaces. Commit and request whole-branch review.
+- [x] Red tests for foreign nft packet and ct writes, reads, maps, restores, flowtables and offload rules, unsupported state, stale snapshots, process timeout or oversize. Include current OpenWrt fw4 and synthetic Docker chain shapes.
+- [x] Implement bounded read-only numeric capture and assessment of kernel rules, classify owned generation via receipt, no activation if unknown. Produce redacted evidence and explicit external prerequisites for legacy xtables, tc, offload and topology. Verify disposable ARM VM and isolated namespaces. Commit and request whole-branch review.
