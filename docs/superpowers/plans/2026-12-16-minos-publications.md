@@ -26,12 +26,12 @@
 
 **Files:** minos-core/src/firewall/{wire,extensions}.rs, minos-core/src/firewall.rs, minos-core/tests/extensions.rs, lab/test_extensions.py
 
-- [ ] Red tests demonstrating identical JSON with changed real Docker xt DNAT address or port. Verify malformed rev data, unknown payloads, interrupted dumps, duplicate identities and generation drift.
-- [ ] Implement typed bounded observation associating kernel xt payloads with the matching JSON statements under an unchanged generation. Verify actual addrtype, conntrack, masquerade and DNAT encodings. Exercise IPv4 and IPv6 inside disposable namespaces. Commit.
+- [x] Red tests demonstrating identical JSON with changed real Docker xt DNAT address or port. Verify malformed rev data, unknown payloads, interrupted dumps, duplicate identities and generation drift.
+- [x] Implement typed bounded observation associating kernel xt payloads with the matching JSON statements under an unchanged generation. Verify actual addrtype, conntrack, masquerade and DNAT encodings. Exercise IPv4 and IPv6 inside disposable namespaces. Commit.
 
 ### Task 2. Resolve and attest publications
 
 **Files:** minos-core/src/firewall/{publications,foreign}.rs, minos-core/src/topology/policy.rs, minos-core/tests/publications.rs, lab/test_publications.py
 
-- [ ] Test approved, unapproved and ambiguous publications, port overlaps with resolver and operator proxies, historical replies, forged provenance, Docker bridge replacement, exact source and egress validation, invalid topology.
-- [ ] Resolve actual supported publications, require exact expected mappings, prove admission using fresh observations. Verify real dual-stack forwarding and reply packets in isolated guests, document caller guarantees and limits. Commit and request whole-branch review.
+- [x] Test approved, unapproved and ambiguous publications, port overlaps with resolver and operator proxies, historical replies, forged provenance, Docker bridge replacement, exact source and egress validation, invalid topology.
+- [x] Resolve actual supported publications, require exact expected mappings, prove admission using fresh observations. Verify real dual-stack forwarding and reply packets in isolated guests, document caller guarantees and limits. Commit and request whole-branch review.
