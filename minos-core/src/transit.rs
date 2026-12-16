@@ -19,6 +19,8 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 use std::net::IpAddr;
 
+pub mod dns;
+
 const LOCAL: u32 = 21001;
 const INTERNAL: u32 = 21002;
 const RESUME: u32 = 100;
@@ -280,7 +282,26 @@ pub struct Plan {
 }
 
 pub fn compile(p: &Policy, observed: &Inventory) -> Result<Plan, Error> {
+    compile_inner(p, observed, None)
+}
+
+pub fn compile_with_capture(
+    p: &Policy,
+    observed: &Inventory,
+    capture: &dns::Capture,
+) -> Result<Plan, Error> {
+    compile_inner(p, observed, Some(capture))
+}
+
+fn compile_inner(
+    p: &Policy,
+    observed: &Inventory,
+    capture: Option<&dns::Capture>,
+) -> Result<Plan, Error> {
     p.validate()?;
+    if let Some(c) = capture {
+        c.validate(p)?;
+    }
     if matches!(observed.nft, Nft::Foreign) {
         return Err(Error::Ownership);
     }
@@ -324,7 +345,7 @@ pub fn compile(p: &Policy, observed: &Inventory) -> Result<Plan, Error> {
         return Err(Error::Ownership);
     }
     Ok(Plan {
-        nft_batch: batch(p, &observed.nft),
+        nft_batch: batch(p, &observed.nft, capture),
         undo: rpdb.iter().map(|cmd| inverse(cmd)).collect(),
         rpdb,
     })
@@ -397,7 +418,7 @@ fn commands(p: &Policy) -> Vec<Vec<String>> {
     out
 }
 
-fn batch(p: &Policy, state: &Nft) -> String {
+fn batch(p: &Policy, state: &Nft, capture: Option<&dns::Capture>) -> String {
     let mut s = String::new();
     if matches!(state, Nft::Owned | Nft::OwnedGuarded) {
         s.push_str("delete table inet minos\n");
@@ -469,6 +490,9 @@ fn batch(p: &Policy, state: &Nft) -> String {
             m.wan,
             p.trusted
         ));
+    }
+    if let Some(c) = capture {
+        c.render(&mut s, p);
     }
     if let Some(port) = p.transparent_port {
         transparent(&mut s, p, port);
