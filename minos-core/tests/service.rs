@@ -45,6 +45,17 @@ impl Temp {
         call(&self.0, m, Some(ed), Some(tab), &p.to_string())
             .map(|r| serde_json::to_value(r).unwrap())
     }
+    fn events(&self) -> Value {
+        let reply = call(&self.0, Method::Events, None, None, "{}").unwrap();
+        let body = serde_json::to_value(reply).unwrap();
+        assert_eq!(body.as_object().unwrap().len(), 1);
+        let entries = body["events"].as_array().unwrap();
+        for entry in entries {
+            assert_eq!(entry.as_object().unwrap().len(), 2);
+            assert!(entry["at"].is_u64());
+        }
+        Value::Array(entries.iter().map(|e| e["code"].clone()).collect())
+    }
     fn status(&self) -> Result<Value, Error> {
         call(&self.0, Method::Status, None, None, "{}").map(|r| serde_json::to_value(r).unwrap())
     }
@@ -96,6 +107,7 @@ impl Runtime for Lab {
 fn scoped_consumable_disarm_revision_and_restart() {
     let t = Temp::new();
     let g = t.start(Lab(Prepared::Guarded));
+    assert_eq!(t.events(), json!(["started"]));
     let s = t.status().unwrap();
     assert_eq!(s["runtime"]["client_vpn"], "blocked");
     assert_eq!(s["runtime"]["kill_switch"], Value::Null);
@@ -129,8 +141,10 @@ fn scoped_consumable_disarm_revision_and_restart() {
         t.invoke(Method::Submit, A, B, submit(&other)),
         Err(Error::ExpiredEdit)
     );
+    assert_eq!(t.events(), json!(["client_blocked", "started"]));
     drop(g);
     let g = t.start(Lab(Prepared::Guarded));
+    assert_eq!(t.events(), json!(["started"]));
     assert_eq!(
         t.invoke(Method::Submit, A, A, submit(&last)),
         Err(Error::ExpiredEdit)
@@ -145,7 +159,9 @@ fn scoped_consumable_disarm_revision_and_restart() {
         t.invoke(Method::Submit, A, B, submit(&stale)),
         Err(Error::Conflict)
     );
+    assert_eq!(t.events(), json!(["applied", "started"]));
     assert_eq!(t.status().unwrap()["policy"]["kill_switch"], false);
+    assert_eq!(t.events(), json!(["client_blocked", "applied", "started"]));
     drop(g);
     assert!(!t.store().load().unwrap().kill_switch);
 }
@@ -172,6 +188,7 @@ fn denied_pending_uncertain_and_rejected() {
         t.invoke(Method::Submit, A, A, submit(&t.review(A))),
         Err(Error::Rejected)
     );
+    assert_eq!(t.events(), json!(["rejected", "started"]));
     assert_eq!(t.status().unwrap()["revision"], "0");
     drop(g);
     let g = t.start(Lab(Prepared::Uncertain));
@@ -180,6 +197,7 @@ fn denied_pending_uncertain_and_rejected() {
         Err(Error::Uncertain)
     );
     assert_eq!(t.status(), Err(Error::Uncertain));
+    assert_eq!(t.events(), json!(["uncertain", "started"]));
     assert_eq!(
         t.invoke(Method::Review, A, A, json!({})),
         Err(Error::Uncertain)
@@ -302,7 +320,103 @@ fn no_old_observations_and_no_queue_behind_apply() {
         assert_eq!(job.join().unwrap(), Err(Error::Rejected));
     });
     assert_eq!(t.status().unwrap()["runtime"], Value::Null);
+    assert_eq!(
+        t.events(),
+        json!(["unavailable", "rejected", "client_vpn", "started"])
+    );
 }
+#[test]
+fn events_are_inert_and_only_report_changed_observations() {
+    struct Measurements(Arc<AtomicUsize>);
+    impl Runtime for Measurements {
+        fn ready(&mut self, _: &Document) -> bool {
+            true
+        }
+        fn observe(&mut self, d: &Document) -> Option<Observation> {
+            use Route::*;
+            let facts = match self.0.fetch_add(1, Ordering::Relaxed) {
+                0 | 1 => (Some(Vpn), Some(Direct), Some(Protection::Active)),
+                2 => (Some(Direct), Some(Direct), Some(Protection::Active)),
+                3 => (Some(Direct), None, Some(Protection::Off)),
+                4 => (Some(Error), Some(Error), Some(Protection::Error)),
+                5 => return Observation::now(d.revision + 1, Some(Vpn), Some(Vpn), None).ok(),
+                6 => return None,
+                n => (
+                    Some(Blocked),
+                    Some(if n % 2 == 0 { Vpn } else { Blocked }),
+                    None,
+                ),
+            };
+            Observation::now(d.revision, facts.0, facts.1, facts.2).ok()
+        }
+        fn prepare(&mut self, _: Preparation<'_>) -> Prepared {
+            panic!()
+        }
+    }
+    let t = Temp::new();
+    let probes = Arc::new(AtomicUsize::new(0));
+    let _g = t.start(Measurements(probes.clone()));
+    for (editor, tab, body) in [
+        (Some(A), None, "{}"),
+        (None, Some(B), "{}"),
+        (None, None, "[]"),
+        (None, None, r#"{"query":"private"}"#),
+    ] {
+        assert!(matches!(
+            call(&t.0, Method::Events, editor, tab, body),
+            Err(Error::Malformed)
+        ));
+    }
+    for _ in 0..4 {
+        assert_eq!(t.events(), json!(["started"]));
+    }
+    assert_eq!(probes.load(Ordering::Relaxed), 0);
+    t.status().unwrap();
+    t.status().unwrap();
+    assert_eq!(
+        t.events(),
+        json!([
+            "protection_active",
+            "router_direct",
+            "client_vpn",
+            "started"
+        ])
+    );
+    for _ in 0..5 {
+        t.status().unwrap();
+    }
+    assert_eq!(
+        t.events(),
+        json!([
+            "unavailable",
+            "protection_error",
+            "router_error",
+            "client_error",
+            "unavailable",
+            "protection_off",
+            "client_direct",
+            "protection_active",
+            "router_direct",
+            "client_vpn",
+            "started"
+        ])
+    );
+    for _ in 0..30 {
+        t.status().unwrap();
+    }
+    let expected: Vec<_> = (0..24)
+        .map(|i| {
+            if i % 2 == 0 {
+                "router_vpn"
+            } else {
+                "router_blocked"
+            }
+        })
+        .collect();
+    assert_eq!(t.events(), json!(expected));
+    assert_eq!(probes.load(Ordering::Relaxed), 37);
+}
+
 #[test]
 fn stalled_oversized_disconnected_clients_and_shutdown() {
     use socket2::{Domain, SockAddr, Socket, Type};
@@ -798,6 +912,7 @@ fn status_rechecks_the_durable_authority_after_observation() {
     let t = Temp::new();
     let _g = t.start(Lost(t.0.clone()));
     assert_eq!(t.status(), Err(Error::Uncertain));
+    assert_eq!(t.events(), json!(["uncertain", "started"]));
     assert_eq!(
         t.invoke(Method::Review, A, A, json!({})),
         Err(Error::Uncertain)

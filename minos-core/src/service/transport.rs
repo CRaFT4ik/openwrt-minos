@@ -117,8 +117,8 @@ fn token(value: Option<&str>) -> Result<&str, Error> {
         .ok_or(Denied)
 }
 /// The editor MUST come from authenticated rpcd metadata, never from a
-/// user parameter. Each page supplies its own random tab nonce. Status
-/// accepts neither value. The three-second deadline covers the entire call.
+/// user parameter. Each page supplies its own random tab nonce. Reads
+/// accept neither value. The three-second deadline covers the entire call.
 /// A long transaction may outlast its caller. Check status and reconcile it
 /// before proceeding. A transport failure never authorizes replay.
 pub fn call(
@@ -138,8 +138,9 @@ pub fn call(
         Method::Review => 1,
         Method::Cancel => 2,
         Method::Submit => 3,
+        Method::Events => 4,
     });
-    if method != Method::Status {
+    if !matches!(method, Method::Status | Method::Events) {
         let digest = Sha256::new()
             .chain_update(token(editor)?.as_bytes())
             .chain_update(token(tab)?.as_bytes())
@@ -175,6 +176,32 @@ pub fn call(
     }
 }
 
+#[test]
+fn events_transport_bound_and_exact_shape() {
+    use super::events::{Code, Event, LIMIT};
+    let event = Event {
+        at: u64::MAX,
+        code: Code::ProtectionActive,
+    };
+    let bytes = |count| {
+        serde_json::to_vec(&Ok::<Reply, Error>(Reply::Events {
+            events: vec![event; count],
+        }))
+        .unwrap()
+    };
+    let packet = bytes(LIMIT);
+    assert!(packet.len() <= 2048);
+    assert!(decode_reply(Method::Events, &packet).is_ok());
+    assert!(decode_reply(Method::Status, &packet).is_err());
+    assert!(decode_reply(Method::Events, &bytes(LIMIT + 1)).is_err());
+    for bad in [
+        r#"{"Ok":{"events":[{"at":1,"code":"private"}]}}"#,
+        r#"{"Ok":{"events":[{"at":0,"code":"started","payload":"private"}]}}"#,
+    ] {
+        assert!(decode_reply(Method::Events, bad.as_bytes()).is_err());
+    }
+}
+
 fn decode_reply(method: Method, bytes: &[u8]) -> Result<Reply, Error> {
     let result: Result<Reply, Error> = serde_json::from_slice(bytes).map_err(|_| Unavailable)?;
     // Accept only this protocol's exact encoding, including duplicate-free objects.
@@ -189,6 +216,7 @@ fn decode_reply(method: Method, bytes: &[u8]) -> Result<Reply, Error> {
             .is_ok_and(|v| v.to_string() == *revision),
         (Method::Review, Reply::Review(review)) => review.valid(),
         (Method::Cancel, Reply::Cancelled {}) => true,
+        (Method::Events, Reply::Events { events }) => events.len() <= super::events::LIMIT,
         _ => false,
     };
     if valid {
@@ -209,6 +237,7 @@ impl Job {
     fn parse(stream: Socket, bytes: &[u8], end: Duration) -> Result<Self, Error> {
         let (method, scope, body) = match bytes {
             [0, body @ ..] => (Method::Status, None, body),
+            [4, body @ ..] => (Method::Events, None, body),
             [id @ 1..=3, rest @ ..] if rest.len() >= 32 => {
                 let method = match id {
                     1 => Method::Review,

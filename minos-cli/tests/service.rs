@@ -36,7 +36,7 @@ fn rpcd_methods_are_fixed_and_acl_is_separate() {
     let list = invoke(&["list"], b"", true);
     assert_eq!(
         list,
-        json!({"status":{},"review":write,"submit":write,"cancel":write})
+        json!({"status":{},"events":{},"review":write,"submit":write,"cancel":write})
     );
     let acl: Value = serde_json::from_str(include_str!(
         "../../openwrt/usr/share/rpcd/acl.d/minos.json"
@@ -44,7 +44,7 @@ fn rpcd_methods_are_fixed_and_acl_is_separate() {
     .unwrap();
     assert_eq!(acl.as_object().unwrap().len(), 3);
     for (group, section, methods) in [
-        ("minos-read", "read", vec!["status"]),
+        ("minos-read", "read", vec!["status", "events"]),
         ("minos-edit", "write", vec!["review", "cancel"]),
         ("minos-apply", "write", vec!["submit"]),
     ] {
@@ -68,6 +68,9 @@ fn rpcd_rejects_spoofing_and_malformed_boundaries() {
     let editor = "ab12cd34".repeat(4);
     let valid = json!({"tab":editor,"ubus_rpc_session":editor,"payload":"{}"});
     for (method, p) in [
+        ("events", r#"{"payload":"{}"}"#),
+        ("events", r#"{"tab":"private"}"#),
+        ("events", r#"{"code":"private"}"#),
         ("status", "[]"),
         ("status", r#"{"editor":"private"}"#),
         (

@@ -1,8 +1,10 @@
 //! Private controller for the overview. No path, session token, document or
 //! invocation of a program is part of the end-user protocol.
 mod activation;
+mod events;
 pub(crate) use activation::Authority;
 pub use activation::{ActivationBudget, Completion, Outcome, Preparation, Prepared};
+pub use events::{Code, Event};
 mod transport;
 use crate::{
     draft::{decode, Draft, DraftError, Review},
@@ -22,6 +24,7 @@ const CAPACITY: usize = 32;
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Method {
     Status,
+    Events,
     Review,
     Cancel,
     Submit,
@@ -75,7 +78,7 @@ fn now() -> Result<Duration, Error> {
     ))
 }
 
-#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Route {
     Vpn,
@@ -83,14 +86,14 @@ pub enum Route {
     Blocked,
     Error,
 }
-#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Protection {
     Active,
     Off,
     Error,
 }
-#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Facts {
     client_vpn: Option<Route>,
@@ -197,12 +200,19 @@ pub enum Reply {
         policy: Policy,
         runtime: Option<Facts>,
     },
+    Events {
+        events: Vec<Event>,
+    },
     Review(Review),
     Submitted {
         revision: String,
     },
     Cancelled {},
 }
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Empty {}
 
 type Scope = [u8; 32];
 struct Entry {
@@ -217,6 +227,7 @@ struct Controller {
     since: Duration,
     last_verified: Duration,
     uncertain: bool,
+    history: events::Journal,
 }
 pub(crate) fn source(doc: &Document) -> Result<[u8; 32], Error> {
     Ok(Sha256::digest(crate::private::encode(doc).map_err(|_| Error::Unavailable)?).into())
@@ -240,6 +251,7 @@ impl Controller {
             since,
             last_verified: since,
             uncertain: false,
+            history: events::Journal::new(),
         })
     }
     fn prune(&mut self, at: Duration) {
@@ -260,10 +272,28 @@ impl Controller {
         payload: &[u8],
         end: Duration,
     ) -> Result<Reply, Error> {
+        // Inspection remains available after quarantine. Do not prune
+        // edits, read storage or solicit a new runtime measurement.
+        if method == Method::Events {
+            if now()? >= end {
+                return Err(Error::Unavailable);
+            }
+            let _: Empty = decode(payload)?;
+            return Ok(Reply::Events {
+                events: self.history.snapshot(),
+            });
+        }
         if self.uncertain {
             return Err(Uncertain);
         }
         let result = self.execute(method, scope, payload, end);
+        match &result {
+            Ok(Reply::Submitted { .. }) => self.history.record(Code::Applied),
+            Ok(Reply::Status { runtime, .. }) => self.history.observe(*runtime),
+            Err(Rejected) if method == Method::Submit => self.history.record(Code::Rejected),
+            Err(Uncertain) => self.history.record(Code::Uncertain),
+            _ => (),
+        }
         if matches!(result, Err(Uncertain)) {
             self.uncertain = true;
             self.runtime.quarantine();
@@ -338,9 +368,6 @@ impl Controller {
         payload: &[u8],
         end: Duration,
     ) -> Result<Reply, Error> {
-        #[derive(Deserialize)]
-        #[serde(deny_unknown_fields)]
-        struct Empty {}
         #[derive(Deserialize)]
         #[serde(deny_unknown_fields)]
         struct Cancel {
@@ -449,7 +476,7 @@ impl Controller {
                     revision: revision.to_string(),
                 })
             }
-            Method::Cancel => unreachable!(),
+            Method::Cancel | Method::Events => unreachable!(),
         }
     }
 }

@@ -13,7 +13,7 @@ const MAX_INPUT: usize = 8192;
 
 fn methods() -> Value {
     let edit = json!({"tab":"String","payload":"String"});
-    json!({"status":{},"review":edit,"cancel":edit,"submit":edit})
+    json!({"status":{},"events":{},"review":edit,"cancel":edit,"submit":edit})
 }
 
 // rpcd supplies the session as reserved metadata. It is never in the
@@ -36,7 +36,7 @@ fn forward(dir: &Path, method: Method, input: &[u8]) -> Result<Reply, Error> {
         return Err(Error::Malformed);
     }
     let request: Envelope = serde_json::from_slice(input).map_err(|_| Error::Malformed)?;
-    if method == Method::Status {
+    if matches!(method, Method::Status | Method::Events) {
         if request.tab.is_some() || request.payload.is_some() {
             return Err(Error::Malformed);
         }
@@ -90,6 +90,7 @@ pub fn rpcd() -> ExitCode {
         [cmd, name] if cmd == "call" => {
             let method = match name.to_str() {
                 Some("status") => Method::Status,
+                Some("events") => Method::Events,
                 Some("review") => Method::Review,
                 Some("cancel") => Method::Cancel,
                 Some("submit") => Method::Submit,
@@ -145,7 +146,24 @@ mod tests {
         };
         assert_eq!(status(), Err(Error::Unavailable));
         let worker = start();
+        let events = || {
+            let reply = forward(
+                &dir,
+                Method::Events,
+                &serde_json::to_vec(&json!({"ubus_rpc_session":editor})).unwrap(),
+            )
+            .unwrap();
+            let response = json!({"result":reply});
+            assert!(
+                !response.to_string().contains(&editor) && !response.to_string().contains(&tab)
+            );
+            response["result"]["events"].clone()
+        };
+        let startup = events();
+        assert_eq!(startup.as_array().unwrap().len(), 1);
+        assert_eq!(startup[0]["code"], "started");
         let snapshot = status().unwrap();
+        assert_eq!(events()[0]["code"], "unavailable");
         assert_eq!(snapshot["runtime"], Value::Null);
         let review = || {
             send(
