@@ -13,7 +13,7 @@
 - The peer failure scenario must preserve explicit DDNS access while denying protected routes. Uncertain local engine loss and tampered policy remain guarded. Explicit policy edits must retire old listeners. Maintain previous retry policy and canonical kernel evidence.
 
 ### Task 1. Independent direct listeners
-- [ ] Reproduce loss of previously granted explicit direct service during a remote outage and cover cancellation, stale evidence and ownership tests.
-- [ ] Implement direct service continuity across confirmed remote peer loss without weakening protected proxy behavior. Cover retry, exhaustion, authority loss and cleanup.
-- [ ] Validate uninterrupted direct payload and protected route denial on real synthetic peer outage and after return. Verify no routing leak and unchanged firewall authority.
-- [ ] Obtain independent QA and architecture and quality review before merge.
+- [x] Reproduce loss of previously granted explicit direct service during a remote outage and cover cancellation, stale evidence and ownership tests.
+- [x] Implement direct service continuity across confirmed remote peer loss without weakening protected proxy behavior. Cover retry, exhaustion, authority loss and cleanup.
+- [x] Validate uninterrupted direct payload and protected route denial on real synthetic peer outage and after return. Verify no routing leak and unchanged firewall authority.
+- [x] Obtain independent QA and architecture and quality review before merge.
