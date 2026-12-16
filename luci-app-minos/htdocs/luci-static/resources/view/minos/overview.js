@@ -10,6 +10,7 @@ const access = rpc.declare({
 });
 const status = rpc.declare({ object: 'minos', method: 'status', reject: true });
 const events = rpc.declare({ object: 'minos', method: 'events', reject: true });
+const resolver = rpc.declare({ object:'minos', method:'resolver', reject:true });
 const site = rpc.declare({ object: 'minos', method: 'site', reject: true });
 const jobs = rpc.declare({ object:'minos', method:'jobs', params:['payload'], reject:true });
 const catalog = rpc.declare({ object:'minos', method:'catalog', params:['payload'], reject:true });
@@ -59,7 +60,7 @@ async function request(method, ...args) {
 	try {
 		// Health checks briefly occupy the controller. Retry only explicit
 		// busy replies on reads, within the original freshness window.
-		const delays = [catalog,status,jobs,site].includes(method) ? [100, 250, 500] : [];
+		const delays = [catalog,status,jobs,site,resolver].includes(method) ? [100, 250, 500] : [];
 		const end = Date.now() + 5000;
 		for (let i = 0; ; i++) {
 			const remaining = end - Date.now();
@@ -134,6 +135,32 @@ function sitePanel() {
 		if (d.dynamic) parts.push('динамическая настройка');
 		return line(parts.join(' · '));
 	}
+	return observation(node,message,list,site,(r,clear)=>{
+		const d = r.docker;
+		if (!['unsupported','observed','unavailable'].includes(r.state) || !Array.isArray(r.blockers) ||
+			r.blockers.length>issues.size || new Set(r.blockers).size!==r.blockers.length || r.blockers.some(key=>!issues.has(key)) ||
+			!acceleration.has(r.offload) || !count(d.bridges,1024) ||
+			!count(d.selectors,65536) || !count(d.matched,d.selectors) ||
+			(r.state==='unsupported' && !r.blockers.length) ||
+			(r.state==='observed' && (r.blockers.length || r.offload!=='clear' ||
+				r.lan.kind==='unknown' || r.wan.kind==='unknown')))
+			throw 'malformed';
+		const reason = key=>key==='offload' && r.offload!=='enabled' ?
+			'Сверьте ускорение потоков с настройками межсетевого экрана. Minos не подтвердил его состояние.' : issues.get(key);
+		if (r.state==='unavailable') {
+			clear('Нет актуальных данных. Повторим автоматически.');
+			list.replaceChildren(...r.blockers.map(key=>line(reason(key))));
+			return;
+		}
+		list.replaceChildren(link('LAN',r.lan),link('WAN',r.wan),
+			line('Docker · мостов '+d.bridges+' · совпало условий '+d.matched+' из '+d.selectors),
+			line('Ускорение потоков · '+acceleration.get(r.offload)),
+			...r.blockers.map(key=>line(reason(key))));
+		message.textContent = r.state==='observed' ? 'Наблюдение завершено. Готовность VPN проверяется отдельно.' : 'Есть препятствия для переключения.';
+	});
+}
+
+function observation(node,message,list,method,render) {
 	let epoch = 0, pending = false, revision;
 	function clear(text) {
 		list.replaceChildren();
@@ -144,32 +171,13 @@ function sitePanel() {
 		const token = epoch;
 		pending = true;
 		try {
-			const r = await request(site);
+			const r = await request(method);
 			if (token !== epoch) return;
 			if (r.revision !== revision) throw 'stale';
-			if (r.state === 'checking') return clear('Сверяем настройки с работающей сетью…');
-			const d = r.docker;
-			if (!['unsupported','observed','unavailable'].includes(r.state) || !Array.isArray(r.blockers) ||
-			r.blockers.length>issues.size || new Set(r.blockers).size!==r.blockers.length ||
-			r.blockers.some(key=>!issues.has(key)) ||
-				!acceleration.has(r.offload) || !count(d.bridges,1024) ||
-				!count(d.selectors,65536) || !count(d.matched,d.selectors) ||
-				(r.state==='unsupported' && !r.blockers.length) ||
-				(r.state==='observed' && (r.blockers.length || r.offload!=='clear' ||
-					r.lan.kind==='unknown' || r.wan.kind==='unknown')))
-				throw 'malformed';
-			const reason = key=>key==='offload' && r.offload!=='enabled' ?
-				'Сверьте ускорение потоков с настройками межсетевого экрана. Minos не подтвердил его состояние.' : issues.get(key);
-			if (r.state==='unavailable') {
-				clear('Нет актуальных данных. Повторим автоматически.');
-				list.replaceChildren(...r.blockers.map(key=>line(reason(key))));
-				return;
-			}
-			list.replaceChildren(link('LAN',r.lan),link('WAN',r.wan),
-				line('Docker · мостов '+d.bridges+' · совпало условий '+d.matched+' из '+d.selectors),
-				line('Ускорение потоков · '+acceleration.get(r.offload)),
-				...r.blockers.map(key=>line(reason(key))));
-			message.textContent = r.state==='observed' ? 'Наблюдение завершено. Готовность VPN проверяется отдельно.' : 'Есть препятствия для переключения.';
+
+			if (r.state === 'checking') return clear('Проверяем настройки…');
+			render(r,clear);
+
 		}
 		catch (_) { if (token===epoch) clear('Нет актуальных данных. Повторим автоматически.'); }
 		finally { if (token===epoch) pending = false; }
@@ -186,6 +194,60 @@ function sitePanel() {
 		if (!revision) return clear('Нет актуальных данных.');
 		refresh();
 	}};
+}
+
+function resolverPanel() {
+	const message = E('p',{role:'status'}), list = E('ul');
+	const node = E('details',{id:'minos-resolver'},[
+		E('summary',{},'Как работает DNS'),
+		E('p',{},'Здесь сравниваются настройки Minos и серверы dnsmasq. Совпадение не подтверждает шифрование каждого запроса.'),
+		message,list
+	]);
+	const intent = new Map([['system','системный'],['local','локальный'],['tunnel','через туннель'],['doh','DNS через HTTPS']]);
+	const path = new Map([['unknown','нет данных'],['system','системные серверы'],['local','локальные серверы'],['mixed','смешанный режим']]);
+	const proxy = new Map([['unknown','нет данных'],['absent','не установлен'],['stopped','остановлен'],['running','работает']]);
+	const reasons = new Map([
+		['none',''],['pending','Есть несохранённые изменения. Сохраните или отмените их в LuCI.'],
+		['inventory','Не удалось получить состояние DNS.'],['stale','Настройки изменились. Ждём обновления.'],
+		['ownership','Нужно проверить, какая служба управляет DNS.'],['endpoint','Не удалось сверить адреса серверов DNS.'],
+		['unsupported','Minos не распознал схему DNS.']
+	]);
+	const states = new Map([
+		['aligned','Назначения совпадают.'],['mismatch','Назначения расходятся. Сверьте профиль DNS и настройки dnsmasq.'],
+		['unconfirmed','Не удалось подтвердить совпадение.']
+	]);
+	return observation(node,message,list,resolver,(r,clear)=>{
+		if (!reasons.has(r.reason) || !intent.has(r.intent)) throw 'malformed';
+		if (r.state==='unavailable') return clear(reasons.get(r.reason) || 'Нет актуальных данных.');
+		const count = (n,max)=>Number.isSafeInteger(n) && n>=0 && n<=max;
+		if (!states.has(r.state) || !proxy.has(r.proxy) || r.proxy==='unknown' || !path.has(r.path) ||
+			!count(r.servers,128) || !count(r.listeners,16) || !count(r.exceptions,4096) ||
+			!count(r.bootstrap,512) || !count(r.ecs,16) ||
+			(r.listeners>0)!==(r.proxy==='running') || (r.servers===0)!==(r.path==='unknown') ||
+			r.backup!==(r.automatic && r.proxy==='running') ||
+			(r.proxy==='running' && (r.ecs>r.listeners || r.bootstrap<r.listeners || r.bootstrap>32*r.listeners)) ||
+			(r.proxy==='stopped' && (!r.bootstrap || r.ecs>r.bootstrap)) ||
+			(r.proxy==='absent' && (r.bootstrap || r.ecs || r.automatic || r.force_dns)) ||
+			![r.no_resolv,r.automatic,r.backup,r.force_dns].every(b=>typeof b==='boolean')) throw 'malformed';
+		const aligned = r.intent==='system' && r.path==='system' ||
+			r.intent==='local' && r.path==='local' && r.no_resolv && r.servers===r.listeners;
+		if (r.state==='aligned' && (!aligned || r.reason!=='none' || r.automatic || r.backup || r.force_dns))
+			throw 'malformed';
+		const lines = [
+			'Профиль Minos · '+intent.get(r.intent),
+			'dnsmasq · '+path.get(r.path)+' · серверов '+r.servers,
+			r.no_resolv ? 'Серверы из resolv.conf отключены' : 'Серверы из resolv.conf разрешены',
+			'https-dns-proxy · '+proxy.get(r.proxy)+' · слушателей '+r.listeners,
+			'Прямые исключения · '+r.exceptions,
+			'Серверы начального разрешения имён · '+r.bootstrap,
+			'ECS · '+r.ecs+(r.ecs ? ' · в URL задан параметр подсети' : '')
+		];
+		if (r.automatic) lines.push('Для https-dns-proxy включено управление серверами dnsmasq');
+		if (r.backup) lines.push('Есть резервная копия настроек dnsmasq. При остановке прокси список серверов может измениться.');
+		if (r.force_dns) lines.push('В настройках https-dns-proxy включён перехват DNS');
+		list.replaceChildren(...lines.map(text=>E('li',{},document.createTextNode(text))));
+		message.textContent = [states.get(r.state),reasons.get(r.reason)].filter(Boolean).join(' ');
+	});
 }
 
 function scheduledFeeds() {
@@ -368,7 +430,7 @@ return view.extend({
 	render([tab, initial]) {
 		const log = journal();
 		const schedules = scheduledFeeds();
-		const network = sitePanel();
+		const network = sitePanel(), dns = resolverPanel();
 		const rowTab = tab && Array.from(window.crypto.getRandomValues(new Uint8Array(16)),
 			n => n.toString(16).padStart(2,'0')).join('');
 		const rows = accessPanel.create({
@@ -412,7 +474,7 @@ return view.extend({
 			submitting = true;
 			try {
 				rows.suspend();
-				schedules.update(null); network.update(null);
+				schedules.update(null); network.update(null); dns.update(null);
 				if (scope === rowTab)
 					panel.update(null,'pending');
 				return await request(submit,scope,JSON.stringify(body));
@@ -429,13 +491,13 @@ return view.extend({
 			if (data && remaining > 0) {
 				panel.update(data);
 				rows.update(data,expires);
-				schedules.update(data); network.update(data);
-				expiry = window.setTimeout(() => {panel.update(null); rows.update(null,0); schedules.update(null); network.update(null);}, remaining);
+				schedules.update(data); network.update(data); dns.update(data);
+				expiry = window.setTimeout(() => {panel.update(null); rows.update(null,0); schedules.update(null); network.update(null); dns.update(null);}, remaining);
 			}
 			else {
 				panel.update(null, error);
 				rows.update(null,0);
-				schedules.update(null); network.update(null);
+				schedules.update(null); network.update(null); dns.update(null);
 			}
 		}
 		async function refresh() {
@@ -456,6 +518,6 @@ return view.extend({
 		display(initial);
 		poll.add(log.refresh, 3);
 		poll.add(refresh, 3);
-		return [E('link', { rel: 'stylesheet', href: L.resource('minos/overview.css') }), panel.node, network.node, rows.node, schedules.node, log.node];
+		return [E('link', { rel: 'stylesheet', href: L.resource('minos/overview.css') }), panel.node, network.node, dns.node, rows.node, schedules.node, log.node];
 	}
 });
