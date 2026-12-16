@@ -1,0 +1,76 @@
+//! Short-lived observations only. Equality does not prove continuity across
+//! deletion and reuse, even with matching hardware address and ifindex.
+//! The caller owns event monitoring, policy validation and independent
+//! producer checks (including TCX, BPF links and legacy packet filters).
+mod linux;
+mod observe;
+pub use crate::rpdb::Error;
+pub use observe::observe;
+use std::{collections::BTreeMap, net::IpAddr};
+type Result<T> = std::result::Result<T, Error>;
+
+// No Debug or serialization of raw observations.
+#[derive(PartialEq, Eq, Default)]
+pub struct Inventory {
+    pub links: BTreeMap<u32, Link>,
+    pub addresses: Vec<Address>,
+    /// Includes all, default and every observed device.
+    pub controls: BTreeMap<String, Controls>,
+    pub ip_forward: bool,
+    pub fwmark_reflect4: bool,
+    pub fwmark_reflect6: bool,
+    pub qdiscs: Vec<Qdisc>,
+}
+
+#[derive(PartialEq, Eq)]
+pub struct Qdisc {
+    pub index: u32,
+    pub parent: u32,
+    pub handle: u32,
+    pub kind: String,
+}
+
+#[derive(PartialEq, Eq)]
+pub struct Link {
+    pub name: String,
+    pub hardware_type: u16,
+    pub kind: Option<String>,
+    pub flags: u32,
+    pub operstate: u8,
+    pub carrier: bool,
+    pub master: Option<u32>,
+    pub peer: Option<u32>,
+    pub peer_netns: Option<i32>,
+    pub vlan_filtering: Option<bool>,
+    pub vlan_id: Option<u16>,
+    pub qdisc: String,
+    hardware_address: Vec<u8>,
+}
+
+#[derive(PartialEq, Eq)]
+pub struct Address {
+    pub index: u32,
+    pub local: IpAddr,
+    pub peer: Option<IpAddr>,
+    pub prefix: u8,
+    pub scope: u8,
+    pub flags: u32,
+    pub dynamic: bool,
+    pub preferred: bool,
+    pub valid: bool,
+    pub protocol: Option<u8>,
+    // Compare kernel timestamps, not continuously decreasing lease counters.
+    created: u32,
+    updated: u32,
+}
+
+#[derive(PartialEq, Eq)]
+pub struct Controls {
+    pub forwarding4: bool,
+    pub forwarding6: bool,
+    pub route_localnet: bool,
+    pub accept_local: bool,
+    pub src_valid_mark: bool,
+    pub rp_filter: u8,
+    pub disable_ipv6: bool,
+}

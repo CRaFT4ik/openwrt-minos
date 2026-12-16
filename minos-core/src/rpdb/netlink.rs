@@ -1,5 +1,7 @@
 #[derive(Clone, Copy)]
-enum Dump {
+pub(crate) enum Dump {
+    Addresses(u8),
+    Qdiscs,
     Links,
     Rules(u8),
     Routes(u8),
@@ -11,20 +13,20 @@ use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::time::{Duration, Instant};
 use Error::{Invalid, Io, Limit};
 
-fn word(data: &[u8]) -> Result<u32> {
+pub(crate) fn word(data: &[u8]) -> Result<u32> {
     Ok(u32::from_ne_bytes(data.try_into().map_err(|_| Invalid)?))
 }
-fn byte(data: &[u8]) -> Result<u8> {
+pub(crate) fn byte(data: &[u8]) -> Result<u8> {
     match data {
         [b] => Ok(*b),
         _ => Err(Invalid),
     }
 }
-fn half(data: &[u8]) -> u16 {
+pub(crate) fn half(data: &[u8]) -> u16 {
     u16::from_ne_bytes([data[0], data[1]])
 }
 
-fn name(data: &[u8]) -> Result<String> {
+pub(crate) fn name(data: &[u8]) -> Result<String> {
     let raw = data.strip_suffix(&[0]).ok_or(Invalid)?;
     if raw.is_empty() || raw.len() >= libc::IFNAMSIZ || raw.contains(&0) {
         return Err(Invalid);
@@ -32,27 +34,44 @@ fn name(data: &[u8]) -> Result<String> {
     Ok(std::str::from_utf8(raw).map_err(|_| Invalid)?.to_owned())
 }
 
-fn attributes(mut data: &[u8], mut visit: impl FnMut(u16, &[u8]) -> Result<()>) -> Result<()> {
+pub(crate) fn attributes<'a>(
+    data: &'a [u8],
+    visit: impl FnMut(u16, &'a [u8]) -> Result<()>,
+) -> Result<()> {
+    padded_attributes(data, None, visit)
+}
+
+pub(crate) fn padded_attributes<'a>(
+    mut data: &'a [u8],
+    padding: Option<u16>,
+    mut visit: impl FnMut(u16, &'a [u8]) -> Result<()>,
+) -> Result<()> {
     let mut seen = BTreeSet::new();
+    let mut budget = 256usize;
     while !data.is_empty() {
         if data.len() < 4 {
             return Err(Invalid);
         }
         let len = half(data) as usize;
         let kind = half(&data[2..]);
-        if seen.len() >= 256 {
-            return Err(Limit);
+        budget = budget.checked_sub(1).ok_or(Limit)?;
+        let value = data.get(4..len).ok_or(Invalid)?;
+        if Some(kind) == padding {
+            if !value.is_empty() {
+                return Err(Invalid);
+            }
+        } else {
+            if !seen.insert(kind & 0x3fff) {
+                return Err(Invalid);
+            }
+            visit(kind, value)?;
         }
-        if !seen.insert(kind & 0x3fff) {
-            return Err(Invalid);
-        }
-        visit(kind, data.get(4..len).ok_or(Invalid)?)?;
         data = data.get(len.next_multiple_of(4)..).ok_or(Invalid)?;
     }
     Ok(())
 }
 
-fn prefix(data: &[u8], family: u8, len: u8) -> Result<(IpAddr, u8)> {
+pub(crate) fn prefix(data: &[u8], family: u8, len: u8) -> Result<(IpAddr, u8)> {
     let addr = match family {
         2 if len <= 32 => IpAddr::from(<[u8; 4]>::try_from(data).map_err(|_| Invalid)?),
         10 if len <= 128 => IpAddr::from(<[u8; 16]>::try_from(data).map_err(|_| Invalid)?),
@@ -160,6 +179,8 @@ impl Dump {
     fn response(self) -> u16 {
         match self {
             Self::Links => libc::RTM_NEWLINK,
+            Self::Addresses(_) => libc::RTM_NEWADDR,
+            Self::Qdiscs => libc::RTM_NEWQDISC,
             Self::Rules(_) => libc::RTM_NEWRULE,
             Self::Routes(_) => libc::RTM_NEWROUTE,
         }
@@ -169,6 +190,7 @@ impl Dump {
             return Err(Limit);
         }
         match self {
+            Self::Addresses(_) | Self::Qdiscs => return Err(Invalid),
             Self::Links => {
                 let mut dev = None;
                 attributes(data.get(16..).ok_or(Invalid)?, |k, v| {
@@ -200,13 +222,21 @@ impl Dump {
     }
 }
 
+pub(crate) trait Records {
+    fn push(&mut self, dump: Dump, data: &[u8]) -> Result<()>;
+}
+impl Records for Inventory {
+    fn push(&mut self, dump: Dump, data: &[u8]) -> Result<()> {
+        dump.record(data, self)
+    }
+}
 fn packet(
     mut data: &[u8],
     sender: u32,
     seq: u32,
     port: u32,
     dump: Dump,
-    out: &mut Inventory,
+    out: &mut impl Records,
 ) -> Result<bool> {
     if sender != 0 || data.is_empty() {
         return Err(Invalid);
@@ -232,20 +262,23 @@ fn packet(
         if kind != dump.response() {
             return Err(Invalid);
         }
-        dump.record(payload, out)?;
+        out.push(dump, payload)?;
     }
     Ok(false)
 }
 
 // Only GET requests are representable. No multicast subscriptions.
-fn request(dump: Dump, seq: u32) -> [u8; 20] {
+fn request(dump: Dump, seq: u32) -> Vec<u8> {
     let (kind, family) = match dump {
         Dump::Links => (libc::RTM_GETLINK, 0),
+        Dump::Addresses(f) => (libc::RTM_GETADDR, f),
+        Dump::Qdiscs => (libc::RTM_GETQDISC, 0),
         Dump::Rules(f) => (libc::RTM_GETRULE, f),
         Dump::Routes(f) => (libc::RTM_GETROUTE, f),
     };
-    let mut bytes = [0; 20];
-    bytes[..4].copy_from_slice(&20u32.to_ne_bytes());
+    let len: u32 = if matches!(dump, Dump::Qdiscs) { 36 } else { 20 };
+    let mut bytes = vec![0; len as usize];
+    bytes[..4].copy_from_slice(&len.to_ne_bytes());
     bytes[4..6].copy_from_slice(&kind.to_ne_bytes());
     bytes[6..8].copy_from_slice(&((libc::NLM_F_REQUEST | libc::NLM_F_DUMP) as u16).to_ne_bytes());
     bytes[8..12].copy_from_slice(&seq.to_ne_bytes());
@@ -253,8 +286,7 @@ fn request(dump: Dump, seq: u32) -> [u8; 20] {
     bytes
 }
 
-fn snapshot(deadline: Instant) -> Result<Inventory> {
-    let mut out = Inventory::default();
+pub(crate) fn collect(deadline: Instant, dumps: &[Dump], out: &mut impl Records) -> Result<()> {
     let mut buf = vec![0u8; 65536];
     let mut budget = 4usize << 20;
     let size = std::mem::size_of::<libc::sockaddr_nl>() as libc::socklen_t;
@@ -288,16 +320,7 @@ fn snapshot(deadline: Instant) -> Result<Inventory> {
         (fd, kernel, local.nl_pid)
     };
     let raw = fd.as_raw_fd();
-    for (i, dump) in [
-        Dump::Links,
-        Dump::Rules(2),
-        Dump::Rules(10),
-        Dump::Routes(2),
-        Dump::Routes(10),
-    ]
-    .into_iter()
-    .enumerate()
-    {
+    for (i, dump) in dumps.iter().copied().enumerate() {
         let seq = i as u32 + 1;
         let bytes = request(dump, seq);
         // SAFETY: immutable buffers of the indicated lengths remain live through sendto.
@@ -353,12 +376,27 @@ fn snapshot(deadline: Instant) -> Result<Inventory> {
                 seq,
                 port,
                 dump,
-                &mut out,
+                out,
             )? {
                 break;
             }
         }
     }
+    Ok(())
+}
+fn snapshot(deadline: Instant) -> Result<Inventory> {
+    let mut out = Inventory::default();
+    collect(
+        deadline,
+        &[
+            Dump::Links,
+            Dump::Rules(2),
+            Dump::Rules(10),
+            Dump::Routes(2),
+            Dump::Routes(10),
+        ],
+        &mut out,
+    )?;
     if out.links.values().collect::<BTreeSet<_>>().len() != out.links.len() {
         return Err(Invalid);
     }

@@ -2,7 +2,7 @@
 //! Even consecutive equal dumps cannot prove interface lifetime or atomicity.
 use std::{collections::BTreeMap, net::IpAddr};
 mod classify;
-mod netlink;
+pub(crate) mod netlink;
 pub use classify::{Evidence, Journal, Report};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
