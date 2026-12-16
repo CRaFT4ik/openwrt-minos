@@ -150,13 +150,13 @@ html[data-darkmode="true"] #minos-overview {
 	max-width: 76ch;
 }
 
-#minos-jobs {
+#minos-site, #minos-jobs {
 	max-width: 72rem;
 	margin: 1.5rem auto;
 	padding: 0 .75rem;
 	overflow-wrap: anywhere;
 }
-#minos-jobs summary {
+#minos-site summary, #minos-jobs summary {
 	cursor: pointer;
 	font-weight: 600;
 	padding: .8rem 0;

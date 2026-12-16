@@ -10,6 +10,7 @@ const access = rpc.declare({
 });
 const status = rpc.declare({ object: 'minos', method: 'status', reject: true });
 const events = rpc.declare({ object: 'minos', method: 'events', reject: true });
+const site = rpc.declare({ object: 'minos', method: 'site', reject: true });
 const jobs = rpc.declare({ object:'minos', method:'jobs', params:['payload'], reject:true });
 const catalog = rpc.declare({ object:'minos', method:'catalog', params:['payload'], reject:true });
 const review = rpc.declare({ object: 'minos', method: 'review', params: ['tab', 'payload'], reject: true });
@@ -58,7 +59,7 @@ async function request(method, ...args) {
 	try {
 		// Health checks briefly occupy the controller. Retry only explicit
 		// busy replies on reads, within the original freshness window.
-		const delays = method === catalog || method === status || method === jobs ? [100, 250, 500] : [];
+		const delays = [catalog,status,jobs,site].includes(method) ? [100, 250, 500] : [];
 		const end = Date.now() + 5000;
 		for (let i = 0; ; i++) {
 			const remaining = end - Date.now();
@@ -94,6 +95,84 @@ async function snapshot() {
 	catch (error) {
 		return { data: null, error };
 	}
+}
+
+function sitePanel() {
+	const issues = new Map([
+		['netifd','Проверьте состояние сетевых интерфейсов в разделе «Сеть».'],
+		['topology','Не удалось сверить устройства с данными ядра.'],
+		['lan','Проверьте привязку локальной сети к устройству.'],
+		['wan','Проверьте подключение к провайдеру.'],
+		['dynamic','Minos пока не может подтвердить маршрут при смене адреса.'],
+		['dsa','Не удалось подтвердить привязку портов коммутатора DSA.'],
+		['bridge','Проверьте состав портов моста.'],
+		['docker','Сверьте исключения Docker с подключёнными сетями контейнеров.'],
+		['offload','Отключите ускорение потоков в настройках межсетевого экрана перед переключением.'],
+		['controls','Параметры сетевого стека несовместимы с выбранной маршрутизацией.'],
+		['unassigned','Уточните правила доступа для сетей без назначения.'],
+		['overlap','Проверьте пересечения сетей и правил доступа.'],
+		['stale','Состояние сети изменилось. Дождитесь повторной проверки.']
+	]);
+	const kinds = new Map([['bridge','мост'],['ethernet','Ethernet'],['dsa','DSA'],['other','другое устройство'],['unknown','нет данных']]);
+	const acceleration = new Map([['clear','выключено'],['enabled','включено'],['unknown','нет данных']]);
+	const message = E('p',{role:'status'}), list = E('ul');
+	const node = E('details',{id:'minos-site'},[
+		E('summary',{},'Проверка сети перед переключением'),
+		E('p',{},'После замены роутера или изменения сетей Docker сверьте подключения и исключения. Проверка не меняет маршруты.'),
+		message,list
+	]);
+	const count = n=>Number.isSafeInteger(n) && n>=0 && n<=65535;
+	const line = text=>E('li',{},document.createTextNode(text));
+	function link(name,d) {
+		if (!kinds.has(d.kind) || !count(d.ports) || [d.ipv4,d.ipv6,d.dynamic].some(b=>typeof b!=='boolean'))
+			throw 'malformed';
+		const parts = [name,kinds.get(d.kind)];
+		if (d.ports) parts.push('портов '+d.ports);
+		if (d.ipv4) parts.push('IPv4');
+		if (d.ipv6) parts.push('IPv6');
+		if (d.dynamic) parts.push('динамическая настройка');
+		return line(parts.join(' · '));
+	}
+	let epoch = 0, pending = false, revision;
+	function clear(text) {
+		list.replaceChildren();
+		message.textContent = text;
+	}
+	async function refresh() {
+		if (pending || !node.open || !revision || document.hidden) return;
+		const token = epoch;
+		pending = true;
+		try {
+			const r = await request(site);
+			if (token !== epoch) return;
+			if (r.revision !== revision) throw 'stale';
+			if (r.state === 'checking') return clear('Сверяем настройки с работающей сетью…');
+			const d = r.docker;
+			if (!['unsupported','observed'].includes(r.state) || !Array.isArray(r.blockers) ||
+				r.blockers.length>issues.size || r.blockers.some(key=>!issues.has(key)) ||
+				!acceleration.has(r.offload) || ![d.bridges,d.selectors,d.matched].every(count) ||
+				d.matched>d.selectors || (r.state==='observed' && r.blockers.length)) throw 'malformed';
+			list.replaceChildren(link('LAN',r.lan),link('WAN',r.wan),
+				line('Docker · мостов '+d.bridges+' · совпало условий '+d.matched+' из '+d.selectors),
+				line('Ускорение потоков · '+acceleration.get(r.offload)),
+				...r.blockers.map(key=>line(issues.get(key))));
+			message.textContent = r.state==='observed' ? 'Наблюдение завершено. Готовность VPN проверяется отдельно.' : 'Есть препятствия для переключения.';
+		}
+		catch (_) { if (token===epoch) clear('Нет актуальных данных. Повторим автоматически.'); }
+		finally { if (token===epoch) pending = false; }
+	}
+	function reset() {
+		epoch++;
+		pending = false;
+		clear('');
+	}
+	node.addEventListener('toggle',()=>{reset();refresh();});
+	return {node,update(data) {
+		if (revision !== data?.revision) reset();
+		revision = data?.revision;
+		if (!revision) return clear('Нет актуальных данных.');
+		refresh();
+	}};
 }
 
 function scheduledFeeds() {
@@ -276,6 +355,7 @@ return view.extend({
 	render([tab, initial]) {
 		const log = journal();
 		const schedules = scheduledFeeds();
+		const network = sitePanel();
 		const rowTab = tab && Array.from(window.crypto.getRandomValues(new Uint8Array(16)),
 			n => n.toString(16).padStart(2,'0')).join('');
 		const rows = accessPanel.create({
@@ -319,7 +399,7 @@ return view.extend({
 			submitting = true;
 			try {
 				rows.suspend();
-				schedules.update(null);
+				schedules.update(null); network.update(null);
 				if (scope === rowTab)
 					panel.update(null,'pending');
 				return await request(submit,scope,JSON.stringify(body));
@@ -336,13 +416,13 @@ return view.extend({
 			if (data && remaining > 0) {
 				panel.update(data);
 				rows.update(data,expires);
-				schedules.update(data);
-				expiry = window.setTimeout(() => {panel.update(null); rows.update(null,0); schedules.update(null);}, remaining);
+				schedules.update(data); network.update(data);
+				expiry = window.setTimeout(() => {panel.update(null); rows.update(null,0); schedules.update(null); network.update(null);}, remaining);
 			}
 			else {
 				panel.update(null, error);
 				rows.update(null,0);
-				schedules.update(null);
+				schedules.update(null); network.update(null);
 			}
 		}
 		async function refresh() {
@@ -363,6 +443,6 @@ return view.extend({
 		display(initial);
 		poll.add(log.refresh, 3);
 		poll.add(refresh, 3);
-		return [E('link', { rel: 'stylesheet', href: L.resource('minos/overview.css') }), panel.node, rows.node, schedules.node, log.node];
+		return [E('link', { rel: 'stylesheet', href: L.resource('minos/overview.css') }), panel.node, network.node, rows.node, schedules.node, log.node];
 	}
 });

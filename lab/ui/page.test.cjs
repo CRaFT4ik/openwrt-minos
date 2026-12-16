@@ -65,6 +65,7 @@ async function open(t, { width = 1100, missing = '', mode = '', secure = false }
 			calls.push({object,method,params,args});
 			if (method === 'events') return window.eventReply();
 			if (method === 'jobs') return window.jobsReply(JSON.parse(args[0]));
+			if (method === 'site') return window.siteReply();
 			if (window.accessReply && ['catalog','review','submit','cancel'].includes(method))
 				return accessReply(method,JSON.parse(args.at(-1)));
 			if (object === 'session' && method === 'access') {
@@ -141,6 +142,59 @@ async function accessPanel(t, options) {
 	});
 	return [p,p.locator('#minos-access')];
 }
+
+async function sitePanel(t) {
+	const p = await open(t,{width:320});
+	await p.evaluate(()=>{
+		window.report = {revision:snapshot.revision,state:'unsupported',
+			lan:{kind:'bridge',ipv4:true,ipv6:true,dynamic:false,ports:3},
+			wan:{kind:'ethernet',ipv4:true,ipv6:false,dynamic:true,ports:0},
+			docker:{bridges:3,selectors:2,matched:1},offload:'enabled',blockers:['docker','offload']};
+		window.siteReply = ()=>({result:report});
+	});
+	return [p,p.locator('#minos-site')];
+}
+
+test('site preflight explains conflicts on demand without granting activation',async t=>{
+	const [p,section]=await sitePanel(t);
+	await poll(p);
+	assert.equal(await p.evaluate(()=>calls.filter(c=>c.method==='site').length),0);
+	await section.locator('summary').click({timeout:1500});
+	await section.getByText(/Отключите ускорение/).waitFor({timeout:1500});
+	assert.match(await section.innerText(),/1 из 2/);
+	assert.ok(await section.evaluate(s=>s.scrollWidth<=s.clientWidth+1));
+	await p.evaluate(()=>Object.assign(report,{state:'checking',blockers:[]}));
+	await poll(p);
+	assert.doesNotMatch(await section.innerText(),/1 из 2|IPv4|Отключите/);
+	await p.evaluate(()=>Object.assign(report,{state:'observed',offload:'clear',docker:{bridges:3,matched:2,selectors:2}}));
+	await poll(p);
+	assert.match(await section.innerText(),/Наблюдение завершено/);
+	assert.equal(await section.locator('button').count(),0);
+});
+
+test('site preflight rejects stale and untrusted reports',async t=>{
+	const [p,section]=await sitePanel(t);
+	await section.locator('summary').click({timeout:1500});
+	await section.getByText(/Отключите ускорение/).waitFor({timeout:1500});
+	for(const patch of [{revision:'99'},{blockers:['private-url']},{docker:{bridges:0,selectors:1,matched:4}}]){
+		await p.evaluate(patch=>window.siteReply=()=>({result:{...report,...patch}}),patch);
+		await poll(p);
+		assert.match(await section.innerText(),/Нет актуальных данных/);
+		assert.doesNotMatch(await section.innerText(),/private-url|Отключите|IPv4/);
+	}
+});
+
+test('site preflight ignores a pending result after closing the panel',async t=>{
+	const [p,section]=await sitePanel(t);
+	await p.evaluate(()=>{window.siteReply=()=>new Promise(resolve=>{window.siteDone=resolve;});});
+	await section.locator('summary').click();
+	await p.waitForFunction(()=>window.siteDone!=null);
+	await section.locator('summary').click();
+	await p.waitForTimeout(70);
+	await p.evaluate(()=>siteDone({result:report}));
+	await poll(p);
+	assert.equal(await section.locator('li').count(),0);
+});
 
 async function jobsPanel(t) {
 	const p = await open(t,{width:320});
