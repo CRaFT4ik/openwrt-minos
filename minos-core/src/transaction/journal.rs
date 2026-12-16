@@ -197,7 +197,7 @@ pub(super) struct Log {
     high: u32,
     poisoned: bool,
     floor: u32,
-    armed: bool,
+    allocation_boot: [u8; 16],
     live_candidate: bool,
     live_incumbent: bool,
 }
@@ -227,7 +227,7 @@ impl Log {
         let id = identity()?;
         let allocation = durable.load::<Allocation>()?;
         let previous = runtime.load::<Record>()?;
-        let armed = allocation.as_ref().is_some_and(|a| a.boot == id.boot);
+        let allocation_boot = allocation.as_ref().map_or([0; 16], |a| a.boot);
         let high = match allocation {
             None => {
                 require(factory && previous.is_none())?;
@@ -239,6 +239,12 @@ impl Log {
             }
             Some(a) => {
                 require(a.high <= i32::MAX as u32 && a.high % BLOCK == 0)?;
+                // The initial zero watermark is publication one. Every
+                // subsequent allocator publication burns exactly one block.
+                require(
+                    durable.sequence == 1 + u64::from(a.high / BLOCK)
+                        && (a.high == 0) == (a.boot == [0; 16]),
+                )?;
                 if a.boot == id.boot {
                     require(previous.is_some())?;
                 }
@@ -248,6 +254,14 @@ impl Log {
         let record = match previous {
             Some(r) => {
                 require(r.identity == id)?;
+                // Before the first reservation in a new boot only the
+                // initial empty runtime publication can have survived.
+                require(allocation_boot == id.boot || runtime.sequence == 1)?;
+                if runtime.sequence == 1 {
+                    require(
+                        serde_json::to_vec(&r.state)? == serde_json::to_vec(&State::default())?,
+                    )?;
+                }
                 r.state.validate(high)?;
                 r
             }
@@ -268,7 +282,7 @@ impl Log {
             high,
             poisoned: false,
             floor: high,
-            armed,
+            allocation_boot,
             live_candidate: false,
             live_incumbent: false,
         })
@@ -280,7 +294,7 @@ impl Log {
     /// Keep a single Pool for this controller lifetime. Burn another block
     /// on exhaustion or collision. Never reconstruct from observed IDs.
     pub(super) fn burn(&mut self) -> Result<Pool> {
-        self.check()?;
+        self.verify_snapshots()?;
         let high = self.high.checked_add(BLOCK).ok_or_else(invalid)?;
         let pool = Pool::new(self.high + 1, high).map_err(|_| invalid())?;
         self.poisoned = true;
@@ -289,7 +303,7 @@ impl Log {
             boot: self.record.identity.boot,
         })?;
         self.high = high;
-        self.armed = true;
+        self.allocation_boot = self.boot();
         self.poisoned = false;
         Ok(pool)
     }
@@ -301,11 +315,14 @@ fn cut() {
 }
 impl Log {
     fn verify_writer(&self) -> Result<()> {
+        require(self.allocation_boot == self.boot())?;
+        self.verify_snapshots()
+    }
+    fn verify_snapshots(&self) -> Result<()> {
         self.check()?;
-        require(self.armed)?;
         self.durable.verify(&Allocation {
             high: self.high,
-            boot: self.boot(),
+            boot: self.allocation_boot,
         })?;
         self.runtime.verify(&self.record)
     }

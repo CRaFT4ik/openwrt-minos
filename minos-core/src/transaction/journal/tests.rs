@@ -455,3 +455,73 @@ fn live_writer_cannot_erase_missing_or_stale_witness() {
     drop(log);
     fs::remove_dir_all(path).unwrap();
 }
+
+#[test]
+fn recovery_never_burns_past_a_lost_snapshot() {
+    for name in ["group-high-v1.witness", "network-v1"] {
+        let path = lab(name);
+        let mut log = Log::open(Writer::lab(&path), true).unwrap();
+        log.burn().unwrap();
+        drop(log);
+        let mut log = Log::open(Writer::lab(&path), false).unwrap();
+        let allocation = fs::read(log.durable.path("")).unwrap();
+        fs::remove_file(path.join(name)).unwrap();
+        assert!(log.burn().is_err());
+        assert_eq!(fs::read(log.durable.path("")).unwrap(), allocation);
+        drop(log);
+        fs::remove_dir_all(path).unwrap();
+    }
+}
+
+#[test]
+fn fresh_boot_keeps_the_high_watermark_and_requires_consistent_allocator() {
+    let path = lab("allocation");
+    let mut log = Log::open(Writer::lab(&path), true).unwrap();
+    let mut previous = log.boot();
+    previous[0] ^= 1;
+    // Simulate the last reservation in an earlier boot. The volatile journal
+    // is absent after reboot, but the next block still starts above that one.
+    log.durable
+        .save(&Allocation {
+            high: BLOCK,
+            boot: previous,
+        })
+        .unwrap();
+    fs::remove_file(log.runtime.path("")).unwrap();
+    fs::remove_file(log.runtime.path(".witness")).unwrap();
+    drop(log);
+    let mut log = Log::open(Writer::lab(&path), false).unwrap();
+    log.burn().unwrap();
+    assert_eq!(log.high, 2 * BLOCK);
+    assert_eq!(log.floor, BLOCK);
+    log.durable
+        .save(&Allocation {
+            high: BLOCK,
+            boot: previous,
+        })
+        .unwrap();
+    drop(log);
+    assert!(Log::open(Writer::lab(&path), false).is_err());
+    fs::remove_dir_all(path).unwrap();
+}
+
+#[test]
+fn previous_boot_allocator_cannot_explain_current_effects() {
+    let path = lab("allocation-identity");
+    let mut log = Log::open(Writer::lab(&path), true).unwrap();
+    log.burn().unwrap();
+    begin(&mut log);
+    let mut previous = log.boot();
+    previous[0] ^= 1;
+    // A previous boot's allocator can coexist with a freshly initialized
+    // empty record before the first reservation, never with current effects.
+    log.durable
+        .save(&Allocation {
+            high: 2 * BLOCK,
+            boot: previous,
+        })
+        .unwrap();
+    drop(log);
+    assert!(Log::open(Writer::lab(&path), false).is_err());
+    fs::remove_dir_all(path).unwrap();
+}

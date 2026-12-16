@@ -9,6 +9,9 @@ use std::sync::{
 use std::time::{Duration, Instant};
 
 impl Environment for Lab {
+    fn custody(&self, _: &State, _: &Document) -> Result<()> {
+        require(self.restart.as_deref() != Some("lost-custody"))
+    }
     fn plan(&self, doc: &Document) -> Result<Plan> {
         Ok(Plan {
             epoch: 1,
@@ -22,7 +25,8 @@ impl Environment for Lab {
     ) -> Result<[Option<service::Route>; 2]> {
         // Reject after a real, otherwise successful kernel change.
         require(doc.client_vpn)?;
-        if !self.guest && !doc.kill_switch && !self.delayed.replace(true) {
+        if !self.guest && self.restart.is_none() && !doc.kill_switch && !self.delayed.replace(true)
+        {
             std::thread::sleep(Duration::from_millis(3100));
         }
         if doc.router_vpn {
@@ -258,6 +262,14 @@ fn engine_deadline_is_explicit_and_bounded() {
         service::Unavailable.activation_budget().duration(),
         Duration::from_secs(30)
     );
+    let init = include_str!("../../../../openwrt/etc/init.d/minos");
+    let grace = init
+        .lines()
+        .find_map(|line| line.trim().strip_prefix("procd_set_param term_timeout "))
+        .unwrap()
+        .parse::<u64>()
+        .unwrap();
+    assert!(Duration::from_secs(grace) > service::ActivationBudget::ENGINE.duration());
     assert_eq!(
         service::ActivationBudget::ENGINE.duration(),
         Duration::from_secs(75)

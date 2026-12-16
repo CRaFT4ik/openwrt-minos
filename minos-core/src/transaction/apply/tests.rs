@@ -46,7 +46,17 @@ fn switching() {
     client::run()
 }
 
+#[path = "recovery.rs"]
+mod restart;
+
+#[test]
+#[ignore = "disconnected OpenWrt guest or lab/test_transaction.py only"]
+fn recovery() {
+    restart::run()
+}
+
 struct Lab {
+    restart: Option<String>,
     outage: std::sync::Arc<std::sync::atomic::AtomicBool>,
     delayed: std::cell::Cell<bool>,
     pids: std::sync::Arc<[std::sync::atomic::AtomicU32; 2]>,
@@ -64,6 +74,7 @@ struct Lab {
 }
 fn isolated(guest: bool) -> Lab {
     Lab {
+        restart: None,
         outage: Default::default(),
         delayed: Default::default(),
         pids: Default::default(),
@@ -82,6 +93,19 @@ fn isolated(guest: bool) -> Lab {
 }
 impl Safety for Lab {
     fn rescue(&self, state: &State) -> Result<()> {
+        if (self.restart.as_deref() == Some("factory-prepare")
+            || (self.restart.as_deref() == Some("rearm-prepare")
+                && state.candidate.as_ref().is_some_and(|g| g.revision == 2)))
+            && matches!(state.pending, Some((Candidate, Effect::Install)))
+            && state.incumbent.is_some()
+        {
+            restart::cut("prepare");
+        }
+        if self.restart.as_deref() == Some("reconcile-cut")
+            && matches!(state.pending, Some((_, Effect::Route { add: false, .. })))
+        {
+            restart::cut("reconcile");
+        }
         if self.fail_route
             && matches!(
                 state.pending,
@@ -165,7 +189,7 @@ impl Safety for Lab {
         Ok(intent(evidence.inventory(), roles))
     }
     fn lifetime(&self, _: &Generation) -> Result<()> {
-        Ok(())
+        require(self.restart.as_deref() != Some("lost-lifetime"))
     }
     fn synced(&self) -> bool {
         true

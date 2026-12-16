@@ -451,6 +451,15 @@ impl Machine {
     }
 
     fn retire(&mut self, s: &impl Safety) -> Result<()> {
+        self.retire_checked(s, |_| Ok(()))
+    }
+
+    fn retire_checked(
+        &mut self,
+        s: &impl Safety,
+        check: impl Fn(&State) -> Result<()>,
+    ) -> Result<()> {
+        check(self.log.state())?;
         self.live = None;
         self.log.change(Change::Degrade)?;
         self.stop(s)?;
@@ -462,15 +471,41 @@ impl Machine {
             .chain(&self.log.state().candidate)
             .fold(0, |m, g| m | g.policy.mask());
         self.reconcile_pending()?;
-        self.retire_table(s, mask)?;
-        self.retire_routes(s, mask)?;
-        self.retire_groups(s, mask)?;
+        self.inspect_survivors()?;
+        check(self.log.state())?;
+        self.retire_table(s, mask, &check)?;
+        self.retire_routes(s, mask, &check)?;
+        self.retire_groups(s, mask, &check)?;
         verified(firewall::observe_mask(mask, None))?;
         verified(
             verified(rpdb::Journal::cold(&Default::default()))?
                 .inspect(&verified(rpdb::observe())?),
         )?;
         s.rescue(self.log.state())
+    }
+    // Detect conflicting route and group claims before removing even
+    // an authenticated old table. Actual writes still repeat their exact
+    // checks under independent exclusion immediately before mutation.
+    fn inspect_survivors(&self) -> Result<()> {
+        let state = self.log.state();
+        if state.incumbent.is_none() && state.candidate.is_none() {
+            return Ok(());
+        }
+        let inventory = verified(topology::observe())?;
+        for g in state.incumbent.iter().chain(&state.candidate) {
+            for (&index, &group) in &g.groups {
+                observed_group(&inventory, g, index, group)?;
+            }
+        }
+        let (g, indices) = [Incumbent, Candidate]
+            .into_iter()
+            .find_map(|t| Some((state.get(t).ok()?, state.projection(t).ok()?)))
+            .ok_or_else(invalid)?;
+        verified(
+            verified(rpdb::Journal::partial(&g.policy, &g.links, &indices))?
+                .inspect(&verified(rpdb::observe())?),
+        )?;
+        Ok(())
     }
     fn reconcile_pending(&mut self) -> Result<()> {
         // Resolve interrupted non-table writes from exact observations only.
@@ -503,7 +538,12 @@ impl Machine {
         }
         Ok(())
     }
-    fn retire_table(&mut self, s: &impl Safety, mask: u32) -> Result<()> {
+    fn retire_table(
+        &mut self,
+        s: &impl Safety,
+        mask: u32,
+        check: &impl Fn(&State) -> Result<()>,
+    ) -> Result<()> {
         if matches!(firewall::observe_mask(mask, None), Ok(transit::Nft::Absent)) {
             self.log.change(Change::TableAbsent)?;
         } else {
@@ -522,13 +562,19 @@ impl Machine {
             const DELETE: &str = "delete table inet minos\n";
             verified(nft.check(DELETE))?;
             verify_table(&self.log, s, t, mask)?;
+            check(self.log.state())?;
             verified(nft.commit(DELETE))?;
             verified(firewall::observe_mask(mask, None))?;
             self.log.change(Change::Observed(Outcome::Applied))?;
         }
         Ok(())
     }
-    fn retire_routes(&mut self, s: &impl Safety, mask: u32) -> Result<()> {
+    fn retire_routes(
+        &mut self,
+        s: &impl Safety,
+        mask: u32,
+        check: &impl Fn(&State) -> Result<()>,
+    ) -> Result<()> {
         let targets = [Incumbent, Candidate];
         let mut e = verified(verified(Watch::subscribe())?.acquire())?;
         // A toggle's guarded plan spans both owners. Relinquish verified
@@ -576,13 +622,19 @@ impl Machine {
                     s.rescue(self.log.state())?;
                     s.lifetime(self.log.state().get(t)?)?;
                     verified(groups::consumers(mask, None))?;
+                    check(self.log.state())?;
                     self.route(&mut e, view, projected, false)?;
                 }
             }
         }
         Ok(())
     }
-    fn retire_groups(&mut self, s: &impl Safety, mask: u32) -> Result<()> {
+    fn retire_groups(
+        &mut self,
+        s: &impl Safety,
+        mask: u32,
+        check: &impl Fn(&State) -> Result<()>,
+    ) -> Result<()> {
         for t in [Incumbent, Candidate] {
             let Ok(g) = self.log.state().get(t) else {
                 continue;
@@ -603,6 +655,7 @@ impl Machine {
                     s.rescue(self.log.state())?;
                     s.lifetime(g)?;
                     verified(groups::consumers(mask, None))?;
+                    check(self.log.state())?;
                     verified(self.log.writer.clear_group(index, &g.links[&index], group))?;
                 }
                 require(!group_present(g, index, group)?)?;
@@ -641,10 +694,18 @@ fn lookup(g: &Generation, cmd: &[String]) -> Option<usize> {
         .position(|(f, e)| e.command(f) == cmd)
 }
 fn group_present(g: &Generation, index: u32, group: u32) -> Result<bool> {
+    observed_group(&verified(topology::observe())?, g, index, group)
+}
+fn observed_group(
+    inventory: &topology::Inventory,
+    g: &Generation,
+    index: u32,
+    group: u32,
+) -> Result<bool> {
     // Only namespace-wide absence releases a claim. A rename, move or
     // duplicate makes the assignment ambiguous, even after a pending add.
     let mut present = false;
-    for (id, link) in verified(topology::observe())?.links {
+    for (&id, link) in &inventory.links {
         if link.group == group {
             require(id == index && g.links.get(&index) == Some(&link.name))?;
             present = true;

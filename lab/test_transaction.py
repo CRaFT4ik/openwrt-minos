@@ -1,5 +1,6 @@
 import fcntl
 import os
+import signal
 from pathlib import Path
 import subprocess
 import select
@@ -165,6 +166,78 @@ class Transaction(unittest.TestCase):
             finally:
                 if driver.poll() is None:
                     driver.kill()
+
+    def test_recovery(self):
+        for phase in ["prepare", "before", "after", "release"]:
+            with self.subTest(phase=phase):
+                self.crash(phase)
+
+    def crash(self, phase):
+        from lab import test_topology
+        with tempfile.TemporaryDirectory() as name, self.subTest(stage=phase):
+            setup = test_topology.KernelTopology()
+            setup.setUp()
+            try:
+                setup.setup_policy()
+                if phase == "release":
+                    # This variant crosses the default bridge forward-delay
+                    # interval with four independent controller lifetimes.
+                    time.sleep(17)
+
+                def run(mode, marker, killed=False):
+                    command = ["ip", "netns", "exec", setup.net.names["router"], "env",
+                               "MINOS_TRANSACTION_LAB=isolated", f"MINOS_RECOVERY_PATH={name}",
+                               f"MINOS_RECOVERY={mode}", os.environ["MINOS_TRANSACTION_LAB"],
+                               "--ignored", "--exact", "transaction::apply::tests::recovery", "--nocapture"]
+                    p = subprocess.run(command, timeout=100, capture_output=True, text=True)
+                    self.assertEqual(p.returncode, -signal.SIGKILL if killed else 0, p.stderr)
+                    self.assertIn(marker, p.stderr.splitlines())
+                    if not killed:
+                        self.assertIn("1 passed", p.stdout)
+
+                def table():
+                    return setup.net.run("router", ["nft", "-a", "list", "table", "inet", "minos"]).stdout
+
+                run("factory-" + phase, "cut-" + phase, True)
+                previous = table()
+                for refusal in ["lost-custody", "lost-lifetime"]:
+                    run(refusal, "recovery-denied")
+                    self.assertEqual(table(), previous)
+                if phase == "prepare":
+                    setup.command("ip -4 rule add priority 14 lookup main")
+                    run("recover-denied", "recovery-denied")
+                    self.assertIn("14:", setup.net.run("router", ["ip", "-4", "rule"]).stdout)
+                    self.assertEqual(table(), previous)
+                    setup.command("ip -4 rule del priority 14 lookup main")
+                if phase == "after":
+                    group = setup.net.run("router", ["cat", "/sys/class/net/wan/netdev_group"]).stdout.strip()
+                    self.assertGreater(int(group), 0)
+                    setup.command(f"ip link set lan group {group}")
+                    run("recover-denied", "recovery-denied")
+                    self.assertEqual(table(), previous)
+                    self.assertEqual(group, setup.net.run("router", ["cat", "/sys/class/net/lan/netdev_group"]).stdout.strip())
+                    setup.command("ip link set lan group 0")
+                if phase == "before":
+                    setup.command("nft add chain inet minos unexpected")
+                    altered = table()
+                    run("recover-denied", "recovery-denied")
+                    self.assertEqual(table(), altered)
+                    setup.command("nft delete chain inet minos unexpected")
+                run("reconcile-cut", "cut-reconcile", True)
+                with self.assertRaises(subprocess.CalledProcessError):
+                    table()
+                selected = "on" if phase in ["prepare", "before"] else "off"
+                run("recover-" + selected, "fresh-" + selected)
+                self.assertNotEqual(table(), previous)
+                if phase == "after":
+                    incumbent = table()
+                    run("store-conflict", "recovery-denied")
+                    self.assertEqual(table(), incumbent)
+                if phase == "release":
+                    run("rearm-prepare", "cut-prepare", True)
+                    run("recover-off", "fresh-off")
+            finally:
+                setup.doCleanups()
 
     def run_stage(self, flags):
         from lab import test_topology

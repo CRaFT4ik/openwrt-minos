@@ -165,7 +165,7 @@ fn init_only_registers_fixed_instance_after_explicit_commissioning() {
             .unwrap();
         assert!(out.status.success() && out.stderr.is_empty());
         let expected = if mode == "1" {
-            "open controller\nparam command /usr/sbin/minosd\nparam respawn 3600 5 5\nparam term_timeout 10\nclose\n"
+            "open controller\nparam command /usr/sbin/minosd\nparam respawn 3600 5 5\nparam term_timeout 90\nclose\n"
         } else {
             ""
         };

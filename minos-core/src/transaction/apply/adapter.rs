@@ -21,6 +21,12 @@ pub(super) struct Plan {
 /// Keep the plan stable during a transition. A guard-only plan can only
 /// authorize the guarded/fallback dataplane, never assert engine success.
 pub(super) trait Environment: Safety + Send + 'static {
+    /// Independently attest continuous custody of surviving claims and
+    /// reserved namespaces through the interruption. Byte-identical objects
+    /// installed by another owner, or a gap in exclusion, must fail closed.
+    /// On a new boot prove a clean isolated startup. Never infer this from
+    /// a journal, matching PID, group number or a saved firewall receipt.
+    fn custody(&self, state: &State, selected: &Document) -> Result<()>;
     fn plan(&self, doc: &Document) -> Result<Plan>;
     /// Check actual route health and required service bindings against the
     /// exact document and the supervisor's live pair. Unknown facts are None.
@@ -48,17 +54,55 @@ pub(super) struct Adapter<S> {
     pending: Option<Pending>,
 }
 impl<S: Environment> Adapter<S> {
+    /// Open the Store first (discarding any pending trial) and the existing
+    /// journal without factory permission. Burn a fresh allocation before
+    /// touching kernel state. One deadline includes retirement and reapply.
+    pub(super) fn recover(store: &Store, log: Log, safety: S) -> Result<Self> {
+        let authority = verified(Authority::with_budget(store, ActivationBudget::ENGINE))?;
+        let doc = verified(store.load())?;
+        let next = verified(store.refresh_next(&doc))?;
+        let plan = safety.plan(&doc)?;
+        require(plan.epoch != 0)?;
+        let check = |state: &State| {
+            verified(authority.check())?;
+            safety.rescue(state)?;
+            safety.custody(state, &doc)?;
+            for g in state.incumbent.iter().chain(&state.candidate) {
+                // A discarded trial can exceed the confirmed revision, but
+                // cannot exceed the durable high watermark.
+                require(next.is_none_or(|n| g.revision < n))?;
+                // This controller always replaces a disarmed incumbent
+                // under guard before it advances durable confirmation.
+                require(g.policy.kill_switch || store.confirmed_disarm(g.revision))?;
+                safety.lifetime(g)?;
+            }
+            require(safety.plan(&doc)? == plan)?;
+            verified(authority.check())
+        };
+        check(log.state())?;
+        safety.quiesce()?;
+        check(log.state())?;
+        let mut machine = Machine::new(log)?;
+        machine.retire_checked(&safety, check)?;
+        check(machine.log.state())?;
+        Self::activate(authority, machine, safety)
+    }
+
     /// A recovered incumbent needs independent fenced retirement first.
     /// No journal record by itself grants readiness after process death.
     pub(super) fn start(store: &Store, machine: Machine, safety: S) -> Result<Self> {
+        let authority = verified(Authority::with_budget(store, ActivationBudget::ENGINE))?;
+        Self::activate(authority, machine, safety)
+    }
+    fn activate(authority: Authority<'_>, machine: Machine, safety: S) -> Result<Self> {
         let mut a = Self {
             machine,
             safety,
             active: None,
             pending: None,
         };
-        let authority = verified(Authority::with_budget(store, a.activation_budget()))?;
-        let doc = verified(store.load())?;
+        verified(authority.check())?;
+        let doc = verified(authority.store().load())?;
         let binding = a.bind(&doc)?;
         a.machine.execute(
             &a.safety,
