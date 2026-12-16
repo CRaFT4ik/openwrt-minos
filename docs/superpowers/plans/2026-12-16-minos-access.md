@@ -16,5 +16,5 @@
 
 **Files:** minos-core/src/draft*, minos-core/src/service*, minos-cli/src/rpc.rs, openwrt/usr/share/rpcd/acl.d/minos.json, luci-app-minos, lab/ui, service tests and docs/luci.md.
 
-- [ ] Verify paged reads, ordered insert/update/delete/move, collisions, stale revisions, secret preservation, no cross-tab confirmation, warnings and approval for bypass or network exposure. Exercise CLI RPC, Chromium, and real disposable guest.
-- [ ] Implement service and browser editors for ACL and local proxy servers. Preview and confirm via controller. Show consequences of direct exceptions and distinguish firewall4 controls. Run targeted tests, QA and architecture review.
+- [x] Verify paged reads, ordered insert/update/delete/move, collisions, stale revisions, secret preservation, no cross-tab confirmation, warnings and approval for bypass or network exposure. Exercise CLI RPC, Chromium, and real disposable guest.
+- [x] Implement service and browser editors for ACL and local proxy servers. Preview and confirm via controller. Show consequences of direct exceptions and distinguish firewall4 controls. Run targeted tests, QA and architecture review.
