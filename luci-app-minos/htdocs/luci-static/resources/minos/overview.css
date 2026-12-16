@@ -1,0 +1,127 @@
+#minos-overview {
+	--minos-accent: #18629f;
+	--minos-danger: #ad361a;
+	--minos-rule: color-mix(in srgb, currentColor 18%, transparent);
+	max-width: 72rem;
+	margin: 1rem auto;
+	line-height: 1.5;
+	padding: 0 .75rem;
+	overflow-wrap: anywhere;
+}
+
+html[data-darkmode="true"] #minos-overview {
+	--minos-accent: #86caff;
+	--minos-danger: #ffab8b;
+}
+
+#minos-overview h2::before {
+	content: "";
+	display: inline-block;
+	width: .85em;
+	height: .78em;
+	margin-right: .38em;
+	background: linear-gradient(90deg, currentColor 24%, transparent 24% 38%, currentColor 38% 62%, transparent 62% 76%, currentColor 76%);
+	color: var(--minos-accent);
+	transform: skew(-14deg);
+}
+
+#minos-overview .minos-head,
+#minos-overview .minos-actions {
+	display: flex;
+	align-items: center;
+	flex-wrap: wrap;
+	gap: .5rem;
+	justify-content: space-between;
+	padding: .8rem 0;
+}
+
+#minos-overview .minos-head {
+	border-bottom: 2px solid var(--minos-accent);
+	color: var(--minos-accent);
+}
+
+#minos-overview h3 { margin: 0; }
+
+#minos-overview .minos-row {
+	display: grid;
+	grid-template-columns: minmax(12rem, 1fr) 2fr minmax(15rem, 1.2fr);
+	align-items: center;
+	gap: 1.3rem;
+	padding: 1.2rem 0;
+	border-bottom: 1px solid var(--minos-rule);
+}
+
+#minos-overview label {
+	display: flex;
+	align-items: center;
+	gap: .65rem;
+	font-weight: 600;
+	font-size: 1.12em;
+	min-height: 2.5rem;
+	cursor: pointer;
+}
+
+#minos-overview input {
+	flex: none;
+	width: 1.15rem;
+	height: 1.15rem;
+	margin: 0;
+	accent-color: var(--minos-accent);
+}
+
+#minos-overview :focus-visible {
+	outline: 2px solid var(--minos-accent);
+	outline-offset: 3px;
+}
+
+#minos-overview .minos-fact { text-align: right; }
+#minos-overview strong { display: block; color: var(--minos-accent); }
+#minos-overview .minos-error { color: var(--minos-danger); font-weight: bold; }
+#minos-overview p { margin: 1rem 0; }
+#minos-overview [hidden] { display: none; }
+
+#minos-overview [role="alert"]:not(:empty),
+#minos-overview .minos-risk:not(:empty) {
+	margin: .75rem 0;
+	padding: .75rem 1rem;
+	border-left: .25rem solid var(--minos-danger);
+	background: var(--background-color-low);
+	font-weight: 600;
+}
+
+#minos-overview .minos-actions { justify-content: flex-end; }
+#minos-overview button { min-height: 2.4rem; }
+
+@media (max-width: 820px) {
+	#minos-overview .minos-row {
+		grid-template-columns: 1fr;
+		gap: .25rem;
+		padding: .5rem 0 1rem;
+	}
+	#minos-overview .minos-row > div,
+	#minos-overview .minos-fact { margin-left: 1.8rem; text-align: left; }
+	#minos-overview button { min-height: 44px; }
+}
+
+@media (max-width: 440px) {
+	#minos-overview button { width: 100%; }
+}
+
+#minos-overview input[type="checkbox"] {
+	--fg-color: var(--minos-accent);
+	--bd-color: currentColor;
+	--disabled-opacity: 1;
+	transform: scale(1.15);
+	width: 14px;
+	height: 14px;
+	margin-left: 2px;
+	opacity: 1;
+}
+
+#minos-overview button:disabled {
+	background: var(--background-color-low);
+	border-color: var(--minos-rule);
+	color: inherit;
+	opacity: .8;
+	text-shadow: none;
+}

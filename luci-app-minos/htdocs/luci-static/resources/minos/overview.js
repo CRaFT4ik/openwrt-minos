@@ -1,0 +1,261 @@
+'use strict';
+'require baseclass';
+
+const fields = {
+	client_vpn: ['VPN для клиентов', 'Трафик устройств в локальной сети и выбранных мостов Docker.'],
+	router_vpn: ['VPN для роутера', 'Новые исходящие соединения роутера. Ответы на SSH с WAN идут напрямую.'],
+	kill_switch: ['Kill Switch', 'Блокирует прямой выход защищённых клиентов, даже если VPN остановлен.']
+};
+const keys = Object.keys(fields);
+const protection = { active: 'Защита действует', off: 'Защита отключена', error: 'Защита не установлена' };
+const routing = { vpn: 'Через VPN', direct: 'Напрямую', blocked: 'Заблокировано', error: 'Ошибка VPN' };
+const errors = {
+	malformed: 'Ошибка проверки данных.',
+	expired_edit: 'Срок проверки истёк. Проверьте изменения снова.',
+	no_changes: 'Нет изменений для проверки.',
+	disarm_required: 'Нужно подтвердить отключение Kill Switch.',
+	unavailable: 'Сервис недоступен. Повторите попытку.'
+};
+
+function lookup(map, key, fallback) {
+	return typeof key === 'string' && Object.prototype.hasOwnProperty.call(map, key) ? map[key] : fallback;
+}
+
+function validRevision(revision) {
+	return typeof revision === 'string' && /^(0|[1-9][0-9]{0,19})$/.test(revision) &&
+		(revision.length < 20 || revision <= '18446744073709551615');
+}
+
+function verified(reply, revision, patch) {
+	const warnings = reply?.warnings;
+	return reply?.version === 1 && reply.base_revision === revision &&
+		typeof reply.edit_id === 'string' && /^[a-f0-9]{32}$/.test(reply.edit_id) &&
+		Array.isArray(warnings) && (patch.kill_switch === false
+			? warnings.length === 1 && warnings[0] === 'disarm_kill_switch'
+			: warnings.length === 0) &&
+		reply.changes && Object.keys(reply.changes).length === Object.keys(patch).length &&
+		Object.keys(patch).every(k => reply.changes[k] === patch[k]);
+}
+
+function show(node, text) {
+	if (node.textContent !== text)
+		node.textContent = text;
+}
+
+return baseclass.extend({
+	create({ canEdit, review, prepare, cancel } = {}) {
+		const editable = canEdit === true && [review, prepare, cancel].every(fn => typeof fn === 'function');
+		let latest, base, selected, editId, busy;
+		let targetRevision;
+		let generation = 0;
+		let online = false, conflict = false, message = '';
+		const inputs = {}, facts = {}, changes = {};
+		const rows = keys.map(k => {
+			const [title, description] = fields[k];
+			const id = 'minos-' + k;
+			inputs[k] = E('input', { id, type: 'checkbox', 'aria-describedby': id + '-help ' + id + '-change' });
+			facts[k] = E('span', { class: 'minos-fact', role: 'status' });
+			changes[k] = E('strong', { id: id + '-change' });
+			return E('div', { class: 'minos-row' }, [
+				E('label', { for: id }, [inputs[k], title]),
+				E('div', { id: id + '-help' }, [description, changes[k]]),
+				facts[k]
+			]);
+		});
+		const state = E('span', { role: 'status' });
+		const alert = E('div', { role: 'alert' });
+		const danger = E('div', { class: 'minos-risk', role: 'status' });
+		const ack = E('input', { type: 'checkbox', id: 'minos-disarm' });
+		const consent = E('label', { for: 'minos-disarm' }, [ack, 'Понимаю риск прямого выхода без VPN']);
+		const reset = E('button', { type: 'button', class: 'cbi-button cbi-button-neutral' }, ['Отменить']);
+		const action = E('button', { type: 'button', class: 'cbi-button cbi-button-action important' });
+		const node = E('section', { id: 'minos-overview', 'aria-label': 'Minos' }, [
+			E('h2', {}, ['Minos']),
+			E('div', { class: 'minos-head' }, [E('h3', {}, ['Маршрутизация']), state]),
+			...rows,
+			E('p', {}, ['Kill Switch не распространяется на роутер, исключения ACL и локальные прокси с прямым выходом.']),
+			danger, alert, consent,
+			E('div', { class: 'minos-actions' }, [reset, action])
+		]);
+
+		function patch() {
+			const result = {};
+			if (base)
+				for (const k of keys)
+					if (selected[k] !== base.policy[k])
+						result[k] = selected[k];
+			return result;
+		}
+
+		function render() {
+			const delta = patch();
+			const dirty = Object.keys(delta).length > 0;
+			const disarm = delta.kill_switch === false;
+			const waiting = conflict && base.revision === latest.revision;
+			const locked = !editable || !base || !!busy || !!targetRevision || conflict;
+			for (const k of keys) {
+				inputs[k].disabled = locked || !!editId;
+				inputs[k].indeterminate = !base;
+				inputs[k].checked = selected?.[k] === true;
+				show(changes[k], k in delta ? (delta[k] ? 'Включить' : 'Выключить') : '');
+			}
+			show(state, !editable ? 'Только чтение' : busy ? 'Запрос…' :
+				targetRevision ? 'Ожидаем обновления' : editId ? 'Проверьте изменения' :
+				dirty ? 'Черновик' : base ? 'Сохранённые настройки' : '');
+			show(danger, disarm ? 'После отключения Kill Switch при сбое VPN клиенты смогут выйти в интернет напрямую.' : '');
+			show(alert, [
+				waiting ? 'Конфликт версий. Ожидаем новые настройки.' : conflict && 'Конфликт версий. Отмените черновик и проверьте актуальные настройки.',
+				!online && 'Данные недоступны. Ожидаем обновления.',
+				message
+			].filter(Boolean).join(' '));
+			consent.hidden = !editId || !disarm;
+			reset.hidden = action.hidden = !editable;
+			reset.disabled = !!targetRevision || waiting || !!busy || (!dirty && !conflict);
+			action.disabled = locked || !online || !dirty || (!!editId && disarm && !ack.checked);
+			show(action, editId ? 'Подтвердить' : 'Проверить изменения');
+		}
+
+		function invalidate() {
+			generation++;
+			editId = null;
+			ack.checked = false;
+		}
+
+		function restore() {
+			base = latest;
+			selected = { ...base.policy };
+			invalidate();
+			message = '';
+			conflict = false;
+		}
+
+		// The status poll may arrive before the host confirms the transaction.
+		function reconcile() {
+			if (targetRevision) {
+				if (targetRevision === true || BigInt(latest.revision) < BigInt(targetRevision))
+					return;
+				if (targetRevision === latest.revision && keys.every(k => latest.policy[k] === selected[k]))
+					restore();
+				else
+					conflict = true;
+				targetRevision = null;
+			}
+			else if (!conflict && !Object.keys(patch()).length)
+				restore();
+			else if (latest.revision !== base.revision || keys.some(k => latest.policy[k] !== base.policy[k]))
+				conflict = true;
+		}
+
+		function update(data) {
+			const available = !!data && validRevision(data.revision) &&
+				keys.every(k => typeof data.policy?.[k] === 'boolean');
+			if (available && latest && BigInt(data.revision) < BigInt(latest.revision))
+				return;
+			online = available;
+			if (online) {
+				latest = { revision: data.revision, policy: Object.fromEntries(keys.map(k => [k, data.policy[k]])) };
+				reconcile();
+			}
+			if (!online || conflict)
+				invalidate();
+			for (const k of keys) {
+				const value = online ? data.runtime?.[k] : null;
+				const label = lookup(k === 'kill_switch' ? protection : routing, value, 'Нет данных');
+				facts[k].classList.toggle('minos-error', value === 'error');
+				show(facts[k], 'Сейчас · ' + label);
+			}
+			render();
+		}
+
+		for (const k of keys)
+			inputs[k].addEventListener('change', () => {
+				if (!inputs[k].disabled) {
+					selected[k] = inputs[k].checked;
+					message = '';
+					render();
+				}
+			});
+		ack.addEventListener('change', render);
+
+		async function run(operation) {
+			busy = true;
+			message = '';
+			render();
+			try {
+				await operation();
+			}
+			catch (error) {
+				invalidate();
+				if (error === 'conflict')
+					conflict = true;
+				else
+					message = lookup(errors, error, errors.unavailable);
+			}
+			finally {
+				busy = false;
+				render();
+				if (editId)
+					(consent.hidden ? action : ack).focus();
+				else if (!action.disabled)
+					action.focus();
+				else if (!reset.disabled)
+					reset.focus();
+				else if (!inputs.client_vpn.disabled)
+					inputs.client_vpn.focus();
+			}
+		}
+
+		reset.addEventListener('click', () => {
+			if (!editable || reset.disabled)
+				return;
+			invalidate();
+			run(async () => {
+				await cancel();
+				restore();
+			});
+		});
+		action.addEventListener('click', () => editable && !action.disabled && run(async () => {
+			const header = { version: 1, base_revision: base.revision };
+			const delta = patch();
+			if (editId) {
+				const request = { ...header, edit_id: editId };
+				if (delta.kill_switch === false) {
+					if (!ack.checked)
+						throw 'disarm_required';
+					request.acknowledge_disarm = true;
+				}
+				invalidate();
+				targetRevision = true;
+				try {
+					const result = await prepare(request);
+					if (!result || !validRevision(result.revision) ||
+						BigInt(result.revision) <= BigInt(base.revision))
+						throw 'malformed';
+					targetRevision = result.revision;
+				}
+				catch (error) {
+					targetRevision = null;
+					throw error;
+				}
+				finally {
+					reconcile();
+				}
+			}
+			else {
+				const token = generation;
+				const reply = await review({ ...header, patch: { ...delta } });
+				if (token !== generation)
+					return;
+				if (!verified(reply, base.revision, delta))
+					throw 'malformed';
+				if (online && !conflict) {
+					ack.checked = false;
+					editId = reply.edit_id;
+				}
+			}
+		}));
+
+		render();
+		return { node, update };
+	}
+});
