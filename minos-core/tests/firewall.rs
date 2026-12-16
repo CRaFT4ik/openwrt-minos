@@ -26,7 +26,8 @@ impl Controller for Capture {
 // Numeric WSL echo of the default policy.
 fn fixture() -> Value {
     json!({"nftables": [
-        {"create":{"table":{"family":"inet","name":"minos","handle":1}}},
+        {"create":{"table":{"family":"inet","name":"minos","handle":1,
+            "comment":"minos-38c0367db3c7b01f002ba2d020b6bb817c96b26a1550f57bf802444cdde8f32f"}}},
         {"add":{"chain":{"family":"inet","table":"minos","name":"pre","handle":1,"type":"filter","hook":"prerouting","prio":-150,"policy":"accept"}}},
         {"add":{"rule":{"family":"inet","table":"minos","chain":"pre","handle":2,"expr":[
             {"match":{"op":"!=","left":{"meta":{"key":"iifname"}},"right":"lo"}},
@@ -68,6 +69,23 @@ fn reopen_requires_exact_installation() {
         &c.1
     )
     .is_err());
+    let mut missing = fixture();
+    missing["nftables"][0]["create"]["table"]
+        .as_object_mut()
+        .unwrap()
+        .remove("comment");
+    assert!(Receipt::install(&plan, SCOPE, &mut capture(missing)).is_err());
+    for bad in [
+        json!("minos-INVALID"),
+        json!(format!("minos-{}", "a".repeat(64))),
+        json!(false),
+    ] {
+        let mut stale = fixture();
+        stale["nftables"][0]["create"]["table"]["comment"] = bad;
+        let mut pair = capture(stale);
+        assert!(verify(SCOPE, &pair.1).is_err());
+        assert!(Receipt::install(&plan, SCOPE, &mut pair).is_err());
+    }
     let mut stale = fixture();
     stale["nftables"][0]["create"]["table"]["handle"] = json!(7);
     c.1 = capture(stale).1;
@@ -107,7 +125,7 @@ fn even_agreeing_snapshots_require_guard_semantics_and_unique_handles() {
     assert!(Receipt::install(&p, SCOPE, &mut c).is_err());
 }
 
-struct Lab;
+struct Lab(Vec<u8>);
 fn nft(args: &[&str], input: &str) -> Result<Vec<u8>, Error> {
     use std::{
         io::Write,
@@ -134,7 +152,8 @@ impl Controller for Lab {
         nft(&["-cnj", "-f", "-"], b).map(drop)
     }
     fn commit(&mut self, b: &str) -> Result<Vec<u8>, Error> {
-        nft(&["-nje", "-f", "-"], b)
+        self.0 = nft(&["-nje", "-f", "-"], b)?;
+        Ok(self.0.clone())
     }
     fn readback(&mut self) -> Result<Vec<u8>, Error> {
         nft(&["-nj", "list", "table", "inet", "minos"], "")
@@ -148,6 +167,7 @@ fn kernel_receipt() {
         std::env::var("MINOS_FIREWALL_LAB").as_deref(),
         Ok("isolated")
     );
+    let mut lab = Lab(vec![]);
     let mut i = Inventory::default();
     let mut old: Option<([u8; 32], Scope)> = None;
     for generation in 1..=5 {
@@ -155,7 +175,7 @@ fn kernel_receipt() {
             generation,
             ..SCOPE
         };
-        let p: Policy = serde_json::from_value(json!({
+        let mut p: Policy = serde_json::from_value(json!({
             "kill_switch":generation!=3,
             "internal":[{"dev":"lan","network":"192.0.2.0","prefix":24},{"dev":"lan","network":"2001:db8::","prefix":64},
                  {"dev":"lan","network":"192.0.3.1","prefix":32},{"dev":"lan","network":"2001:db8:1::1","prefix":128}],
@@ -171,6 +191,9 @@ fn kernel_receipt() {
         let capture =
             serde_json::from_value(json!({"ingress":["lan"],"mode":mode,"block_853":true}))
                 .unwrap();
+        if generation == 1 {
+            p.bypass.push("guest".into());
+        }
         let plan = if generation == 1 {
             transit::compile(&p, &i)
         } else if generation >= 4 {
@@ -191,8 +214,32 @@ fn kernel_receipt() {
             transit::compile_with_acl(&p, &i, Some(&capture), &acl)
         }
         .unwrap();
-        let r = Receipt::install(&plan, scope, &mut Lab).unwrap();
-        let list = Lab.readback().unwrap();
+        let r = Receipt::install(&plan, scope, &mut lab).unwrap();
+        let list = lab.readback().unwrap();
+        if generation == 1 {
+            let mut replay = Capture(lab.0.clone(), list.clone());
+            assert!(Receipt::install(
+                &plan,
+                Scope {
+                    generation: 2,
+                    ..scope
+                },
+                &mut replay
+            )
+            .is_err());
+            assert!(Receipt::install(
+                &plan,
+                Scope {
+                    boot: [9; 16],
+                    ..scope
+                },
+                &mut replay
+            )
+            .is_err());
+            p.bypass[0] = "other".into();
+            let changed = transit::compile(&p, &i).unwrap();
+            assert!(Receipt::install(&changed, scope, &mut replay).is_err());
+        }
         i.nft = Receipt::reopen(&r.bytes(), scope, &list).unwrap();
         assert_eq!(matches!(i.nft, Nft::OwnedGuarded), p.kill_switch);
         if let Some((saved, previous)) = old {
@@ -222,7 +269,7 @@ fn kernel_receipt() {
     }
     let (saved, scope) = old.unwrap();
     nft(&["-f", "-"], "add table inet minos { flags dormant; }\n").unwrap();
-    assert!(Receipt::reopen(&saved, scope, &Lab.readback().unwrap()).is_err());
+    assert!(Receipt::reopen(&saved, scope, &lab.readback().unwrap()).is_err());
     nft(&["delete", "table", "inet", "minos"], "").unwrap();
 }
 

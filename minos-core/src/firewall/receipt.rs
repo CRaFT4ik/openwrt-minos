@@ -69,8 +69,24 @@ impl Receipt {
         {
             return Err(Invalid);
         }
-        controller.check(b)?;
-        let echo = Snapshot::parse(&controller.commit(b)?, true)?;
+        // Bind both kernel outputs to these compiler bytes and this scope.
+        // This public marker detects stale captures. It cannot authenticate
+        // a dishonest writer, so exclusive control remains essential.
+        let mut hash = Sha256::new();
+        hash.update(b"minos/transaction/v1");
+        hash.update(scope.boot);
+        hash.update(scope.generation.to_be_bytes());
+        hash.update(plan.seal.batch);
+        let marker = format!("minos-{:x}", hash.finalize());
+        let tagged = b.replacen(
+            "create table inet minos\n",
+            &format!("create table inet minos {{ comment \"{marker}\"; }}\n"),
+            1,
+        );
+        require(tagged != *b && tagged.len() <= 1024 * 1024)?;
+        controller.check(&tagged)?;
+        let echo = Snapshot::parse(&controller.commit(&tagged)?, true)?;
+        require(echo.comment == marker)?;
         echo.check(plan)?;
         let receipt = Self(echo.digest(scope));
         drop(echo);
@@ -101,6 +117,7 @@ impl Receipt {
 #[derive(Serialize)]
 struct Snapshot {
     table: u64,
+    comment: String,
     chains: BTreeMap<String, Chain>,
 }
 #[derive(Serialize)]
@@ -153,6 +170,7 @@ impl Snapshot {
         let mut chains = BTreeMap::new();
         let mut ids = BTreeSet::new();
         let mut table = 0;
+        let mut comment = String::new();
         for entry in entries {
             let object = if echo {
                 let (action, body) = single(&entry)?;
@@ -167,9 +185,15 @@ impl Snapshot {
             if table == 0 {
                 require(
                     kind == "table"
-                        && fields(v, &["family", "name", "handle"])
+                        && fields(v, &["family", "name", "handle", "comment"])
                         && v["name"] == "minos",
                 )?;
+                let tag = v["comment"].as_str().ok_or(Invalid)?;
+                let hex = tag.strip_prefix("minos-").ok_or(Invalid)?;
+                require(
+                    hex.len() == 64 && hex.bytes().all(|b| matches!(b,b'0'..=b'9'|b'a'..=b'f')),
+                )?;
+                comment = tag.to_owned();
                 table = id;
                 continue;
             }
@@ -213,7 +237,11 @@ impl Snapshot {
             }
         }
         require(table > 0 && !chains.is_empty())?;
-        Ok(Self { table, chains })
+        Ok(Self {
+            table,
+            comment,
+            chains,
+        })
     }
 
     fn check(&self, plan: &Plan) -> Result<()> {
