@@ -23,19 +23,19 @@
 
 **Files:** minos-core/src/{lib,download}.rs, minos-core/src/download/{origin,request}.rs, minos-core/tests/download.rs, Cargo.lock and manifests if needed.
 
-- [ ] TDD adversarial URL, IP, route and header cases, exact redirect and compatibility fixtures. Include mixed address answers and private local scope.
-- [ ] Implement bounded typed requests, source binding, redirect and address checks with private data handling. No network effect. Verify and commit.
+- [x] TDD adversarial URL, IP, route and header cases, exact redirect and compatibility fixtures. Include mixed address answers and private local scope.
+- [x] Implement bounded typed requests, source binding, redirect and address checks with private data handling. No network effect. Verify and commit.
 
 ### Task 2. Bounded HTTPS exchange
 
 **Files:** minos-core/src/download/{http,tls}.rs, minos-core/src/download.rs, minos-core/tests/download.rs, lab/test_download.py, Cargo.lock and manifests.
 
-- [ ] TDD real TLS response fragmentation, body limits, transport errors, timeouts, unauthorised trust and redirect chains. Require positive controls with valid synthetic CA, length and chunked responses. Confirm no secrets in output.
-- [ ] Implement bounded authenticated exchange and complete response gate, secure default trust, no automatic alternate endpoints. Verify and commit.
+- [x] TDD real TLS response fragmentation, body limits, transport errors, timeouts, unauthorised trust and redirect chains. Require positive controls with valid synthetic CA, length and chunked responses. Confirm no secrets in output.
+- [x] Implement bounded authenticated exchange and complete response gate, secure default trust, no automatic alternate endpoints. Verify and commit.
 
 ### Task 3. Pinned transport and subscription handoff
 
 **Files:** minos-core/src/download/{route,subscription}.rs, minos-core/src/download.rs, minos-core/tests/download.rs, lab/test_download.py and related refresh tests.
 
-- [ ] TDD direct socket mark, numeric SOCKS target, real synthetic TLS and DNS simulations, selected-route failure and stale jobs. Ensure check-only never mutates storage and malformed or truncated data cannot replace a profile.
-- [ ] Wire pinned direct and controlled SOCKS transports to subscription preview and staging under one budget. Verify IPv4, IPv6, ARM and commit. Clarify in README that node identity ignores label changes but keyword filtering always evaluates current labels. Request whole-branch review.
+- [x] TDD direct socket mark, numeric SOCKS target, real synthetic TLS and DNS simulations, selected-route failure and stale jobs. Ensure check-only never mutates storage and malformed or truncated data cannot replace a profile.
+- [x] Wire pinned direct and controlled SOCKS transports to subscription preview and staging under one budget. Verify IPv4, IPv6, ARM and commit. Clarify in README that node identity ignores label changes but keyword filtering always evaluates current labels. Request whole-branch review.
