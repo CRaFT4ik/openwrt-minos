@@ -128,11 +128,17 @@ pub(super) fn run() {
     let mut lab = isolated(guest);
     lab.handoff_path(dir.parent().unwrap());
     lab.restart = Some(mode.clone());
+    let started = Instant::now();
     let result = if factory {
         Adapter::start(&store, Machine::new(log).unwrap(), lab)
     } else {
         Adapter::recover(&store, log, lab)
     };
+    eprintln!(
+        "handoff finished ok {} elapsed-ms {}",
+        result.is_ok(),
+        started.elapsed().as_millis()
+    );
     if matches!(
         mode.as_str(),
         "factory-stale"

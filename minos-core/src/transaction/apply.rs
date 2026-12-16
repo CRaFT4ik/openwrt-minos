@@ -28,7 +28,25 @@ use Target::{Candidate, Incumbent};
 fn invalid() -> Error {
     ErrorKind::InvalidData.into()
 }
+#[cfg(test)]
+fn trace(stage: &'static str, authority: Authority<'_>) {
+    if std::env::var_os("MINOS_RECOVERY").is_some() {
+        let ms = authority.remaining().map_or(0, |t| t.as_millis());
+        eprintln!("handoff {stage} remaining-ms {ms}");
+    }
+}
+#[cfg_attr(test, track_caller)]
 fn verified<T, E>(v: std::result::Result<T, E>) -> Result<T> {
+    #[cfg(test)]
+    if v.is_err() && std::env::var_os("MINOS_RECOVERY").is_some() {
+        let caller = std::panic::Location::caller();
+        let file = caller
+            .file()
+            .rsplit(['/', '\\'])
+            .next()
+            .unwrap_or("unknown");
+        eprintln!("handoff check failed {file} line {}", caller.line());
+    }
     v.map_err(|_| invalid())
 }
 
@@ -191,6 +209,8 @@ impl Machine {
         if !doc.kill_switch && state.incumbent.is_none() {
             let mut baseline = doc.clone();
             baseline.kill_switch = true;
+            #[cfg(test)]
+            trace("baseline", request.authority);
             self.stage(
                 s,
                 Transition {
@@ -200,6 +220,8 @@ impl Machine {
                 Stage::Guard,
             )?;
         }
+        #[cfg(test)]
+        trace("selected", request.authority);
         if launch {
             let settings = s.settings(doc)?;
             self.stage(s, request, Stage::Prepare(settings.clone()))?;

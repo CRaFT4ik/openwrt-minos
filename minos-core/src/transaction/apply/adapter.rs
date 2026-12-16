@@ -101,7 +101,11 @@ impl<S: Environment> Adapter<S> {
         safety.quiesce()?;
         check(log.state())?;
         let mut machine = Machine::new(log)?;
+        #[cfg(test)]
+        trace("retiring", authority);
         machine.retire_checked(&safety, check)?;
+        #[cfg(test)]
+        trace("retired", authority);
         check(machine.log.state())?;
         Self::activate(authority, machine, safety)
     }
@@ -123,6 +127,8 @@ impl<S: Environment> Adapter<S> {
         verified(authority.check())?;
         let doc = verified(authority.store().load())?;
         let binding = a.bind(&doc)?;
+        #[cfg(test)]
+        trace("activating", authority);
         a.machine.execute(
             &a.safety,
             Transition {
@@ -267,6 +273,8 @@ impl<S: Environment> Adapter<S> {
     }
     fn publish(&mut self, doc: &Document, ticket: Ticket, authority: Authority<'_>) -> Result<()> {
         require(self.active.is_none() && self.pending.is_none())?;
+        #[cfg(test)]
+        trace("publish", authority);
         let mut sample = self.verify(doc, ticket)?;
         self.rescue()?;
         self.current(doc, ticket)?;
@@ -276,6 +284,15 @@ impl<S: Environment> Adapter<S> {
                 #[cfg(test)]
                 disarmed: !doc.kill_switch,
                 probe: &mut |final_inventory| {
+                    #[cfg(test)]
+                    trace(
+                        if final_inventory {
+                            "revalidate"
+                        } else {
+                            "release"
+                        },
+                        authority,
+                    );
                     if final_inventory {
                         sample = self.verify(doc, ticket)?;
                     }
@@ -289,6 +306,10 @@ impl<S: Environment> Adapter<S> {
                     self.safety.custody(self.machine.log.state(), &selected)?;
                     self.machine.check_engines(&self.safety)?;
                     self.current(doc, ticket)?;
+                    #[cfg(test)]
+                    if !sample.timely() {
+                        eprintln!("handoff stale measurement");
+                    }
                     require(
                         sample.timely()
                             && verified(authority.remaining())? > std::time::Duration::from_secs(3),
