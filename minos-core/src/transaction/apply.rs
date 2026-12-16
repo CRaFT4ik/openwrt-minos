@@ -1,0 +1,637 @@
+//! Private controller entry. Rescue is external and must survive the writer.
+//! No operation here releases it, including successful retirement.
+use super::{
+    journal::{require, Log},
+    recover::*,
+    run::Nft,
+};
+use crate::{
+    dispatch,
+    firewall::{self, Controller, Receipt, RetirementController, Scope},
+    model::Document,
+    rpdb,
+    store::Store,
+    topology::{
+        self, groups,
+        policy::{self, Intent, Role},
+        Evidence, Watch,
+    },
+    transit,
+    xray::runtime::Supervisor,
+};
+use std::io::{Error, ErrorKind, Result};
+use Target::{Candidate, Incumbent};
+
+fn invalid() -> Error {
+    ErrorKind::InvalidData.into()
+}
+fn verified<T, E>(v: std::result::Result<T, E>) -> Result<T> {
+    v.map_err(|_| invalid())
+}
+
+/// Trusted, continuously held controller lease. Rescue must independently
+/// deny forwarding (both families), alternate access to private listeners
+/// and unsafe resolver paths, including on process death or nft loss.
+/// Physical isolation is also sufficient. Exclude concurrent fw4, netifd,
+/// mark, routing and opaque group users for both generations. Renew all
+/// facts behind intent, including bindings and external mark reservations.
+trait Safety {
+    fn rescue(&self, state: &State) -> Result<()>;
+    /// Stop and verify all prior engines, private sockets and proxied sessions
+    /// including direct connections. Never flush unrelated conntrack.
+    fn quiesce(&self) -> Result<()>;
+    /// Prove DNS path and health, ports, ACL and session isolation. Require
+    /// exact candidate service readiness if launched, no engines otherwise.
+    fn services(&self, doc: &Document, launched: bool) -> Result<()>;
+    fn intent(&self, inv: &topology::Inventory, doc: &Document) -> Result<Intent>;
+    /// Independent proof of original link lifetime for extant effects.
+    /// A name, index or group match alone cannot supply it after watch loss.
+    fn lifetime(&self, g: &Generation) -> Result<()>;
+    fn synced(&self) -> bool;
+    fn settings(&self) -> Result<dispatch::Settings<'_>>;
+    fn resolve(&self, name: &str) -> Option<std::net::IpAddr>;
+    fn accepted_insecure(&self) -> &[&str];
+    fn engines(&self) -> Result<(Supervisor, Supervisor)>;
+}
+struct Live {
+    e: Evidence,
+    admission: groups::Admission,
+    receipt: Option<(Receipt, Scope)>,
+}
+struct Running {
+    engines: [Supervisor; 2],
+    needed: [bool; 2],
+}
+struct Machine {
+    log: Log,
+    store: Store,
+    pool: groups::Pool,
+    live: Option<Live>,
+    running: Option<Running>,
+}
+impl Machine {
+    fn new(mut log: Log, store: Store) -> Result<Self> {
+        let pool = log.burn()?;
+        Ok(Self {
+            log,
+            store,
+            pool,
+            live: None,
+            running: None,
+        })
+    }
+
+    fn stop(&mut self, s: &impl Safety) -> Result<()> {
+        self.log.writer.check()?;
+        s.rescue(self.log.state())?;
+        if let Some(r) = &mut self.running {
+            for engine in &mut r.engines {
+                verified(engine.stop())?;
+            }
+            self.running = None;
+        }
+        s.quiesce()?;
+        s.rescue(self.log.state())
+    }
+    fn apply(&mut self, s: &impl Safety, launch: bool) -> Result<()> {
+        let doc = verified(self.store.load())?;
+        require(doc.kill_switch || self.store.confirmed_disarm(doc.revision))?;
+        let result = self.transition(s, &doc, launch);
+        if result.is_err() {
+            self.live = None;
+            // Stop our own children even on journal poison. The independent
+            // barrier remains mandatory until all shutdowns have been verified.
+            if let Some(mut r) = self.running.take() {
+                for engine in &mut r.engines {
+                    let _ = engine.stop();
+                }
+            }
+            let _ = self.log.change(Change::Degrade);
+        }
+        result
+    }
+    fn transition(&mut self, s: &impl Safety, doc: &Document, launch: bool) -> Result<()> {
+        self.stop(s)?;
+        let state = self.log.state();
+        require(
+            state.pending.is_none()
+                && state.candidate.is_none()
+                && state.incumbent.is_some() == self.live.is_some(),
+        )?;
+        // Even after a restart with persisted opt-out, establish and verify
+        // a complete guarded baseline before attempting any disarm.
+        if !doc.kill_switch && state.incumbent.is_none() {
+            let mut baseline = doc.clone();
+            baseline.kill_switch = true;
+            self.stage(s, &baseline, Stage::Guard)?;
+        }
+        if launch {
+            let settings = s.settings()?;
+            self.stage(s, doc, Stage::Prepare(settings.clone()))?;
+            self.stage(s, doc, Stage::Launch(settings))
+        } else {
+            self.stage(s, doc, Stage::Guard)
+        }
+    }
+
+    fn stage(&mut self, s: &impl Safety, doc: &Document, stage: Stage) -> Result<()> {
+        s.rescue(self.log.state())?;
+        s.services(doc, false)?;
+        let mut e = match self.live.take() {
+            Some(live) => return self.replace(s, doc, stage, live, false),
+            None => verified(verified(Watch::subscribe())?.acquire())?,
+        };
+        let i = s.intent(e.inventory(), doc)?;
+        let targets: Vec<_> = i
+            .assignments
+            .iter()
+            .filter(|a| !matches!(a.role, Role::Port | Role::Dormant))
+            .map(|a| (a.index, a.name.clone()))
+            .collect();
+        let targets: Vec<_> = targets
+            .iter()
+            .map(|(index, name)| (*index, name.as_str()))
+            .collect();
+        let p = verified(policy::resolve(e.inventory(), doc, i))?
+            .policy()
+            .clone();
+        let observed = verified(rpdb::observe())?;
+        verified(verified(rpdb::Journal::cold(&p))?.inspect(&observed))?;
+        let r = verified(self.pool.reserve(
+            &mut e,
+            &targets,
+            groups::Checks {
+                policy: &p,
+                active: None,
+                exclusive: true,
+                opaque_users_excluded: true,
+                durable_range: true,
+            },
+        ))?;
+        // Begin owns the policy. Keep the reservation policy borrowed while
+        // finishing the group transition under the original subscription.
+        self.log.change(Change::Begin {
+            policy: p.clone(),
+            links: observed.links,
+            revision: doc.revision,
+            store: Some(&self.store),
+        })?;
+        let (e, admission) = verified(r.assign(e, |writes| {
+            for w in writes {
+                let guard = |_: Error| rpdb::Error::Guard;
+                self.log
+                    .change(Change::Intent(
+                        Candidate,
+                        Effect::Group {
+                            index: w.index(),
+                            group: w.group(),
+                            add: true,
+                        },
+                        None,
+                    ))
+                    .map_err(guard)?;
+                s.rescue(self.log.state()).map_err(guard)?;
+                groups::consumers(p.mask(), None)?;
+                self.log.writer.assign(w)?;
+                self.log
+                    .change(Change::Observed(Outcome::Applied))
+                    .map_err(guard)?;
+            }
+            Ok(())
+        }))?;
+        self.replace(
+            s,
+            doc,
+            stage,
+            Live {
+                e,
+                admission,
+                receipt: None,
+            },
+            true,
+        )
+    }
+
+    fn replace(
+        &mut self,
+        s: &impl Safety,
+        doc: &Document,
+        stage: Stage,
+        mut live: Live,
+        cold: bool,
+    ) -> Result<()> {
+        let old = if cold { Candidate } else { Incumbent };
+        let inv = live.inventory(&self.log, old)?;
+        let i = s.intent(live.e.inventory(), doc)?;
+        if let Stage::Prepare(ref settings) | Stage::Launch(ref settings) = stage {
+            require(settings.dual_stack == i.verified.fw4_dual_stack)?;
+        }
+        let prepared = verified(live.e.prepare(&live.admission, doc, i, inv, true))?;
+        let p = prepared.policy().clone();
+        let prior = self.log.state().get(old)?;
+        require(prior.policy.mask() == p.mask())?;
+        if cold {
+            require(serde_json::to_vec(&prior.policy)? == serde_json::to_vec(&p)?)?;
+        } else {
+            self.log.change(Change::Begin {
+                policy: p,
+                links: verified(rpdb::observe())?.links,
+                revision: doc.revision,
+                store: Some(&self.store),
+            })?;
+        }
+        let scope = scope(&self.log, Candidate)?;
+        let bound;
+        let active;
+        let plan = match stage {
+            Stage::Guard => prepared.guarded(),
+            Stage::Prepare(settings) => {
+                bound = verified(prepared.bind(settings, |n| s.resolve(n), s.accepted_insecure()))?;
+                bound.preparation()
+            }
+            Stage::Launch(settings) => {
+                bound = verified(prepared.bind(settings, |n| s.resolve(n), s.accepted_insecure()))?;
+                let needed = [bound.transit().is_some(), bound.local().is_some()];
+                let (a, b) = s.engines()?;
+                let (plan, a, b) = verified(bound.launch(
+                    a,
+                    b,
+                    || {
+                        s.rescue(self.log.state()).is_ok()
+                            && live.inventory(&self.log, Incumbent).is_ok()
+                    },
+                    || s.synced(),
+                ))?;
+                self.running = Some(Running {
+                    engines: [a, b],
+                    needed,
+                });
+                active = plan;
+                &active
+            }
+        };
+        let previous = live.receipt.as_ref().map(|(r, k)| (r, *k));
+        verified(Receipt::check_pinned(
+            plan,
+            scope,
+            &mut Nft::new(&self.log.writer),
+            &mut live.e,
+            previous,
+        ))?;
+        if !cold {
+            self.log.change(Change::Transfer(Some(&self.store)))?;
+        }
+        for (command, inverse) in plan.rpdb.iter().zip(&plan.undo) {
+            let (t, index, add) =
+                if let Some(index) = lookup(self.log.state().get(Candidate)?, command) {
+                    (Candidate, index, true)
+                } else {
+                    let g = self.log.state().get(Incumbent)?;
+                    let index = lookup(g, inverse).ok_or_else(invalid)?;
+                    require(matches!(
+                        transit::entries(&g.policy)[index].1,
+                        transit::Entry::Barrier
+                    ))?;
+                    (Incumbent, index, false)
+                };
+            self.log.change(Change::Intent(
+                t,
+                Effect::Route { index, add },
+                Some(&self.store),
+            ))?;
+            self.ready(s, doc)?;
+            verified(Receipt::check_pinned(
+                plan,
+                scope,
+                &mut Nft::new(&self.log.writer),
+                &mut live.e,
+                previous,
+            ))?;
+            self.route(&mut live.e, t, index, add)?;
+        }
+        self.log.change(Change::Intent(
+            Candidate,
+            Effect::Install,
+            Some(&self.store),
+        ))?;
+        self.ready(s, doc)?;
+        complete(&self.log, Candidate)?;
+        let (receipt, wire) = verified(Receipt::install_pinned(
+            plan,
+            scope,
+            &mut Nft::new(&self.log.writer),
+            &mut live.e,
+            previous,
+        ))?;
+        self.log.change(Change::Observed(Outcome::Installed(Proof {
+            receipt: receipt.bytes(),
+            wire,
+        })))?;
+        live.receipt = Some((receipt, scope));
+        if !cold {
+            self.log.change(Change::Discard(Incumbent))?;
+        }
+        self.ready(s, doc)?;
+        // Service probes may take time. Require fresh kernel evidence
+        // after their return, even on a replacement with an empty delta.
+        live.inventory(&self.log, Candidate)?;
+        s.rescue(self.log.state())?;
+        self.check_engines(s)?;
+        verified(live.e.check())?;
+        self.log.change(Change::Activate(Some(&self.store)))?;
+        self.live = Some(live);
+        Ok(())
+    }
+    fn ready(&mut self, s: &impl Safety, doc: &Document) -> Result<()> {
+        s.rescue(self.log.state())?;
+        self.check_engines(s)?;
+        s.services(doc, self.running.is_some())
+    }
+    fn check_engines(&mut self, s: &impl Safety) -> Result<()> {
+        if let Some(r) = &mut self.running {
+            for (engine, needed) in r.engines.iter_mut().zip(r.needed) {
+                if needed {
+                    verified(engine.ready(s.synced()))?;
+                }
+            }
+        }
+        Ok(())
+    }
+    fn route(&mut self, e: &mut Evidence, t: Target, index: usize, add: bool) -> Result<()> {
+        let g = self.log.state().get(t)?;
+        let owned = self.log.state().projection(t)?;
+        verified(
+            self.log
+                .writer
+                .routing(e, &g.policy, &g.links, &owned, index, add),
+        )?;
+        self.log.change(Change::Observed(Outcome::Applied))
+    }
+
+    fn retire(&mut self, s: &impl Safety) -> Result<()> {
+        self.live = None;
+        self.log.change(Change::Degrade)?;
+        self.stop(s)?;
+        let mask = self
+            .log
+            .state()
+            .incumbent
+            .iter()
+            .chain(&self.log.state().candidate)
+            .fold(0, |m, g| m | g.policy.mask());
+        self.reconcile_pending()?;
+        self.retire_table(s, mask)?;
+        self.retire_routes(s, mask)?;
+        self.retire_groups(s, mask)?;
+        verified(firewall::observe_mask(mask, None))?;
+        verified(
+            verified(rpdb::Journal::cold(&Default::default()))?
+                .inspect(&verified(rpdb::observe())?),
+        )?;
+        s.rescue(self.log.state())
+    }
+    fn reconcile_pending(&mut self) -> Result<()> {
+        // Resolve interrupted non-table writes from exact observations only.
+        if let Some((t, effect)) = self.log.state().pending {
+            let g = self.log.state().get(t)?;
+            let applied = match effect {
+                Effect::Group { index, group, add } => Some(group_present(g, index, group)? == add),
+                Effect::Route { index, add } => {
+                    // Pending deletion may belong to a transferred entry
+                    // whose owner's policy omits a still-live old barrier.
+                    let (g, mut indices, index) = projection(self.log.state(), t, index)?;
+                    if add {
+                        indices.push(index);
+                    }
+                    let r = verified(
+                        verified(rpdb::Journal::partial(&g.policy, &g.links, &indices))?
+                            .inspect(&verified(rpdb::observe())?),
+                    )?;
+                    Some(r.missing().contains(&index) != add)
+                }
+                _ => None,
+            };
+            if let Some(ok) = applied {
+                self.log.change(Change::Observed(if ok {
+                    Outcome::Applied
+                } else {
+                    Outcome::Unchanged
+                }))?;
+            }
+        }
+        Ok(())
+    }
+    fn retire_table(&mut self, s: &impl Safety, mask: u32) -> Result<()> {
+        if matches!(firewall::observe_mask(mask, None), Ok(transit::Nft::Absent)) {
+            self.log.change(Change::TableAbsent)?;
+        } else {
+            let t = [Incumbent, Candidate]
+                .into_iter()
+                .find(|&t| self.log.state().get(t).is_ok_and(|g| g.proof.is_some()))
+                .ok_or_else(invalid)?;
+            // A surviving incumbent can prove non-submission of an interrupted
+            // replacement. An unknown candidate or a marker alone cannot.
+            verify_table(&self.log, s, t, mask)?;
+            if self.log.state().pending.is_some() {
+                self.log.change(Change::Observed(Outcome::Unchanged))?;
+            }
+            self.log.change(Change::Intent(t, Effect::Retire, None))?;
+            let mut nft = Nft::new(&self.log.writer);
+            const DELETE: &str = "delete table inet minos\n";
+            verified(nft.check(DELETE))?;
+            verify_table(&self.log, s, t, mask)?;
+            verified(nft.commit(DELETE))?;
+            verified(firewall::observe_mask(mask, None))?;
+            self.log.change(Change::Observed(Outcome::Applied))?;
+        }
+        Ok(())
+    }
+    fn retire_routes(&mut self, s: &impl Safety, mask: u32) -> Result<()> {
+        let targets = [Incumbent, Candidate];
+        let mut e = verified(verified(Watch::subscribe())?.acquire())?;
+        // A toggle's guarded plan spans both owners. Relinquish verified
+        // absences first so Writer sees the exact live union at each step.
+        if let Some(view) = targets
+            .into_iter()
+            .find(|&t| self.log.state().projection(t).is_ok())
+        {
+            let indices = self.log.state().projection(view)?;
+            let g = self.log.state().get(view)?;
+            let report = verified(
+                verified(rpdb::Journal::partial(&g.policy, &g.links, &indices))?
+                    .inspect(&verified(rpdb::observe())?),
+            )?;
+            let mut entries = vec![];
+            for index in indices.into_iter().rev() {
+                let (family, entry) = transit::entries(&g.policy).swap_remove(index);
+                let cmd = entry.command(family);
+                let (owner, id) = targets
+                    .into_iter()
+                    .find_map(|t| {
+                        let owner = self.log.state().get(t).ok()?;
+                        let id = lookup(owner, &cmd)?;
+                        owner.owned.contains(&id).then_some((t, id))
+                    })
+                    .ok_or_else(invalid)?;
+                entries.push((
+                    report.missing().contains(&index),
+                    owner,
+                    id,
+                    matches!(entry, transit::Entry::Barrier),
+                    index,
+                ));
+            }
+            entries.sort_by_key(|r| !r.0);
+            for (missing, t, index, barrier, projected) in entries {
+                self.log.change(if barrier {
+                    Change::RetireBarrier(t, index)
+                } else {
+                    Change::Intent(t, Effect::Route { index, add: false }, None)
+                })?;
+                if missing {
+                    self.log.change(Change::Observed(Outcome::Applied))?;
+                } else {
+                    s.rescue(self.log.state())?;
+                    s.lifetime(self.log.state().get(t)?)?;
+                    verified(groups::consumers(mask, None))?;
+                    self.route(&mut e, view, projected, false)?;
+                }
+            }
+        }
+        Ok(())
+    }
+    fn retire_groups(&mut self, s: &impl Safety, mask: u32) -> Result<()> {
+        for t in [Incumbent, Candidate] {
+            let Ok(g) = self.log.state().get(t) else {
+                continue;
+            };
+            require(g.owned.is_empty())?;
+            for (index, group) in g.groups.clone() {
+                self.log.change(Change::Intent(
+                    t,
+                    Effect::Group {
+                        index,
+                        group,
+                        add: false,
+                    },
+                    None,
+                ))?;
+                let g = self.log.state().get(t)?;
+                if group_present(g, index, group)? {
+                    s.rescue(self.log.state())?;
+                    s.lifetime(g)?;
+                    verified(groups::consumers(mask, None))?;
+                    verified(self.log.writer.clear_group(index, &g.links[&index], group))?;
+                }
+                self.log.change(Change::Observed(Outcome::Applied))?;
+            }
+            self.log.change(Change::Discard(t))?;
+        }
+        Ok(())
+    }
+}
+fn projection(state: &State, t: Target, index: usize) -> Result<(&Generation, Vec<usize>, usize)> {
+    let owner = state.get(t)?;
+    if let Ok(indices) = state.projection(t) {
+        return Ok((owner, indices, index));
+    }
+    let other = if t == Candidate { Incumbent } else { Candidate };
+    let view = state.get(other)?;
+    let (family, entry) = transit::entries(&owner.policy).swap_remove(index);
+    let projected = lookup(view, &entry.command(family)).ok_or_else(invalid)?;
+    Ok((view, state.projection(other)?, projected))
+}
+enum Stage<'a> {
+    Guard,
+    Prepare(dispatch::Settings<'a>),
+    Launch(dispatch::Settings<'a>),
+}
+fn scope(log: &Log, t: Target) -> Result<Scope> {
+    Ok(Scope {
+        boot: log.boot(),
+        generation: log.state().get(t)?.id,
+    })
+}
+fn lookup(g: &Generation, cmd: &[String]) -> Option<usize> {
+    transit::entries(&g.policy)
+        .into_iter()
+        .position(|(f, e)| e.command(f) == cmd)
+}
+fn group_present(g: &Generation, index: u32, group: u32) -> Result<bool> {
+    let links = verified(topology::observe())?.links;
+    Ok(links
+        .get(&index)
+        .is_some_and(|l| l.name == g.links[&index] && l.group == group))
+}
+fn complete(log: &Log, t: Target) -> Result<()> {
+    let g = log.state().get(t)?;
+    let report = verified(
+        verified(rpdb::Journal::full(&g.policy, &g.links))?.inspect(&verified(rpdb::observe())?),
+    )?;
+    require(report.missing().is_empty())
+}
+impl Live {
+    fn inventory(&mut self, log: &Log, t: Target) -> Result<transit::Inventory> {
+        verified(self.admission.verify(&mut self.e))?;
+        let g = log.state().get(t)?;
+        let nft = if let Some((r, k)) = &self.receipt {
+            require(
+                k.generation == g.id
+                    && k.boot == log.boot()
+                    && g.proof.as_ref().is_some_and(|p| p.receipt == r.bytes()),
+            )?;
+            verified(r.reopen_pinned(
+                *k,
+                &verified(Nft::new(&log.writer).readback())?,
+                &mut self.e,
+            ))?;
+            complete(log, t)?;
+            verified(r.observe_pinned(*k, &g.policy, &mut self.e))?
+        } else {
+            verified(firewall::observe(&g.policy, None))?
+        };
+        let j = verified(rpdb::Journal::partial(&g.policy, &g.links, &g.owned))?;
+        let inv = verified(j.reinspect_under_lock(rpdb::Evidence {
+            nft,
+            reserved_bits: 0,
+            lifetime_verified: true,
+        }))?;
+        require(inv.owned.len() == g.owned.len())?;
+        Ok(inv)
+    }
+}
+struct Retirement<'a, S> {
+    s: &'a S,
+    log: &'a Log,
+}
+impl<S> Controller for Retirement<'_, S> {
+    fn check(&mut self, _: &str) -> std::result::Result<(), firewall::Error> {
+        Err(firewall::Error::Invalid)
+    }
+    fn commit(&mut self, _: &str) -> std::result::Result<Vec<u8>, firewall::Error> {
+        Err(firewall::Error::Invalid)
+    }
+    fn readback(&mut self) -> std::result::Result<Vec<u8>, firewall::Error> {
+        Nft::new(&self.log.writer).readback()
+    }
+}
+impl<S: Safety> RetirementController for Retirement<'_, S> {
+    fn verify_independent_barrier(&mut self) -> std::result::Result<(), firewall::Error> {
+        self.s
+            .rescue(self.log.state())
+            .map_err(|_| firewall::Error::Conflict)
+    }
+}
+fn verify_table(log: &Log, s: &impl Safety, t: Target, mask: u32) -> Result<()> {
+    let p = log.state().get(t)?.proof.as_ref().ok_or_else(invalid)?;
+    let k = scope(log, t)?;
+    verified(firewall::retirement_consumers(mask))?;
+    verified(Receipt::verify_retirement(
+        &p.wire,
+        &p.receipt,
+        k,
+        &mut Retirement { s, log },
+    ))
+}
+#[cfg(test)]
+mod tests;

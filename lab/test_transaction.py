@@ -51,6 +51,31 @@ def interrupted(driver):
 
 @unittest.skipUnless(os.environ.get("MINOS_TRANSACTION_LAB"), "requires minos-core libtest")
 class Transaction(unittest.TestCase):
+    def test_apply(self):
+        self.run_stage([])
+
+    def test_interrupted(self):
+        self.run_stage(["MINOS_FAULTS=1"])
+
+    @unittest.skipUnless(os.environ.get("MINOS_TOOLS"), "requires isolated Xray")
+    def test_engines(self):
+        self.run_stage(["MINOS_ENGINES=1"])
+
+    def run_stage(self, flags):
+        from lab import test_topology
+        setup = test_topology.KernelTopology()
+        setup.setUp()
+        self.addCleanup(setup.doCleanups)
+        setup.setup_policy()
+        try:
+            tools = [f"MINOS_TOOLS={os.environ['MINOS_TOOLS']}"] if "MINOS_TOOLS" in os.environ else []
+            result = setup.net.run("router", ["env", "MINOS_TRANSACTION_LAB=isolated", *tools, *flags,
+                    os.environ["MINOS_TRANSACTION_LAB"], "--ignored", "--exact",
+                    "transaction::apply::tests::kernel", "--nocapture"], timeout=90)
+        except subprocess.CalledProcessError as error:
+            self.fail(error.stdout + error.stderr)
+        self.assertIn("1 passed", result.stdout)
+
     def test_kernel(self):
         result = subprocess.run(
             [sys.executable, __file__, "isolated"],

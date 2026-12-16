@@ -329,6 +329,12 @@ fn active() {
         log.change(Change::Intent(Target::Incumbent, barrier, Some(&store)))
             .unwrap();
         log.change(Change::Observed(Outcome::Unchanged)).unwrap();
+        log.change(Change::Intent(
+            Target::Candidate,
+            Effect::Install,
+            Some(&store),
+        ))
+        .unwrap();
         drop(store);
         drop(log);
         let mut log = Log::open(Writer::lab(&path), false).unwrap();
@@ -349,6 +355,11 @@ fn active() {
                 .wire,
             [5; 32]
         );
+        log.change(Change::TableAbsent).unwrap();
+        assert!(log.state().degraded && log.state().pending.is_none());
+        assert!(log.state().incumbent.as_ref().unwrap().proof.is_none());
+        assert_eq!(log.state().candidate.as_ref().unwrap().groups[&2], 1);
+        assert_eq!(log.state().projection(Target::Incumbent).unwrap().len(), 16);
         fs::remove_dir_all(path).unwrap();
     }
 }

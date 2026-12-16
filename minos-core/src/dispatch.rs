@@ -33,6 +33,7 @@ pub struct Prepared<'a> {
 
 /// Explicit allocations and approvals from the controller. The loopback
 /// resolver is the verified endpoint for the document's shared DNS profile.
+#[derive(Clone)]
 pub struct Settings<'a> {
     /// Attest under lock for the lifetime of the transparent engine that
     /// route_localnet is off for all, default and every untrusted interface
@@ -58,6 +59,10 @@ pub struct Bound {
 }
 
 impl<'a> Prepared<'a> {
+    pub(crate) fn policy(&self) -> &Policy {
+        &self.policy
+    }
+
     /// Offline plans only. Production starts at topology::Evidence::prepare.
     /// Supply links and marks only. The document decides Kill Switch and both
     /// VPN switches. A failed resolver blocks forced DNS even without Xray.

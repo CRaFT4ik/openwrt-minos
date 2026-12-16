@@ -3,7 +3,7 @@ use crate::{model::*, transit};
 use serde_json::{json, Value};
 use std::{collections::HashSet, net::SocketAddr};
 
-#[derive(Debug, Eq, Hash, PartialEq)]
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub enum Origin {
     Client,
     Router,
@@ -12,12 +12,14 @@ pub enum Origin {
     Acl(String),
 }
 
+#[derive(Clone)]
 pub struct Transparent {
     pub origin: Origin,
     pub port: u16,
 }
 
 /// Reserved exclusively for this engine by the DNS controller.
+#[derive(Clone)]
 pub struct FakePool {
     pub network: ipnet::Ipv4Net,
     pub size: u16,

@@ -10,7 +10,7 @@ mod foreign;
 mod observe;
 pub use foreign::assess;
 pub use observe::observe;
-pub(crate) use observe::observe_mask;
+pub(crate) use observe::{observe_mask, retirement_consumers};
 pub type Active<'a> = Option<(&'a [u8; 32], Scope)>;
 const MAX_BYTES: usize = 4 * 1024 * 1024;
 mod receipt;

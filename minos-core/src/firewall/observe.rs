@@ -15,14 +15,30 @@ pub fn observe(policy: &Policy, active: Active<'_>) -> Result<Nft> {
 }
 
 pub(crate) fn observe_mask(mask: u32, active: Active<'_>) -> Result<Nft> {
-    let list = || {
-        let mut nft = Command::new("/usr/sbin/nft");
-        nft.args(["-nj", "list", "ruleset"])
-            .env_clear()
-            .current_dir("/");
-        read(nft, Duration::from_secs(3))
-    };
     assess_mask(mask, active, &list()?, &list()?)
+}
+fn list() -> Result<Vec<u8>> {
+    let mut nft = Command::new("/usr/sbin/nft");
+    nft.args(["-nj", "list", "ruleset"])
+        .env_clear()
+        .current_dir("/");
+    read(nft, Duration::from_secs(3))
+}
+
+/// Check foreign consumers only. The caller must independently verify
+/// the exact wire proof under rescue immediately before retirement.
+pub(crate) fn retirement_consumers(mask: u32) -> Result<()> {
+    let foreign = || {
+        let mut objects = super::decode(&list()?)?;
+        objects.retain(|entry| {
+            let Ok((kind, v)) = super::receipt::single(entry) else {
+                return true;
+            };
+            v["family"] != "inet" || v[if kind == "table" { "name" } else { "table" }] != "minos"
+        });
+        serde_json::to_vec(&serde_json::json!({"nftables":objects})).map_err(|_| Error::Invalid)
+    };
+    assess_mask(mask, None, &foreign()?, &foreign()?).map(|_| ())
 }
 
 fn read(mut command: Command, budget: Duration) -> Result<Vec<u8>> {

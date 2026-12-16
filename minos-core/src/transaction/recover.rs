@@ -79,6 +79,8 @@ pub(super) enum Change<'a> {
     // and watch continuity through the transfer. No kernel changes.
     Transfer(Option<&'a Store>),
     Degrade,
+    /// Full inventory proves absence under continuous independent protection.
+    TableAbsent,
     Activate(Option<&'a Store>),
 }
 
@@ -120,7 +122,7 @@ impl State {
             Target::Incumbent => &mut self.incumbent,
         }
     }
-    fn get(&self, t: Target) -> Result<&Generation> {
+    pub(super) fn get(&self, t: Target) -> Result<&Generation> {
         match t {
             Target::Candidate => &self.candidate,
             Target::Incumbent => &self.incumbent,
@@ -273,6 +275,17 @@ impl State {
         use Change::*;
         match change {
             Degrade => self.degraded = true,
+            TableAbsent => {
+                require(matches!(
+                    self.pending,
+                    None | Some((_, Effect::Install | Effect::Retire))
+                ))?;
+                self.degraded = true;
+                self.pending = None;
+                for g in self.incumbent.iter_mut().chain(&mut self.candidate) {
+                    g.proof = None;
+                }
+            }
             Observed(outcome) => {
                 let (t, e) = self.pending.take().ok_or_else(invalid)?;
                 if matches!(outcome, Outcome::Unchanged) {

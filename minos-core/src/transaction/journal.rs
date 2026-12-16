@@ -302,7 +302,7 @@ impl Log {
         require(self.armed)?;
         let incumbent = match change {
             Change::Activate(_) => true,
-            Change::Discard(Target::Incumbent) | Change::Degrade => false,
+            Change::Discard(Target::Incumbent) | Change::Degrade | Change::TableAbsent => false,
             _ => self.live_incumbent,
         };
         let live = match &change {
@@ -325,7 +325,8 @@ impl Log {
             }
             Change::Intent(Target::Candidate, Effect::Retire, _)
             | Change::Discard(Target::Candidate)
-            | Change::Degrade => false,
+            | Change::Degrade
+            | Change::TableAbsent => false,
             _ => self.live_candidate,
         };
         // Work on an isolated copy. A rejected transition must leave all claims intact.

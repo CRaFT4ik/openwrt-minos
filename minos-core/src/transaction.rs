@@ -1,6 +1,7 @@
 //! Privileged operations are internal to the trusted Linux controller.
 // Private adapters are wired into the controller in the following tasks.
 #![allow(dead_code)]
+mod apply;
 mod journal;
 mod linux;
 mod lock;
