@@ -239,6 +239,8 @@ fn dns_transport_and_redaction() {
 fn subscription_and_vision() {
     let mut d = Document::default();
     d.subscriptions.push(Subscription {
+        hwid: None,
+        user_agent: None,
         id: "sub".into(),
         url: "https://example.org/private-canary".into(),
         schedule: Schedule {

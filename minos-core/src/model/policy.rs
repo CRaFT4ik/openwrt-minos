@@ -329,6 +329,8 @@ pub struct Mapping {
 pub struct Subscription {
     pub id: String,
     pub url: Secret,
+    pub hwid: Option<Secret>,
+    pub user_agent: Option<Secret>,
     pub schedule: Schedule,
     pub filter_mode: u8,
     pub include: Vec<Secret>,

@@ -410,6 +410,10 @@ impl Document {
         for (i, s) in self.subscriptions.iter().enumerate() {
             check!(
                 https(&s.url.0)
+                    && s.hwid
+                        .iter()
+                        .chain(&s.user_agent)
+                        .all(|value| text(&value.0, 1024))
                     && schedule(&s.schedule)
                     && s.filter_mode <= 5
                     && s.include.len() <= 256
