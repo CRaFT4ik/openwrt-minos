@@ -283,3 +283,80 @@ fn cleanup_failure_preserves_durable_selection() {
         assert!(!obsolete.exists());
     }
 }
+
+#[test]
+fn verified_slots_and_pending_fallback_cover_private_bytes() {
+    for pending in [false, true] {
+        let t = Temp::new();
+        let mut s = t.open();
+        s.stage(candidate(), 0).unwrap();
+        s.confirm(1).unwrap();
+        if pending {
+            s.stage(Document::default(), 1).unwrap();
+        }
+        let p = t.0.join("generation-b");
+        let original = fs::read_to_string(&p).unwrap();
+        let state = fs::read(t.0.join("state")).unwrap();
+        let changed = original.replace("marker-one", "marker-two");
+        assert!(changed != original);
+        fs::write(&p, &changed).unwrap();
+        if pending {
+            assert!(s.rollback(2).is_err())
+        } else {
+            assert!(s.load().is_err())
+        }
+        drop(s);
+        assert!(Store::open_for_test(&t.0).is_err());
+        assert_eq!(fs::read(t.0.join("state")).unwrap(), state);
+        assert_eq!(t.0.join("generation-a").exists(), pending);
+        fs::write(&p, original).unwrap();
+        assert_eq!(t.open().load().unwrap().revision, 1);
+    }
+}
+
+#[test]
+fn legacy_upgrade_pins_once_and_never_admits_partial_current_records() {
+    use serde_json::{json, Value};
+    use sha2::{Digest, Sha256};
+    for pending in [false, true] {
+        let t = Temp::new();
+        let mut s = t.open();
+        s.stage(candidate(), 0).unwrap();
+        s.confirm(1).unwrap();
+        if pending {
+            s.stage(Document::default(), 1).unwrap();
+        }
+        drop(s);
+        let p = t.0.join("state");
+        let legacy =
+            json!({"confirmed":1,"slot":true,"high":if pending{2}else{1},"pending":pending});
+        fs::write(&p, legacy.to_string()).unwrap();
+        let original = fs::read(t.0.join("generation-b")).unwrap();
+        let s = t.open();
+        assert_eq!(s.load().unwrap().revision, 1);
+        drop(s);
+        let bytes = fs::read(&p).unwrap();
+        assert!(!String::from_utf8_lossy(&bytes).contains("marker"));
+        let record: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(record["format"], "sha256");
+        assert_eq!(record["sha256"], json!(Sha256::digest(original).to_vec()));
+        assert_eq!(record["high"], legacy["high"]);
+        assert_eq!(record["pending"], false);
+        for key in ["format", "sha256"] {
+            let mut bad = record.clone();
+            bad.as_object_mut().unwrap().remove(key);
+            fs::write(&p, bad.to_string()).unwrap();
+            assert!(Store::open_for_test(&t.0).is_err());
+            bad[key] = Value::Null;
+            fs::write(&p, bad.to_string()).unwrap();
+            assert!(Store::open_for_test(&t.0).is_err());
+        }
+        fs::write(&p, bytes).unwrap();
+        fs::OpenOptions::new()
+            .append(true)
+            .open(t.0.join("generation-b"))
+            .and_then(|mut f| std::io::Write::write_all(&mut f, b" "))
+            .unwrap();
+        assert!(Store::open_for_test(&t.0).is_err());
+    }
+}

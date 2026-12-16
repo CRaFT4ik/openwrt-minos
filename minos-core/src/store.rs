@@ -1,7 +1,13 @@
 //! Exclusive, single-controller store. Each immutable slot contains an entire
 //! private Document. One atomic state record selects both current and fallback.
+//!
+//! The first open of an old four-field selector pins its validated confirmed
+//! bytes. There is no earlier integrity evidence for that first migration.
+//! Previous binaries reject the upgraded selector. A digest detects a changed
+//! slot but cannot authenticate a replacement or replay of the entire store.
 use crate::{model::Document, private::MAX_DOCUMENT};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::{
     fs::{self, File, OpenOptions},
     io::{self, Read, Write},
@@ -37,11 +43,36 @@ const SLOTS: [&str; 2] = ["generation-a", "generation-b"];
 #[derive(Default, Serialize, Deserialize, Clone, Copy, PartialEq)]
 #[serde(deny_unknown_fields)]
 struct State {
+    format: Format,
+    sha256: [u8; 32],
     confirmed: u64,
     slot: bool,
     high: u64,
     pending: bool,
 }
+#[derive(Default, Serialize, Deserialize, Clone, Copy, PartialEq)]
+enum Format {
+    #[default]
+    #[serde(rename = "sha256")]
+    Sha256,
+}
+
+// Keep the old grammar separate. A missing, malformed or null digest in
+// a marked record must never be treated as a migration request.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Legacy {
+    confirmed: u64,
+    slot: bool,
+    high: u64,
+    pending: bool,
+}
+
+fn digest(bytes: Option<&[u8]>) -> [u8; 32] {
+    // Revision zero has no file.
+    bytes.map_or([0; 32], |b| Sha256::digest(b).into())
+}
+
 impl State {
     fn current(self) -> u64 {
         if self.pending {
@@ -135,6 +166,11 @@ impl Store {
         if state != self.state {
             return Err(StoreError::Conflict);
         }
+        // While a trial is live, load() returns the staged document. Pin
+        // the old source independently on both sides of runtime activation.
+        if state.pending {
+            self.confirmed_bytes()?;
+        }
         Ok(())
     }
     pub(crate) fn geo_root(&self) -> Result<(&Path, &File, u32)> {
@@ -155,13 +191,7 @@ impl Store {
     }
     pub(crate) fn schedule_source(&self) -> Result<(u64, Option<Vec<u8>>)> {
         self.check_confirmed()?;
-        let state = self.state;
-        let bytes = if state.confirmed == 0 {
-            None
-        } else {
-            Some(self.read(SLOTS[state.slot as usize], MAX_DOCUMENT)?)
-        };
-        Ok((state.confirmed, bytes))
+        Ok((self.state.confirmed, self.confirmed_bytes()?))
     }
 
     /// Acquire until drop. Only a new controller can recover an interrupted apply.
@@ -235,21 +265,49 @@ impl Store {
         sync(&File::open(parent)?)?;
         // Settle a previous process's rename before deleting any old generation.
         sync(&s.directory)?;
-        s.remove(TEMP)?;
+        let mut initialize = false;
         if s.exists(STATE)? {
-            let state: State =
-                serde_json::from_slice(&s.read(STATE, 1024)?).map_err(|_| StoreError::Invalid)?;
+            let bytes = s.read(STATE, 1024)?;
+            if bytes.iter().find(|b| !b.is_ascii_whitespace()) != Some(&b'{') {
+                return Err(StoreError::Invalid);
+            }
+            let mut state = match serde_json::from_slice::<State>(&bytes) {
+                Ok(state) => state,
+                Err(_) => {
+                    let old: Legacy =
+                        serde_json::from_slice(&bytes).map_err(|_| StoreError::Invalid)?;
+                    initialize = true;
+                    State {
+                        confirmed: old.confirmed,
+                        slot: old.slot,
+                        high: old.high,
+                        pending: old.pending,
+                        ..State::default()
+                    }
+                }
+            };
             if state.confirmed > state.high || (state.pending && state.confirmed == state.high) {
                 return Err(StoreError::Invalid);
             }
+            let slot = s.slot_bytes(state.confirmed, state.slot)?;
+            let hash = digest(slot.as_deref());
+            if !initialize && hash != state.sha256 {
+                return Err(StoreError::Invalid);
+            }
+            document(state.confirmed, slot.as_deref())?;
+            state.sha256 = hash;
             s.state = state;
         } else {
             if s.exists(SLOTS[0])? || s.exists(SLOTS[1])? {
                 return Err(StoreError::Invalid);
             }
-            s.publish(State::default())?;
+            initialize = true;
         }
-        s.document(s.state.confirmed, s.state.slot)?;
+        s.remove(TEMP)?;
+        // A pending legacy record is upgraded by rollback in one publication.
+        if initialize && !s.state.pending {
+            s.publish(s.state)?;
+        }
         if s.state.pending {
             s.rollback(s.state.high)?;
         } else {
@@ -332,17 +390,19 @@ impl Store {
         Ok(())
     }
 
-    fn document(&self, revision: u64, slot: bool) -> Result<Document> {
+    fn slot_bytes(&self, revision: u64, slot: bool) -> Result<Option<Vec<u8>>> {
         if revision == 0 {
-            return Ok(Document::default());
+            return Ok(None);
         }
-        let bytes = self.read(SLOTS[slot as usize], MAX_DOCUMENT)?;
-        let doc: Document = serde_json::from_slice(&bytes).map_err(|_| StoreError::Invalid)?;
-        if doc.revision != revision {
+        self.read(SLOTS[slot as usize], MAX_DOCUMENT).map(Some)
+    }
+
+    fn confirmed_bytes(&self) -> Result<Option<Vec<u8>>> {
+        let bytes = self.slot_bytes(self.state.confirmed, self.state.slot)?;
+        if digest(bytes.as_deref()) != self.state.sha256 {
             return Err(StoreError::Invalid);
         }
-        doc.validate().map_err(|_| StoreError::Invalid)?;
-        Ok(doc)
+        Ok(bytes)
     }
 
     pub(crate) fn confirmed_disarm(&self, revision: u64) -> bool {
@@ -357,7 +417,12 @@ impl Store {
         if self.poisoned {
             return Err(StoreError::Io);
         }
-        self.document(self.state.current(), self.state.active_slot())
+        let bytes = if self.state.pending {
+            self.slot_bytes(self.state.high, self.state.active_slot())?
+        } else {
+            self.confirmed_bytes()?
+        };
+        document(self.state.current(), bytes.as_deref())
     }
 
     /// Refresh admission must reject any pending operation and compare the
@@ -462,10 +527,30 @@ impl Store {
             state.confirmed = revision;
         }
         state.pending = false;
-        self.document(state.confirmed, state.slot)?;
+        let bytes = if confirm {
+            let bytes = self.slot_bytes(state.confirmed, state.slot)?;
+            state.sha256 = digest(bytes.as_deref());
+            bytes
+        } else {
+            self.confirmed_bytes()?
+        };
+        document(state.confirmed, bytes.as_deref())?;
         self.publish(state)?;
         self.cleanup().map_err(|_| StoreError::CleanupAfterCommit)
     }
+}
+
+fn document(revision: u64, bytes: Option<&[u8]>) -> Result<Document> {
+    if revision == 0 {
+        return Ok(Document::default());
+    }
+    let doc: Document = serde_json::from_slice(bytes.ok_or(StoreError::Invalid)?)
+        .map_err(|_| StoreError::Invalid)?;
+    if doc.revision != revision {
+        return Err(StoreError::Invalid);
+    }
+    doc.validate().map_err(|_| StoreError::Invalid)?;
+    Ok(doc)
 }
 
 pub(crate) fn sync(file: &File) -> Result<()> {
@@ -506,6 +591,24 @@ mod tests {
         let wrong = fs::metadata(&tmp).unwrap().uid() ^ 1;
         assert!(Store::acquire(&tmp, wrong).is_err());
         fs::remove_dir(&tmp).unwrap();
+    }
+
+    #[test]
+    fn schedule_source_refuses_even_a_reformatted_confirmed_slot() {
+        let path = PathBuf::from(format!("/tmp/minos-schedule-source-{}", std::process::id()));
+        fs::DirBuilder::new().mode(0o700).create(&path).unwrap();
+        let mut store = Store::open_for_test(&path).unwrap();
+        assert_eq!(store.schedule_source().unwrap(), (0, None));
+        store.stage(Document::default(), 0).unwrap();
+        store.confirm(1).unwrap();
+        let (revision, slot) = store.schedule_source().unwrap();
+        assert_eq!(revision, 1);
+        let mut bytes = slot.unwrap();
+        bytes.push(b' ');
+        fs::write(path.join(SLOTS[1]), bytes).unwrap();
+        assert_eq!(store.schedule_source(), Err(StoreError::Invalid));
+        drop(store);
+        fs::remove_dir_all(path).unwrap();
     }
 
     #[test]

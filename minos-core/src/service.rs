@@ -370,6 +370,15 @@ impl Controller {
                 }
                 self.since = now().map_err(|_| Uncertain)?;
                 self.store.check_confirmed().map_err(|_| Uncertain)?;
+                let selected = self.store.load().map_err(|_| Uncertain)?;
+                let expected = if matches!(outcome, Outcome::Rejected) {
+                    edit.source
+                } else {
+                    digest
+                };
+                if source(&selected).map_err(|_| Uncertain)? != expected {
+                    return Err(Uncertain);
+                }
                 if matches!(outcome, Outcome::Rejected) {
                     return Err(Rejected);
                 }

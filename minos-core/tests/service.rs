@@ -201,13 +201,16 @@ fn strict_payload_redaction_precision_and_endpoint() {
     store.stage(d, 0).unwrap();
     store.confirm(1).unwrap();
     drop(store);
-    for (file, key) in [("state", "confirmed"), ("generation-b", "revision")] {
+    for (file, key) in [("generation-b", "revision"), ("state", "confirmed")] {
         let p = t.0.join("data").join(file);
         let mut v: Value = serde_json::from_slice(&fs::read(&p).unwrap()).unwrap();
         let rev = json!(9007199254740993_u64);
         v[key] = rev.clone();
         if file == "state" {
+            use sha2::{Digest, Sha256};
             v["high"] = rev;
+            v["sha256"] =
+                json!(Sha256::digest(fs::read(t.0.join("data/generation-b")).unwrap()).to_vec());
         }
         fs::write(p, v.to_string()).unwrap();
     }
@@ -522,4 +525,65 @@ fn ready_cannot_authorize_substituted_source() {
         Err(Error::Uncertain)
     );
     assert_eq!(t.status(), Err(Error::Uncertain));
+}
+
+#[test]
+fn rejected_change_checks_original_private_bytes_across_restart() {
+    struct Reject(PathBuf, u8);
+    impl Runtime for Reject {
+        fn ready(&mut self, _: &Document) -> bool {
+            true
+        }
+        fn apply(&mut self, _: &Document, _: &Document) -> Outcome {
+            if self.1 != 0 {
+                let p = self.0.join("data/generation-b");
+                let text = fs::read_to_string(&p).unwrap();
+                let new = match self.1 {
+                    1 => text.replace("private-before", "private-after"),
+                    2 => text.replace("\"router_vpn\":false", "\"router_vpn\":true"),
+                    _ => format!("{text}\n"),
+                };
+                assert!(new != text);
+                let doc: Document = serde_json::from_str(&new).unwrap();
+                doc.validate().unwrap();
+                fs::write(p, new).unwrap();
+            }
+            Outcome::Rejected
+        }
+    }
+    for mode in 0..4 {
+        let t = Temp::new();
+        let mut store = t.store();
+        let mut d = Document::default();
+        d.listeners[0].auth = Some(Auth {
+            username: "user".into(),
+            password: "private-before".into(),
+        });
+        store.stage(d, 0).unwrap();
+        store.confirm(1).unwrap();
+        drop(store);
+        let g = t.start(Reject(t.0.clone(), mode));
+        let r = t
+            .invoke(
+                Method::Review,
+                A,
+                A,
+                json!({"version":1,"base_revision":"1","patch":{"kill_switch":false}}),
+            )
+            .unwrap();
+        let result = t.invoke(Method::Submit, A, A, submit(&r));
+        if mode == 0 {
+            assert_eq!(result, Err(Error::Rejected));
+            assert_eq!(t.status().unwrap()["revision"], "1");
+            drop(g);
+            assert_eq!(t.store().load().unwrap().revision, 1);
+        } else {
+            assert_eq!(result, Err(Error::Uncertain));
+            assert_eq!(t.status(), Err(Error::Uncertain));
+            drop(g);
+            let root = t.0.join("data");
+            assert!(Store::open_for_test(&root).is_err());
+            assert!(root.join("generation-a").is_file());
+        }
+    }
 }
