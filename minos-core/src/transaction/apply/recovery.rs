@@ -143,6 +143,7 @@ pub(super) fn run() {
         mode.as_str(),
         "factory-stale"
             | "factory-weakened"
+            | "expire-retired"
             | "recover-denied"
             | "lost-lifetime"
             | "lost-custody"

@@ -48,6 +48,16 @@ pub(crate) struct Authority<'a> {
     end: Duration,
 }
 impl<'a> Authority<'a> {
+    // Deterministic isolated recovery fault. Keep the actual selector
+    // and authority type, changing only the absolute boot-time deadline.
+    #[cfg(test)]
+    pub(crate) fn expired_for_test(self) -> Self {
+        Self {
+            end: Duration::ZERO,
+            ..self
+        }
+    }
+
     pub(crate) fn current(store: &'a Store) -> Result<Self, Error> {
         Self::with_budget(store, ActivationBudget::STANDARD)
     }

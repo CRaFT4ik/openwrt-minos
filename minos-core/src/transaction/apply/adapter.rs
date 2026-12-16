@@ -107,6 +107,13 @@ impl<S: Environment> Adapter<S> {
         #[cfg(test)]
         trace("retired", authority);
         check(machine.log.state())?;
+        #[cfg(test)]
+        let authority = if std::env::var("MINOS_RECOVERY").as_deref() == Ok("expire-retired") {
+            eprintln!("\nexpired-after-retirement");
+            authority.expired_for_test()
+        } else {
+            authority
+        };
         Self::activate(authority, machine, safety)
     }
 

@@ -300,6 +300,8 @@ class Transaction(unittest.TestCase):
                     self.assertIn(marker, p.stderr.splitlines())
                     if phase in ("stale", "weakened"):
                         self.assertIn("changed-before-release", p.stderr.splitlines())
+                    if mode == "expire-retired":
+                        self.assertIn("recovery-denied", p.stderr.splitlines())
                     if not killed:
                         self.assertIn("1 passed", p.stdout)
 
@@ -343,6 +345,14 @@ class Transaction(unittest.TestCase):
                 run("reconcile-cut", "cut-reconcile", True)
                 with self.assertRaises(subprocess.CalledProcessError):
                     table()
+                if phase == "partial":
+                    run("expire-retired", "expired-after-retirement")
+                    with self.assertRaises(subprocess.CalledProcessError):
+                        table()
+                    self.assertIn("policy drop", setup.net.run("router", ["nft", "list", "table", "inet", "minos_rescue"]).stdout)
+                    for family in ["-4", "-6"]:
+                        rules = setup.net.run("router", ["ip", family, "rule"]).stdout
+                        self.assertTrue(any(line.startswith("1:") for line in rules.splitlines()))
                 selected = "on" if phase in ["prepare", "before"] else "off"
                 run("recover-" + selected, "fresh-" + selected)
                 self.assertNotEqual(table(), previous)
