@@ -424,7 +424,8 @@ mod exchange {
             port: fields[2].parse().unwrap(),
             epoch: &epoch,
         };
-        let timeout = Duration::from_secs(3);
+        let tools = (mode == "verify").then(super::tool_checks::fixture_tools);
+        let timeout = Duration::from_secs(if tools.is_some() { 20 } else { 3 });
         tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
@@ -514,9 +515,142 @@ mod exchange {
                         epoch.set(2);
                         assert!(pair.recheck().is_err());
                     }
+                    "verify" => {
+                        let verified = result
+                            .unwrap()
+                            .unwrap()
+                            .verify(tools.as_ref().unwrap(), timeout)
+                            .unwrap();
+                        assert_eq!(verified.release().tag(), "202612160935");
+                        assert_eq!(verified.summary().geosite.records, 1);
+                        verified.recheck().unwrap();
+                        epoch.set(2);
+                        assert!(verified.recheck().is_err());
+                    }
                     "same" => assert!(result.unwrap().is_none()),
                     _ => assert!(result.is_err()),
                 }
             });
+    }
+}
+
+#[cfg(target_os = "linux")]
+mod tool_checks {
+    use super::*;
+    use minos_core::geo::{Query, Tools};
+    use sha2::{Digest, Sha256};
+    use std::{
+        fs,
+        os::unix::fs::PermissionsExt,
+        path::{Path, PathBuf},
+        time::Duration,
+    };
+
+    fn hash(file: &Path) -> [u8; 32] {
+        Sha256::digest(fs::read(file).unwrap()).into()
+    }
+
+    #[cfg(debug_assertions)]
+    pub(super) fn fixture_tools() -> Tools {
+        let root = PathBuf::from(std::env::var_os("MINOS_GEO_FIXTURES").unwrap());
+        let xray = root.join("xray");
+        let view = root.join("geoview");
+        Tools::new(&xray, hash(&xray), &view, hash(&view)).unwrap()
+    }
+    #[test]
+    fn reject_missing_or_unapproved_tools() {
+        let missing = Path::new("/no-such-tool");
+        let binary = std::env::current_exe().unwrap();
+        assert!(Tools::new(missing, [0; 32], &binary, [0; 32]).is_err());
+        assert!(Tools::new(&binary, [0; 32], &binary, [0; 32]).is_err());
+    }
+
+    #[test]
+    #[ignore = "isolated unprivileged binaries from lab/test_geo.py"]
+    fn isolated_tools() {
+        let root = PathBuf::from(std::env::var_os("MINOS_GEO_FIXTURES").unwrap());
+        let xray = root.join("xray");
+        let view = root.join("geoview");
+        let xhash = hash(&xray);
+        let vhash = hash(&view);
+        let tools = Tools::new(&xray, xhash, &view, vhash).unwrap();
+        let budget = Duration::from_secs(8);
+        let ip = ip();
+        let site = sites();
+        let d = configured("LOCAL", "sample@first@second", "sample");
+        let summary = tools.inspect(&d, &ip, &site, budget).unwrap();
+        assert_eq!(summary.geosite.records, 4);
+        tools
+            .inspect(&Document::default(), &ip, &site, budget)
+            .unwrap();
+        assert!(tools
+            .inspect(&d, &ip, &site[..site.len() - 1], budget)
+            .is_err());
+        assert!(tools.inspect(&d, &ip, &site, Duration::ZERO).is_err());
+        for (selector, value, expected) in [
+            ("sample", "private-keyword.invalid", true),
+            ("sample", "sub7.invalid", true),
+            ("sample", "sub.sample.invalid", true),
+            ("sample", "only.invalid", true),
+            ("sample", "sub.only.invalid", false),
+            ("sample@FIRST@second", "only.invalid", true),
+            ("sample@first", "sample.invalid", false),
+            ("sample", "missing.invalid", false),
+        ] {
+            let query = Query::Domain { selector, value };
+            assert_eq!(tools.lookup(&ip, &site, query, budget).unwrap(), expected);
+        }
+        for (addr, expected) in [
+            ("192.0.2.1", true),
+            ("192.0.3.1", false),
+            ("2001:db8::1", true),
+            ("2001:db9::1", false),
+        ] {
+            assert_eq!(
+                tools
+                    .lookup(
+                        &ip,
+                        &site,
+                        Query::Ip {
+                            selector: "local",
+                            value: addr.parse().unwrap()
+                        },
+                        budget
+                    )
+                    .unwrap(),
+                expected
+            );
+        }
+        for (selector, value) in [
+            ("AMP", "secret.invalid"),
+            ("sample", "*.invalid"),
+            ("sample@missing", "only.invalid"),
+            ("sample", "127.0.0.1"),
+            ("sample\n", "host.invalid"),
+        ] {
+            assert!(tools
+                .lookup(&ip, &site, Query::Domain { selector, value }, budget)
+                .is_err());
+        }
+        for mode in ["wrong", "large", "stderr", "failure", "timeout", "edited"] {
+            fs::write(root.join("mode"), mode).unwrap();
+            let limit = if mode == "timeout" {
+                Duration::from_millis(500)
+            } else {
+                budget
+            };
+            assert!(tools.inspect(&d, &ip, &site, limit).is_err(), "{mode}");
+        }
+        fs::write(root.join("mode"), "timeout").unwrap();
+        std::thread::scope(|scope| {
+            let task = scope.spawn(|| tools.inspect(&d, &ip, &site, Duration::from_secs(1)));
+            std::thread::sleep(Duration::from_millis(100));
+            assert_eq!(tools.inspect(&d, &ip, &site, budget), Err(Error::Busy));
+            assert_eq!(task.join().unwrap(), Err(Error::Timeout));
+        });
+        fs::remove_file(root.join("mode")).unwrap();
+        fs::set_permissions(&view, fs::Permissions::from_mode(0o777)).unwrap();
+        assert!(tools.inspect(&d, &ip, &site, budget).is_err());
+        assert!(Tools::new(&xray, xhash, &view, vhash).is_err());
     }
 }

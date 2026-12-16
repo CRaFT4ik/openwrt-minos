@@ -154,6 +154,14 @@ impl<I: Controller, S: Controller> Candidate<'_, '_, I, S> {
     pub fn release(&self) -> &Release {
         &self.release
     }
+    pub(super) fn originals(&self) -> (&Document, &[u8], &[u8], Instant) {
+        (
+            self.ip.geo_document(),
+            self.ip.geo_bytes(),
+            self.site.geo_bytes(),
+            self.routes.until,
+        )
+    }
     pub fn summary(&self) -> Summary {
         self.summary
     }

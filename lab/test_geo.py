@@ -19,6 +19,32 @@ class TestGeo(unittest.TestCase):
         sp.run(["unshare", "-n", sys.executable, __file__], check=True, timeout=60)
 
 
+    @unittest.skipUnless(os.environ.get("MINOS_TOOLS"), "cached GeoView and Xray")
+    def test_isolated_tools(self):
+        isolated()
+        sp.run(["unshare", "-n", sys.executable, __file__,"tools"], check=True, timeout=100)
+
+
+def tool_trial(ctx):
+    import shutil
+    cache = Path(os.environ["MINOS_TOOLS"])
+    with tempfile.TemporaryDirectory() as work:
+        root = Path(work)
+        shutil.copy(cache / "xray-dist/xray", root / "xray")
+        sp.run(["bash", "-c", 'source ~/.cache/minos/tooling/env-minos-aws && exec rustc --edition 2021 "$@"',
+                "build", Path(__file__).with_name("geo_tool.rs"), "-o", root / "geoview"],
+               check=True, timeout=30)
+        os.environ["MINOS_GEO_FIXTURES"] = str(root)
+        trial(ctx, "verify", 6)
+        run = sp.run([os.environ["MINOS_GEO_LAB"], "--ignored", "--exact", "tool_checks::isolated_tools"],
+                     capture_output=True, timeout=60)
+        output=run.stdout+run.stderr
+        if any(s in output for s in [b"private-keyword",b"secret-error",b"sample.invalid",b"only.invalid"]):
+            raise RuntimeError("private diagnostic leaked")
+        if run.returncode or b"1 passed" not in output:
+            raise RuntimeError("Geo tool checks failed")
+
+
 def isolated():
     ns = os.stat("/proc/self/ns/net").st_ino
     if socket.if_nameindex() != [(1, "lo")]:
@@ -154,7 +180,7 @@ def trial(ctx, mode, count):
         try:
             control = f"{mode} {a.getsockname()[1]} {b.getsockname()[1]}\n".encode()
             result = sp.run([os.environ["MINOS_GEO_LAB"], "--ignored", "--exact", "exchange::isolated_geo"],
-                            input=control + Path("ca.pem").read_bytes(), capture_output=True, timeout=7)
+                            input=control + Path("ca.pem").read_bytes(), capture_output=True, timeout=30 if mode == "verify" else 7)
         finally:
             a.shutdown(socket.SHUT_RDWR)
             b.shutdown(socket.SHUT_RDWR)
@@ -170,9 +196,11 @@ def trial(ctx, mode, count):
 if __name__ == "__main__":
     ns = isolated()
     if os.geteuid() == 0:
+        if sys.argv[1:] == ["tools"]:
+            os.environ["MINOS_GEO_TEST_TOOLS"] = "1"
         sp.run(["ip", "link", "set", "lo", "up"], check=True)
         os.execvp("setpriv", ["setpriv", "--reuid=eldar", "--regid=eldar",
-                              "--init-groups", "--no-new-privs", sys.executable, __file__, str(ns)])
+                              "--init-groups", "--no-new-privs", "env", "HOME=/home/eldar", sys.executable, __file__, str(ns)])
     with tempfile.TemporaryDirectory() as work:
         os.chdir(work)
 
@@ -190,6 +218,9 @@ if __name__ == "__main__":
         ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
         ctx.load_cert_chain("host.pem", "host.key")
         ctx.set_servername_callback(lambda sock, name, _: setattr(sock, "expected", name))
+        if os.environ.get("MINOS_GEO_TEST_TOOLS"):
+            tool_trial(ctx)
+            sys.exit(0)
         for mode, count in {
             "ok":6, "review":7, "manual-only":0, "wrong-proof":1, "check-only":0,
             "same":3, "older":3, "conflict":3, "mixed":2, "invalid":6, "rate":1,

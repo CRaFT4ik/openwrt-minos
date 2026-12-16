@@ -48,7 +48,7 @@ impl<'a> Wire<'a> {
     }
 }
 
-fn label(name: &str, ip: bool) -> Result<()> {
+pub(super) fn label(name: &str, ip: bool) -> Result<()> {
     if name.is_empty()
         || name.len() > 64
         || name == "."
@@ -171,7 +171,11 @@ fn domain(mut r: Wire<'_>, pending: &mut Vec<Vec<String>>, budget: &mut Budget) 
     Ok(())
 }
 
-pub(super) fn read(bytes: &[u8], kind: Kind, required: &mut Required) -> Result<Counts> {
+pub(super) fn read<'a>(
+    bytes: &'a [u8],
+    kind: Kind,
+    required: &mut Required,
+) -> Result<(Counts, BTreeSet<&'a str>)> {
     if bytes.len() > MAX_FILE {
         return Err(Error::Limit);
     }
@@ -234,5 +238,5 @@ pub(super) fn read(bytes: &[u8], kind: Kind, required: &mut Required) -> Result<
     if counts.categories == 0 {
         return Err(Error::Invalid);
     }
-    Ok(counts)
+    Ok((counts, seen))
 }

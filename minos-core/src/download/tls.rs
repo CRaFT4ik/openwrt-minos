@@ -47,6 +47,9 @@ impl std::fmt::Debug for Artifact<'_> {
     }
 }
 impl Artifact<'_> {
+    pub(crate) fn geo_document(&self) -> &crate::model::Document {
+        self.request.source
+    }
     pub(crate) fn geo_bytes(&self) -> &[u8] {
         &self.body
     }

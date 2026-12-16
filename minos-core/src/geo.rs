@@ -5,6 +5,10 @@ use crate::model::{Destination, Document, Domain};
 use std::collections::BTreeMap;
 
 mod dat;
+#[cfg(target_os = "linux")]
+mod tools;
+#[cfg(target_os = "linux")]
+pub use tools::{Query, Tools, Verified};
 
 #[cfg(target_os = "linux")]
 mod pair;
@@ -23,6 +27,9 @@ pub enum Error {
     Limit,
     Missing,
     Metadata,
+    Tool,
+    Busy,
+    Timeout,
     Conflict,
     Integrity,
     Denied,
@@ -62,6 +69,16 @@ fn require(map: &mut Required, selector: &str, left: &mut usize) -> Result<()> {
 /// rules, including exclusions and unbound rules. Never rebuild a database
 /// from this summary. Only the original byte slices retain Xray semantics.
 pub fn validate(document: &Document, geoip: &[u8], geosite: &[u8]) -> Result<Summary> {
+    let (mut ip, mut site) = requirements(document)?;
+    let (geoip, _) = dat::read(geoip, dat::Kind::Ip, &mut ip)?;
+    let (geosite, _) = dat::read(geosite, dat::Kind::Site, &mut site)?;
+    if !ip.is_empty() || !site.is_empty() {
+        return Err(Error::Missing);
+    }
+    Ok(Summary { geoip, geosite })
+}
+
+fn requirements(document: &Document) -> Result<(Required, Required)> {
     document.validate().map_err(|_| Error::Document)?;
     let mut ip = Required::new();
     let mut site = Required::new();
@@ -78,12 +95,5 @@ pub fn validate(document: &Document, geoip: &[u8], geosite: &[u8]) -> Result<Sum
             }
         }
     }
-    let summary = Summary {
-        geoip: dat::read(geoip, dat::Kind::Ip, &mut ip)?,
-        geosite: dat::read(geosite, dat::Kind::Site, &mut site)?,
-    };
-    if !ip.is_empty() || !site.is_empty() {
-        return Err(Error::Missing);
-    }
-    Ok(summary)
+    Ok((ip, site))
 }
