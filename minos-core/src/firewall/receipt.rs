@@ -18,7 +18,8 @@ pub struct Scope {
 /// generation freshly verified (or absence established), execute exactly
 /// these bytes with fixed nft -cnj -f - and nft -nje -f -, then independently
 /// nft -nj list table inet minos. Require successful exit, bounded runtime
-/// and complete stdout. Never accept user-supplied echoes or inventory.
+/// and complete stdout with empty stderr through EOF. Never accept
+/// user-supplied echoes or inventory.
 pub trait Controller {
     fn check(&mut self, batch: &str) -> Result<()>;
     fn commit(&mut self, batch: &str) -> Result<Vec<u8>>;
@@ -705,6 +706,10 @@ mod tests {
             generation: 1,
         };
         Receipt::transaction(&plan, scope).unwrap();
+        let original = plan.rpdb[0][3].clone();
+        plan.rpdb[0][3] = "del".into();
+        assert!(Receipt::transaction(&plan, scope).is_err());
+        plan.rpdb[0][3] = original;
         let undo = plan.undo.pop().unwrap();
         assert!(Receipt::transaction(&plan, scope).is_err());
         plan.undo.push(undo);

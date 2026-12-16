@@ -40,6 +40,19 @@ pub struct Evidence {
 }
 
 impl Journal {
+    // The writer encodes only the same entries used by exact inspection.
+    pub(crate) fn rule(&self, index: usize) -> Option<&Rule> {
+        self.rules
+            .iter()
+            .find_map(|(r, &i)| (i == index).then_some(r))
+    }
+
+    pub(crate) fn route(&self, index: usize) -> Option<&Route> {
+        self.routes
+            .iter()
+            .find_map(|(r, &i)| (i == index).then_some(r))
+    }
+
     pub fn cold(policy: &Policy) -> Result<Self> {
         Self::partial(policy, &BTreeMap::new(), &[])
     }

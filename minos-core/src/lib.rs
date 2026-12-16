@@ -14,5 +14,7 @@ pub mod rpdb;
 pub mod store;
 #[cfg(target_os = "linux")]
 pub mod topology;
+#[cfg(target_os = "linux")]
+mod transaction;
 pub mod transit;
 pub mod xray;
