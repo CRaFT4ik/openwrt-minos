@@ -36,7 +36,7 @@ fn object<'de, D: Deserializer<'de>, T: Deserialize<'de>>(d: D) -> Result<T, D::
     d.deserialize_map(Object(std::marker::PhantomData))
 }
 
-fn decode<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, DraftError> {
+pub(crate) fn decode<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, DraftError> {
     if bytes.len() > 1024 {
         return Err(Malformed);
     }
@@ -50,7 +50,7 @@ fn present<'de, D: Deserializer<'de>>(d: D) -> Result<Option<bool>, D::Error> {
     bool::deserialize(d).map(Some)
 }
 
-#[derive(Debug, Default, Deserialize, Serialize)]
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct Patch {
     #[serde(
@@ -108,16 +108,58 @@ pub struct Draft {
     pending: Option<Review>,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct Review {
     version: u8,
     base_revision: String,
     edit_id: String,
     changes: Patch,
-    warnings: Vec<&'static str>,
+    warnings: Vec<String>,
+}
+
+#[cfg(target_os = "linux")]
+impl Review {
+    pub(crate) fn valid(&self) -> bool {
+        let patch = &self.changes;
+        let disarm = patch.kill_switch == Some(false);
+        self.version == VERSION
+            && self
+                .base_revision
+                .parse::<u64>()
+                .is_ok_and(|v| v.to_string() == self.base_revision)
+            && self.edit_id.len() == 32
+            && self
+                .edit_id
+                .bytes()
+                .all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'))
+            && (patch.client_vpn.is_some()
+                || patch.router_vpn.is_some()
+                || patch.kill_switch.is_some())
+            && if disarm {
+                self.warnings == ["disarm_kill_switch"]
+            } else {
+                self.warnings.is_empty()
+            }
+    }
+}
+impl fmt::Debug for Review {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Review(..)")
+    }
 }
 
 impl Draft {
+    #[cfg(target_os = "linux")]
+    pub(crate) fn matches(&self, id: &str) -> bool {
+        self.pending.as_ref().is_some_and(|r| r.edit_id == id)
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn superseded(&self, bytes: &[u8]) -> bool {
+        decode::<Approval>(bytes).is_ok_and(|a| !self.matches(&a.edit_id))
+    }
+
     /// Replacing even a rejected edit invalidates every earlier review.
     pub fn review(&mut self, active: &Document, bytes: &[u8]) -> Result<&Review, DraftError> {
         self.pending = None;
@@ -135,7 +177,7 @@ impl Draft {
         }
         let mut warnings = Vec::new();
         if patch.kill_switch == Some(false) {
-            warnings.push("disarm_kill_switch");
+            warnings.push("disarm_kill_switch".into());
         }
         let mut nonce = [0; 16];
         std::fs::File::open("/dev/urandom")

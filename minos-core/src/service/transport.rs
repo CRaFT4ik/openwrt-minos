@@ -1,0 +1,382 @@
+//! One bounded packet each way. A packet is the method byte followed by
+//! the SHA-256 editor/tab scope for writes and the original JSON payload.
+//! The private directory, socket credentials and rpcd ACLs are the trust
+//! boundary. The digest isolates tabs and does not authenticate peers.
+use super::{now, Controller, Error, Method, Reply, Runtime, Scope, Store};
+use sha2::{Digest, Sha256};
+use socket2::{Domain, SockAddr, Socket, Type};
+use std::{
+    fs::{self, File},
+    io::{self, Read},
+    os::{
+        fd::AsRawFd,
+        unix::fs::{FileTypeExt, MetadataExt, PermissionsExt},
+    },
+    path::{Path, PathBuf},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        mpsc, Arc,
+    },
+    thread,
+    time::Duration,
+};
+use Error::*;
+
+const MAX: usize = 1 + 32 + 1024;
+const CLIENTS: usize = 16;
+const READ: Duration = Duration::from_secs(1);
+const CALL: Duration = Duration::from_secs(3);
+
+fn endpoint(dir: &Path) -> Result<PathBuf, Error> {
+    let uid = unsafe { libc::geteuid() };
+    if !dir.is_absolute()
+        || dir.parent().is_none()
+        || dir.canonicalize()?.as_os_str() != dir.as_os_str()
+    {
+        return Err(Denied);
+    }
+    for path in dir.ancestors() {
+        let m = fs::symlink_metadata(path)?;
+        if !m.is_dir()
+            || (m.uid() != uid && m.uid() != 0)
+            || (path == dir && (m.uid() != uid || m.mode() & 0o7777 != 0o700))
+            || (m.mode() & 0o022 != 0 && !(path == Path::new("/tmp") && m.mode() & 0o1000 != 0))
+        {
+            return Err(Denied);
+        }
+    }
+    Ok(dir.join("control"))
+}
+fn owned_socket(path: &Path) -> Result<fs::Metadata, Error> {
+    let m = fs::symlink_metadata(path)?;
+    if !m.file_type().is_socket() || m.nlink() != 1 || m.uid() != unsafe { libc::geteuid() } {
+        return Err(Denied);
+    }
+    Ok(m)
+}
+fn identity(path: &Path) -> Result<(u64, u64), Error> {
+    let m = owned_socket(path)?;
+    if m.mode() & 0o7777 != 0o600 {
+        return Err(Denied);
+    }
+    Ok((m.dev(), m.ino()))
+}
+fn peer(s: &Socket) -> Result<(), Error> {
+    let mut cred = libc::ucred {
+        pid: 0,
+        uid: 0,
+        gid: 0,
+    };
+    let mut len = std::mem::size_of_val(&cred) as libc::socklen_t;
+    // SAFETY: socket remains live; len describes the writable credential buffer.
+    let ok = unsafe {
+        libc::getsockopt(
+            s.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_PEERCRED,
+            (&mut cred as *mut libc::ucred).cast(),
+            &mut len,
+        ) == 0
+            && cred.uid == libc::geteuid()
+    };
+    if !ok || len as usize != std::mem::size_of_val(&cred) || cred.pid <= 0 {
+        return Err(Denied);
+    }
+    Ok(())
+}
+fn socket() -> Result<Socket, Error> {
+    let s = Socket::new(Domain::UNIX, Type::SEQPACKET, None)?;
+    s.set_nonblocking(true)?;
+    Ok(s)
+}
+fn event(s: &Socket) -> libc::pollfd {
+    libc::pollfd {
+        fd: s.as_raw_fd(),
+        events: libc::POLLIN,
+        revents: 0,
+    }
+}
+fn poll(fds: &mut [libc::pollfd], ms: i32) -> Result<(), Error> {
+    // SAFETY: all descriptors remain live and the buffer covers the count.
+    if unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as _, ms) } < 0
+        && io::Error::last_os_error().kind() != io::ErrorKind::Interrupted
+    {
+        return Err(Unavailable);
+    }
+    Ok(())
+}
+fn token(value: Option<&str>) -> Result<&str, Error> {
+    value
+        .filter(|v| {
+            v.len() == 32
+                && v.bytes()
+                    .all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'))
+                && v.bytes().any(|b| b != b'0')
+        })
+        .ok_or(Denied)
+}
+/// The editor MUST come from authenticated rpcd metadata, never from a
+/// user parameter. Each page supplies its own random tab nonce. Status
+/// accepts neither value. The three-second deadline covers the entire call.
+/// A long transaction may outlast its caller. Check status and reconcile it
+/// before proceeding. A transport failure never authorizes replay.
+pub fn call(
+    dir: &Path,
+    method: Method,
+    editor: Option<&str>,
+    tab: Option<&str>,
+    payload: &str,
+) -> Result<Reply, Error> {
+    let end = now()? + CALL;
+    if payload.len() > 1024 {
+        return Err(Malformed);
+    }
+    let mut packet = Vec::with_capacity(MAX);
+    packet.push(match method {
+        Method::Status => 0,
+        Method::Review => 1,
+        Method::Cancel => 2,
+        Method::Submit => 3,
+    });
+    if method != Method::Status {
+        let digest = Sha256::new()
+            .chain_update(token(editor)?.as_bytes())
+            .chain_update(token(tab)?.as_bytes())
+            .finalize();
+        packet.extend_from_slice(&digest)
+    } else if editor.is_some() || tab.is_some() {
+        return Err(Malformed);
+    }
+    packet.extend_from_slice(payload.as_bytes());
+    let path = endpoint(dir)?;
+    let before = identity(&path)?;
+    let s = socket()?;
+    s.connect(&SockAddr::unix(&path)?)?;
+    peer(&s)?;
+    if before != identity(&path)? || now()? >= end {
+        return Err(Unavailable);
+    }
+    if s.send(&packet)? != packet.len() {
+        return Err(Unavailable);
+    }
+    let mut buf = [0; 2049];
+    loop {
+        if now()? >= end {
+            return Err(Unavailable);
+        }
+        match (&s).read(&mut buf) {
+            Ok(n) if n > 0 && n < buf.len() => {
+                return decode_reply(method, &buf[..n]);
+            }
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => poll(&mut [event(&s)], 50)?,
+            _ => return Err(Unavailable),
+        }
+    }
+}
+
+fn decode_reply(method: Method, bytes: &[u8]) -> Result<Reply, Error> {
+    let result: Result<Reply, Error> = serde_json::from_slice(bytes).map_err(|_| Unavailable)?;
+    // Accept only this protocol's exact encoding, including duplicate-free objects.
+    if serde_json::to_vec(&result).map_err(|_| Unavailable)? != bytes {
+        return Err(Unavailable);
+    }
+    let reply = result?;
+    let valid = match (method, &reply) {
+        (Method::Status, Reply::Status { revision, .. })
+        | (Method::Submit, Reply::Submitted { revision }) => revision
+            .parse::<u64>()
+            .is_ok_and(|v| v.to_string() == *revision),
+        (Method::Review, Reply::Review(review)) => review.valid(),
+        (Method::Cancel, Reply::Cancelled {}) => true,
+        _ => false,
+    };
+    if valid {
+        Ok(reply)
+    } else {
+        Err(Unavailable)
+    }
+}
+
+struct Job {
+    stream: Socket,
+    method: Method,
+    scope: Option<Scope>,
+    body: Vec<u8>,
+    end: Duration,
+}
+impl Job {
+    fn parse(stream: Socket, bytes: &[u8], end: Duration) -> Result<Self, Error> {
+        let (method, scope, body) = match bytes {
+            [0, body @ ..] => (Method::Status, None, body),
+            [id @ 1..=3, rest @ ..] if rest.len() >= 32 => {
+                let method = match id {
+                    1 => Method::Review,
+                    2 => Method::Cancel,
+                    _ => Method::Submit,
+                };
+                let scope: Scope = rest[..32].try_into().map_err(|_| Denied)?;
+                if scope == [0; 32] {
+                    return Err(Denied);
+                }
+                (method, Some(scope), &rest[32..])
+            }
+            _ => return Err(Malformed),
+        };
+        if body.len() > 1024 {
+            return Err(Malformed);
+        }
+        Ok(Self {
+            stream,
+            method,
+            scope,
+            body: body.to_vec(),
+            end,
+        })
+    }
+}
+fn respond(s: &Socket, result: Result<Reply, Error>) {
+    if let Ok(bytes) = serde_json::to_vec(&result) {
+        if bytes.len() <= 2048 {
+            let _ = s.send(&bytes);
+        }
+    }
+}
+
+pub struct Server {
+    _lock: File,
+    path: PathBuf,
+    inode: (u64, u64),
+    listener: Socket,
+    controller: Option<Controller>,
+}
+impl Drop for Server {
+    fn drop(&mut self) {
+        if identity(&self.path) == Ok(self.inode) {
+            let _ = fs::remove_file(&self.path);
+        }
+    }
+}
+impl Server {
+    /// Supply a dedicated, precreated 0700 runtime directory. A directory
+    /// lock distinguishes a socket left by a crashed instance from a live one.
+    pub fn bind(dir: &Path, store: Store, runtime: impl Runtime) -> Result<Self, Error> {
+        let controller = Controller::new(store, runtime)?;
+        let path = endpoint(dir)?;
+        let lock = File::open(dir)?;
+        lock.try_lock().map_err(|_| Busy)?;
+        match fs::symlink_metadata(&path) {
+            Ok(_) => {
+                // A crash between bind and chmod can leave the initial
+                // mode. Only under the dedicated directory lock may we
+                // remove this owned single-link socket regardless of mode.
+                owned_socket(&path)?;
+                fs::remove_file(&path)?;
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(_) => return Err(Denied),
+        }
+        let listener = socket()?;
+        listener.bind(&SockAddr::unix(&path)?)?;
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
+        let inode = identity(&path)?;
+        listener.listen(CLIENTS as i32)?;
+        Ok(Self {
+            _lock: lock,
+            path,
+            inode,
+            listener,
+            controller: Some(controller),
+        })
+    }
+    /// Stop accepting work when stop becomes true, then finish the sole
+    /// in-flight transaction and release the Store. Runtime calls must be bounded.
+    pub fn run(mut self, stop: &AtomicBool) -> Result<(), Error> {
+        let mut controller = self.controller.take().ok_or(Unavailable)?;
+        let (tx, rx) = mpsc::sync_channel::<Job>(1);
+        let busy = Arc::new(AtomicBool::new(false));
+        let occupied = busy.clone();
+        let worker = thread::Builder::new().spawn(move || {
+            while let Ok(job) = rx.recv() {
+                let result = controller.handle(job.method, job.scope, &job.body, job.end);
+                occupied.store(false, Ordering::Release);
+                respond(&job.stream, result)
+            }
+        })?;
+        let result = self.serve(stop, &tx, &busy, &worker);
+        drop(tx);
+        worker.join().map_err(|_| Uncertain)?;
+        result
+    }
+    fn serve(
+        &self,
+        stop: &AtomicBool,
+        tx: &mpsc::SyncSender<Job>,
+        busy: &AtomicBool,
+        worker: &thread::JoinHandle<()>,
+    ) -> Result<(), Error> {
+        let mut waiting: Vec<(Socket, Duration)> = Vec::with_capacity(CLIENTS);
+        while !stop.load(Ordering::Acquire) {
+            if worker.is_finished() {
+                return Err(Uncertain);
+            }
+            let mut fds = [event(&self.listener); CLIENTS + 1];
+            for (fd, (client, _)) in fds[1..].iter_mut().zip(&waiting) {
+                *fd = event(client)
+            }
+            poll(&mut fds[..=waiting.len()], 50)?;
+            if stop.load(Ordering::Acquire) {
+                break;
+            }
+            let at = now()?;
+            for i in (0..waiting.len()).rev() {
+                if at >= waiting[i].1 {
+                    waiting.swap_remove(i);
+                    continue;
+                }
+                if fds[i + 1].revents == 0 {
+                    continue;
+                }
+                let (s, end) = waiting.swap_remove(i);
+                let mut bytes = [0; MAX + 1];
+                let Ok(n) = (&s).read(&mut bytes) else {
+                    continue;
+                };
+                if n == 0 || n > MAX {
+                    continue;
+                }
+                let Ok(job) = Job::parse(s, &bytes[..n], end) else {
+                    continue;
+                };
+                if busy.swap(true, Ordering::AcqRel) {
+                    respond(&job.stream, Err(Busy))
+                } else {
+                    tx.try_send(job).map_err(|_| Uncertain)?;
+                }
+            }
+            if fds[0].revents != 0 {
+                match self.listener.accept() {
+                    Ok((s, _)) => {
+                        s.set_nonblocking(true)?;
+                        if peer(&s).is_err() {
+                            continue;
+                        }
+                        if waiting.len() >= CLIENTS {
+                            respond(&s, Err(Busy))
+                        } else {
+                            waiting.push((s, at + READ))
+                        }
+                    }
+                    Err(e)
+                        if matches!(
+                            e.kind(),
+                            io::ErrorKind::WouldBlock
+                                | io::ErrorKind::Interrupted
+                                | io::ErrorKind::ConnectionAborted
+                        ) => {}
+                    Err(_) => return Err(Unavailable),
+                }
+            }
+        }
+        Ok(())
+    }
+}

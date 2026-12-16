@@ -1,0 +1,525 @@
+#![cfg(all(target_os = "linux", debug_assertions))]
+use minos_core::{
+    model::{Auth, Document},
+    service::*,
+    store::Store,
+};
+use serde_json::{json, Value};
+use std::{
+    fs,
+    os::unix::fs::{DirBuilderExt, PermissionsExt},
+    path::PathBuf,
+    sync::{
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+        Arc,
+    },
+    thread,
+    time::Duration,
+};
+
+struct Temp(PathBuf);
+impl Temp {
+    fn new() -> Self {
+        static ID: AtomicUsize = AtomicUsize::new(0);
+        let root = PathBuf::from(format!(
+            "/tmp/minos-service-{}-{}",
+            std::process::id(),
+            ID.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::DirBuilder::new().mode(0o700).create(&root).unwrap();
+        Self(root)
+    }
+    fn store(&self) -> Store {
+        Store::open_for_test(&self.0.join("data")).unwrap()
+    }
+    fn start(&self, runtime: impl Runtime) -> Guard {
+        let server = Server::bind(&self.0, self.store(), runtime).unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let flag = stop.clone();
+        Guard(
+            stop,
+            Some(thread::spawn(move || server.run(&flag).unwrap())),
+        )
+    }
+    fn invoke(&self, m: Method, ed: &str, tab: &str, p: Value) -> Result<Value, Error> {
+        call(&self.0, m, Some(ed), Some(tab), &p.to_string())
+            .map(|r| serde_json::to_value(r).unwrap())
+    }
+    fn status(&self) -> Result<Value, Error> {
+        call(&self.0, Method::Status, None, None, "{}").map(|r| serde_json::to_value(r).unwrap())
+    }
+    fn review(&self, tab: &str) -> Value {
+        self.invoke(
+            Method::Review,
+            A,
+            tab,
+            json!({"version":1,"base_revision":"0","patch":{"kill_switch":false}}),
+        )
+        .unwrap()
+    }
+}
+impl Drop for Temp {
+    fn drop(&mut self) {
+        fs::remove_dir_all(&self.0).unwrap();
+    }
+}
+struct Guard(Arc<AtomicBool>, Option<thread::JoinHandle<()>>);
+impl Drop for Guard {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Release);
+        self.1.take().unwrap().join().unwrap();
+    }
+}
+const A: &str = "aaaaaaabaaaaaaabaaaaaaabaaaaaaab";
+const B: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+fn submit(r: &Value) -> Value {
+    json!({"version":1,"base_revision":r["base_revision"],"edit_id":r["edit_id"],"acknowledge_disarm":true})
+}
+struct Lab(Outcome);
+impl Runtime for Lab {
+    fn ready(&mut self, _: &Document) -> bool {
+        true
+    }
+    fn observe(&mut self, d: &Document) -> Option<Observation> {
+        Observation::now(d.revision, Some(Route::Blocked), None, None).ok()
+    }
+    fn apply(&mut self, d: &Document, staged: &Document) -> Outcome {
+        assert!(staged.revision > d.revision);
+        self.0
+    }
+}
+
+#[test]
+fn scoped_consumable_disarm_revision_and_restart() {
+    let t = Temp::new();
+    let g = t.start(Lab(Outcome::Verified));
+    let s = t.status().unwrap();
+    assert_eq!(s["runtime"]["client_vpn"], "blocked");
+    assert_eq!(s["runtime"]["kill_switch"], Value::Null);
+    let edit = t.review(A);
+    assert_eq!(edit["warnings"], json!(["disarm_kill_switch"]));
+    assert_eq!(
+        t.invoke(Method::Submit, B, A, submit(&edit)),
+        Err(Error::ExpiredEdit)
+    );
+    let mut no = submit(&edit);
+    no.as_object_mut().unwrap().remove("acknowledge_disarm");
+    assert_eq!(
+        t.invoke(Method::Submit, A, A, no),
+        Err(Error::DisarmRequired)
+    );
+    assert_eq!(
+        t.invoke(Method::Submit, A, A, submit(&edit)),
+        Err(Error::ExpiredEdit)
+    );
+    let other = t.review(B);
+    let last = t.review(A);
+    assert_eq!(
+        t.invoke(Method::Cancel, A, A, json!({"edit_id":edit["edit_id"]})),
+        Err(Error::ExpiredEdit)
+    );
+    assert_eq!(
+        t.invoke(Method::Cancel, A, B, json!({"edit_id":other["edit_id"]})),
+        Ok(json!({}))
+    );
+    assert_eq!(
+        t.invoke(Method::Submit, A, B, submit(&other)),
+        Err(Error::ExpiredEdit)
+    );
+    drop(g);
+    let g = t.start(Lab(Outcome::Verified));
+    assert_eq!(
+        t.invoke(Method::Submit, A, A, submit(&last)),
+        Err(Error::ExpiredEdit)
+    );
+    let r = t.review(A);
+    let stale = t.review(B);
+    assert_eq!(
+        t.invoke(Method::Submit, A, A, submit(&r)),
+        Ok(json!({"revision":"1"}))
+    );
+    assert_eq!(
+        t.invoke(Method::Submit, A, B, submit(&stale)),
+        Err(Error::Conflict)
+    );
+    assert_eq!(t.status().unwrap()["policy"]["kill_switch"], false);
+    drop(g);
+    assert!(!t.store().load().unwrap().kill_switch);
+}
+#[test]
+fn denied_pending_uncertain_and_rejected() {
+    let t = Temp::new();
+    let mut store = t.store();
+    store.stage(Document::default(), 0).unwrap();
+    assert!(matches!(
+        Server::bind(&t.0, store, Unavailable),
+        Err(Error::Pending)
+    ));
+    let g = t.start(Unavailable);
+    let status = t.status().unwrap();
+    assert_eq!(status["revision"], "0");
+    assert_eq!(status["runtime"], Value::Null);
+    assert_eq!(
+        t.invoke(Method::Submit, A, A, submit(&t.review(A))),
+        Err(Error::Unavailable)
+    );
+    drop(g);
+    let g = t.start(Lab(Outcome::Rejected));
+    assert_eq!(
+        t.invoke(Method::Submit, A, A, submit(&t.review(A))),
+        Err(Error::Rejected)
+    );
+    assert_eq!(t.status().unwrap()["revision"], "0");
+    drop(g);
+    let g = t.start(Lab(Outcome::Uncertain));
+    assert_eq!(
+        t.invoke(Method::Submit, A, A, submit(&t.review(A))),
+        Err(Error::Uncertain)
+    );
+    assert_eq!(t.status(), Err(Error::Uncertain));
+    assert_eq!(
+        t.invoke(Method::Review, A, A, json!({})),
+        Err(Error::Uncertain)
+    );
+    drop(g);
+    let _g = t.start(Unavailable);
+    assert_eq!(t.status().unwrap()["revision"], "0");
+    assert_eq!(
+        t.invoke(Method::Submit, A, A, submit(&t.review(A))),
+        Err(Error::Unavailable)
+    );
+}
+#[test]
+fn strict_payload_redaction_precision_and_endpoint() {
+    let t = Temp::new();
+    let mut store = t.store();
+    let mut d = Document::default();
+    d.listeners[0].auth = Some(Auth {
+        username: "private".into(),
+        password: "marker".into(),
+    });
+    store.stage(d, 0).unwrap();
+    store.confirm(1).unwrap();
+    drop(store);
+    for (file, key) in [("state", "confirmed"), ("generation-b", "revision")] {
+        let p = t.0.join("data").join(file);
+        let mut v: Value = serde_json::from_slice(&fs::read(&p).unwrap()).unwrap();
+        let rev = json!(9007199254740993_u64);
+        v[key] = rev.clone();
+        if file == "state" {
+            v["high"] = rev;
+        }
+        fs::write(p, v.to_string()).unwrap();
+    }
+    let _g = t.start(Lab(Outcome::Verified));
+    let s = t.status().unwrap();
+    assert_eq!(s["revision"], "9007199254740993");
+    assert!(!s.to_string().contains("marker"));
+    assert_eq!(s.as_object().unwrap().len(), 3);
+    for p in [
+        r#"{"version":1,"version":1,"base_revision":"9007199254740993","patch":{"kill_switch":false}}"#,
+        r#"{"version":1,"base_revision":"9007199254740993","patch":{"kill_switch":false,"kill_switch":true}}"#,
+        r#"{"version":1,"base_revision":"9007199254740993","patch":{"kill_switch":false},"editor":""}"#,
+        &"x".repeat(1025),
+    ] {
+        assert!(matches!(
+            call(&t.0, Method::Review, Some(A), Some(A), p),
+            Err(Error::Malformed)
+        ));
+    }
+    assert!(matches!(
+        call(&t.0, Method::Review, None, Some(A), "{}"),
+        Err(Error::Denied)
+    ));
+    let r = t
+        .invoke(
+            Method::Review,
+            A,
+            A,
+            json!({"version":1,"base_revision":"9007199254740993","patch":{"kill_switch":false}}),
+        )
+        .unwrap();
+    assert_eq!(
+        t.invoke(Method::Submit, A, A, submit(&r)),
+        Ok(json!({"revision":"9007199254740994"}))
+    );
+    fs::set_permissions(t.0.join("control"), fs::Permissions::from_mode(0o666)).unwrap();
+    assert!(t.status().is_err());
+}
+
+#[test]
+fn no_old_observations_and_no_queue_behind_apply() {
+    struct Slow {
+        old: Option<Observation>,
+        entered: Arc<AtomicBool>,
+        release: Arc<AtomicBool>,
+    }
+    impl Runtime for Slow {
+        fn ready(&mut self, _: &Document) -> bool {
+            true
+        }
+        fn observe(&mut self, d: &Document) -> Option<Observation> {
+            if self.old.is_none() {
+                self.old = Observation::now(d.revision, Some(Route::Vpn), None, None).ok();
+            }
+            self.old
+        }
+        fn apply(&mut self, _: &Document, _: &Document) -> Outcome {
+            self.entered.store(true, Ordering::Release);
+            while !self.release.load(Ordering::Acquire) {
+                thread::sleep(Duration::from_millis(5))
+            }
+            Outcome::Rejected
+        }
+    }
+    let t = Temp::new();
+    let entered = Arc::new(AtomicBool::new(false));
+    let release = Arc::new(AtomicBool::new(false));
+    let _g = t.start(Slow {
+        old: None,
+        entered: entered.clone(),
+        release: release.clone(),
+    });
+    assert_eq!(t.status().unwrap()["runtime"]["client_vpn"], "vpn");
+    let r = t.review(A);
+    thread::scope(|s| {
+        let job = s.spawn(|| t.invoke(Method::Submit, A, A, submit(&r)));
+        for _ in 0..100 {
+            if entered.load(Ordering::Acquire) {
+                break;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        let during = t.status();
+        release.store(true, Ordering::Release);
+        assert_eq!(during, Err(Error::Busy));
+        assert_eq!(job.join().unwrap(), Err(Error::Rejected));
+    });
+    assert_eq!(t.status().unwrap()["runtime"], Value::Null);
+}
+#[test]
+fn stalled_oversized_disconnected_clients_and_shutdown() {
+    use socket2::{Domain, SockAddr, Socket, Type};
+    let t = Temp::new();
+    let g = t.start(Lab(Outcome::Verified));
+    let connect = || {
+        let s = Socket::new(Domain::UNIX, Type::SEQPACKET, None).unwrap();
+        s.connect(&SockAddr::unix(t.0.join("control")).unwrap())
+            .unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        s
+    };
+    let idle = connect();
+    drop(connect());
+    let huge = connect();
+    huge.send(&[1; 8192]).unwrap();
+    assert_eq!(t.status().unwrap()["revision"], "0");
+    let mut buf = [std::mem::MaybeUninit::uninit(); 256];
+    assert_eq!(idle.recv(&mut buf).unwrap(), 0);
+    drop(g);
+    assert!(!t.0.join("control").exists());
+}
+
+#[test]
+fn switched_pending_content_never_confirms() {
+    struct Swap(PathBuf);
+    impl Runtime for Swap {
+        fn ready(&mut self, _: &Document) -> bool {
+            true
+        }
+        fn apply(&mut self, _: &Document, _: &Document) -> Outcome {
+            let path = self.0.join("data/generation-b");
+            let mut d: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+            d["kill_switch"] = json!(true);
+            fs::write(path, d.to_string()).unwrap();
+            Outcome::Verified
+        }
+    }
+    let t = Temp::new();
+    let g = t.start(Swap(t.0.clone()));
+    assert_eq!(
+        t.invoke(Method::Submit, A, A, submit(&t.review(A))),
+        Err(Error::Uncertain)
+    );
+    assert_eq!(t.status(), Err(Error::Uncertain));
+    drop(g);
+    assert_eq!(t.store().load().unwrap().revision, 0);
+}
+
+#[test]
+fn bad_endpoint_and_synthetic_response() {
+    use socket2::{Domain, SockAddr, Socket, Type};
+    let t = Temp::new();
+    let path = t.0.join("control");
+    let fake = Socket::new(Domain::UNIX, Type::SEQPACKET, None).unwrap();
+    fake.bind(&SockAddr::unix(&path).unwrap()).unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+    fake.listen(2).unwrap();
+    thread::scope(|s| {
+        s.spawn(|| {
+            let (stream, _) = fake.accept().unwrap();
+            let mut buf = [std::mem::MaybeUninit::uninit(); 256];
+            stream.recv(&mut buf).unwrap();
+            stream.send(br#"{"Ok":{"revision":"private"}}"#).unwrap();
+        });
+        assert_eq!(t.status(), Err(Error::Unavailable));
+    });
+    fs::remove_file(&path).unwrap();
+    fs::write(&path, "marker").unwrap();
+    assert!(Server::bind(&t.0, t.store(), Unavailable).is_err());
+    assert_eq!(fs::read(&path).unwrap(), b"marker");
+}
+
+#[test]
+fn bounded_edits_and_editor_metadata() {
+    let t = Temp::new();
+    let _g = t.start(Unavailable);
+    for ed in [
+        "",
+        "00000000000000000000000000000000",
+        "invalid",
+        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaG",
+    ] {
+        assert_eq!(
+            t.invoke(Method::Review, ed, A, json!({})),
+            Err(Error::Denied)
+        );
+    }
+    for id in 1..=32 {
+        t.review(&format!("{id:032x}"));
+    }
+    assert_eq!(
+        t.invoke(
+            Method::Review,
+            A,
+            A,
+            json!({"version":1,"base_revision":"0","patch":{"kill_switch":false}})
+        ),
+        Err(Error::Busy)
+    );
+    let first = t.review(&format!("{:032x}", 1));
+    let next = t.review(&format!("{:032x}", 1));
+    assert_ne!(first, next);
+    assert_eq!(
+        t.invoke(Method::Submit, A, &format!("{:032x}", 1), submit(&first)),
+        Err(Error::ExpiredEdit)
+    );
+    assert_eq!(
+        t.invoke(
+            Method::Cancel,
+            A,
+            &format!("{:032x}", 1),
+            json!({"edit_id":next["edit_id"]})
+        ),
+        Ok(json!({}))
+    );
+    t.review(A);
+}
+
+#[test]
+fn crash_before_permission_tightening_only_recovers_private_stale_socket() {
+    use socket2::{Domain, SockAddr, Socket, Type};
+    let t = Temp::new();
+    let path = t.0.join("control");
+    let stale = Socket::new(Domain::UNIX, Type::SEQPACKET, None).unwrap();
+    stale.bind(&SockAddr::unix(&path).unwrap()).unwrap();
+    drop(stale);
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+    assert!(t.status().is_err());
+    fs::hard_link(&path, t.0.join("extra")).unwrap();
+    assert!(Server::bind(&t.0, t.store(), Unavailable).is_err());
+    fs::remove_file(t.0.join("extra")).unwrap();
+    let _g = t.start(Unavailable);
+    assert_eq!(
+        fs::metadata(path).unwrap().permissions().mode() & 0o7777,
+        0o600
+    );
+    assert_eq!(t.status().unwrap()["revision"], "0");
+}
+
+#[test]
+fn uncertain_durable_selector_during_runtime_latches_writes() {
+    struct Disturb(PathBuf);
+    impl Runtime for Disturb {
+        fn ready(&mut self, _: &Document) -> bool {
+            true
+        }
+        fn apply(&mut self, _: &Document, _: &Document) -> Outcome {
+            fs::remove_file(self.0.join("data/state")).unwrap();
+            Outcome::Verified
+        }
+    }
+    let t = Temp::new();
+    let _g = t.start(Disturb(t.0.clone()));
+    assert_eq!(
+        t.invoke(Method::Submit, A, A, submit(&t.review(A))),
+        Err(Error::Uncertain)
+    );
+    assert_eq!(t.status(), Err(Error::Uncertain));
+}
+
+#[test]
+fn interrupted_client_cannot_replay_completed_apply() {
+    use sha2::{Digest, Sha256};
+    use socket2::{Domain, SockAddr, Socket, Type};
+    let t = Temp::new();
+    let _g = t.start(Lab(Outcome::Verified));
+    let r = t.review(A);
+    let packet = submit(&r).to_string();
+    let socket = Socket::new(Domain::UNIX, Type::SEQPACKET, None).unwrap();
+    socket
+        .connect(&SockAddr::unix(t.0.join("control")).unwrap())
+        .unwrap();
+    let mut bytes = vec![3];
+    bytes.extend_from_slice(&Sha256::new().chain_update(A).chain_update(A).finalize());
+    bytes.extend_from_slice(packet.as_bytes());
+    socket.send(&bytes).unwrap();
+    drop(socket);
+    for _ in 0..100 {
+        if t.status().is_ok_and(|s| s["revision"] == "1") {
+            break;
+        }
+        thread::sleep(Duration::from_millis(5))
+    }
+    assert_eq!(t.status().unwrap()["revision"], "1");
+    assert_eq!(
+        t.invoke(Method::Submit, A, A, submit(&r)),
+        Err(Error::ExpiredEdit)
+    );
+}
+
+#[test]
+fn ready_cannot_authorize_substituted_source() {
+    struct Disturb(PathBuf);
+    impl Runtime for Disturb {
+        fn ready(&mut self, _: &Document) -> bool {
+            let path = self.0.join("data/generation-b");
+            let mut d: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+            d["router_vpn"] = json!(true);
+            fs::write(path, d.to_string()).unwrap();
+            true
+        }
+        fn apply(&mut self, _: &Document, _: &Document) -> Outcome {
+            Outcome::Verified
+        }
+    }
+    let t = Temp::new();
+    let mut store = t.store();
+    store.stage(Document::default(), 0).unwrap();
+    store.confirm(1).unwrap();
+    drop(store);
+    let _g = t.start(Disturb(t.0.clone()));
+    let r = t
+        .invoke(
+            Method::Review,
+            A,
+            A,
+            json!({"version":1,"base_revision":"1","patch":{"kill_switch":false}}),
+        )
+        .unwrap();
+    assert_eq!(
+        t.invoke(Method::Submit, A, A, submit(&r)),
+        Err(Error::Uncertain)
+    );
+    assert_eq!(t.status(), Err(Error::Uncertain));
+}

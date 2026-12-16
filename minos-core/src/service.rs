@@ -1,0 +1,418 @@
+//! Private controller for the overview. No path, session token, document or
+//! invocation of a program is part of the end-user protocol.
+mod transport;
+use crate::{
+    draft::{decode, Draft, DraftError, Review},
+    model::Document,
+    store::{Store, StoreError},
+};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::{collections::HashMap, time::Duration};
+pub use transport::{call, Server};
+use Error::*;
+
+const REVIEW: Duration = Duration::from_secs(120);
+const OBSERVATION: Duration = Duration::from_secs(5);
+const CAPACITY: usize = 32;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Method {
+    Status,
+    Review,
+    Cancel,
+    Submit,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Error {
+    Malformed,
+    Conflict,
+    NoChanges,
+    ExpiredEdit,
+    DisarmRequired,
+    Unavailable,
+    Denied,
+    Busy,
+    Pending,
+    Rejected,
+    Uncertain,
+}
+impl From<DraftError> for Error {
+    fn from(e: DraftError) -> Self {
+        match e {
+            DraftError::Malformed => Malformed,
+            DraftError::Conflict => Conflict,
+            DraftError::NoChanges => NoChanges,
+            DraftError::ExpiredEdit => ExpiredEdit,
+            DraftError::DisarmRequired => DisarmRequired,
+            DraftError::Unavailable => Error::Unavailable,
+        }
+    }
+}
+impl From<std::io::Error> for Error {
+    fn from(_: std::io::Error) -> Self {
+        Error::Unavailable
+    }
+}
+
+fn now() -> Result<Duration, Error> {
+    let mut t = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // SAFETY: t is writable. Suspend consumes review and I/O leases.
+    if unsafe { libc::clock_gettime(libc::CLOCK_BOOTTIME, &mut t) } != 0 {
+        return Err(Error::Unavailable);
+    }
+    Ok(Duration::new(
+        t.tv_sec.try_into().map_err(|_| Error::Unavailable)?,
+        t.tv_nsec as u32,
+    ))
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Route {
+    Vpn,
+    Direct,
+    Blocked,
+    Error,
+}
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Protection {
+    Active,
+    Off,
+    Error,
+}
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Facts {
+    client_vpn: Option<Route>,
+    router_vpn: Option<Route>,
+    kill_switch: Option<Protection>,
+}
+
+#[derive(Clone, Copy)]
+pub struct Observation {
+    revision: u64,
+    at: Duration,
+    facts: Facts,
+}
+impl Observation {
+    /// Call only upon actual measurement. Do not refresh cached evidence by
+    /// stamping it at display time.
+    pub fn now(
+        revision: u64,
+        client_vpn: Option<Route>,
+        router_vpn: Option<Route>,
+        kill_switch: Option<Protection>,
+    ) -> Result<Self, Error> {
+        Ok(Self {
+            revision,
+            at: now()?,
+            facts: Facts {
+                client_vpn,
+                router_vpn,
+                kill_switch,
+            },
+        })
+    }
+    fn fresh(self, revision: u64, since: Duration, end: Duration) -> Option<Facts> {
+        (self.revision == revision && self.at > since && end.checked_sub(self.at)? < OBSERVATION)
+            .then_some(self.facts)
+    }
+}
+#[derive(Clone, Copy, Debug)]
+pub enum Outcome {
+    /// The adapter independently verified activation of this staged generation.
+    Verified,
+    /// Prior runtime intact or fully restored, including its protection.
+    Rejected,
+    /// A change may have escaped. Keep pending evidence and stop all writes.
+    Uncertain,
+}
+
+/// Trusted, private-to-controller code. All methods run on the single writer
+/// thread. Use bounded operations, no background mutations and no recursive
+/// calls. The transport never waits on clients while a transition is owned.
+/// A client timeout cannot cancel an already started durable transaction.
+pub trait Runtime: Send + 'static {
+    /// Certify independent reconciliation of the actual system with the
+    /// confirmed document before any activation, including after process death.
+    /// Store::open can already have discarded an interrupted pending document.
+    /// A production adapter must maintain and reconcile its own runtime journal.
+    /// This check must fit the one-second request admission budget. Longer
+    /// runtime actions need independent operation tracking at the adapter.
+    fn ready(&mut self, _confirmed: &Document) -> bool {
+        false
+    }
+    fn observe(&mut self, _confirmed: &Document) -> Option<Observation> {
+        None
+    }
+    /// Both snapshots include secrets. Never log or retain them.
+    fn apply(&mut self, confirmed: &Document, staged: &Document) -> Outcome;
+}
+pub struct Unavailable;
+impl Runtime for Unavailable {
+    fn apply(&mut self, _: &Document, _: &Document) -> Outcome {
+        Outcome::Rejected
+    }
+}
+
+#[derive(Serialize, Deserialize, Debug)]
+#[serde(deny_unknown_fields)]
+pub struct Policy {
+    client_vpn: bool,
+    router_vpn: bool,
+    kill_switch: bool,
+}
+#[derive(Serialize, Deserialize, Debug)]
+#[serde(untagged, deny_unknown_fields)]
+pub enum Reply {
+    Status {
+        revision: String,
+        policy: Policy,
+        runtime: Option<Facts>,
+    },
+    Review(Review),
+    Submitted {
+        revision: String,
+    },
+    Cancelled {},
+}
+
+type Scope = [u8; 32];
+struct Entry {
+    draft: Draft,
+    expires: Duration,
+    source: [u8; 32],
+}
+struct Controller {
+    store: Store,
+    runtime: Box<dyn Runtime>,
+    edits: HashMap<Scope, Entry>,
+    since: Duration,
+    uncertain: bool,
+}
+fn source(doc: &Document) -> Result<[u8; 32], Error> {
+    Ok(Sha256::digest(crate::private::encode(doc).map_err(|_| Error::Unavailable)?).into())
+}
+impl Controller {
+    fn new(store: Store, runtime: impl Runtime) -> Result<Self, Error> {
+        store.check_selection().map_err(|_| Uncertain)?;
+        store.check_confirmed().map_err(|e| {
+            if e == StoreError::Conflict {
+                Pending
+            } else {
+                Uncertain
+            }
+        })?;
+        store.load().map_err(|_| Uncertain)?;
+        Ok(Self {
+            store,
+            runtime: Box::new(runtime),
+            edits: HashMap::new(),
+            since: now()?,
+            uncertain: false,
+        })
+    }
+    fn prune(&mut self, at: Duration) {
+        self.edits.retain(|_, r| at < r.expires);
+    }
+    fn staged(&self, expected: [u8; 32]) -> Result<Document, Error> {
+        self.store.check_selection().map_err(|_| Uncertain)?;
+        let staged = self.store.load().map_err(|_| Uncertain)?;
+        if source(&staged).map_err(|_| Uncertain)? != expected {
+            return Err(Uncertain);
+        }
+        Ok(staged)
+    }
+    fn handle(
+        &mut self,
+        method: Method,
+        scope: Option<Scope>,
+        payload: &[u8],
+        end: Duration,
+    ) -> Result<Reply, Error> {
+        if self.uncertain {
+            return Err(Uncertain);
+        }
+        let result = self.execute(method, scope, payload, end);
+        if matches!(result, Err(Uncertain)) {
+            self.uncertain = true;
+            self.edits.clear()
+        }
+        result
+    }
+    fn execute(
+        &mut self,
+        method: Method,
+        scope: Option<Scope>,
+        payload: &[u8],
+        end: Duration,
+    ) -> Result<Reply, Error> {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Empty {}
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Cancel {
+            edit_id: String,
+        }
+        let at = now()?;
+        if at >= end {
+            return Err(Error::Unavailable);
+        }
+        self.prune(at);
+        if method == Method::Cancel {
+            let id = scope.ok_or(Denied)?;
+            let cancel: Cancel = decode(payload)?;
+            if !self
+                .edits
+                .get(&id)
+                .is_some_and(|r| r.draft.matches(&cancel.edit_id))
+            {
+                return Err(ExpiredEdit);
+            }
+            self.edits.remove(&id);
+            return Ok(Reply::Cancelled {});
+        }
+        self.store.check_confirmed().map_err(|_| Uncertain)?;
+        let d = self.store.load().map_err(|_| Uncertain)?;
+        match method {
+            Method::Status => {
+                let _: Empty = decode(payload)?;
+                let obs = self.runtime.observe(&d);
+                let runtime = obs.and_then(|o| o.fresh(d.revision, self.since, now().ok()?));
+                Ok(Reply::Status {
+                    revision: d.revision.to_string(),
+                    policy: Policy {
+                        client_vpn: d.client_vpn,
+                        router_vpn: d.router_vpn,
+                        kill_switch: d.kill_switch,
+                    },
+                    runtime,
+                })
+            }
+            Method::Review => {
+                let id = scope.ok_or(Denied)?;
+                self.edits.remove(&id);
+                if self.edits.len() >= CAPACITY {
+                    return Err(Busy);
+                }
+                let mut draft = Draft::default();
+                let review = draft.review(&d, payload)?.clone();
+                self.edits.insert(
+                    id,
+                    Entry {
+                        draft,
+                        expires: at + REVIEW,
+                        source: source(&d)?,
+                    },
+                );
+                Ok(Reply::Review(review))
+            }
+            Method::Submit => {
+                let id = scope.ok_or(Denied)?;
+                if self
+                    .edits
+                    .get(&id)
+                    .is_some_and(|r| r.draft.superseded(payload))
+                {
+                    return Err(ExpiredEdit);
+                }
+                let mut edit = self.edits.remove(&id).ok_or(ExpiredEdit)?;
+                let mut candidate = edit.draft.prepare(&d, payload)?;
+                if edit.source != source(&d)? {
+                    return Err(Conflict);
+                }
+                if !self.runtime.ready(&d) {
+                    return Err(Error::Unavailable);
+                }
+                // The runtime boundary may take time. Revalidate the complete
+                // private source and selection before the first durable write.
+                self.store.check_confirmed().map_err(|_| Uncertain)?;
+                let expected = self
+                    .store
+                    .refresh_next(&d)
+                    .map_err(|_| Uncertain)?
+                    .ok_or(Rejected)?;
+                candidate.revision = expected;
+                let digest = source(&candidate)?;
+                let deadline = edit.expires.min(end);
+                let revision = self
+                    .store
+                    .stage_reviewed(candidate, d.revision, || now().is_ok_and(|t| t < deadline))
+                    .map_err(|e| match e {
+                        StoreError::Conflict => ExpiredEdit,
+                        StoreError::Invalid | StoreError::TooLarge => Rejected,
+                        _ => Uncertain,
+                    })?;
+                let candidate = self.staged(digest)?;
+                let outcome = if now().is_ok_and(|t| t < deadline) {
+                    self.runtime.apply(&d, &candidate)
+                } else {
+                    Outcome::Rejected
+                };
+                // Runtime confirmation attests to this exact private snapshot.
+                // Recheck the staged slot after crossing the apply boundary.
+                self.staged(digest)?;
+                let result = match outcome {
+                    Outcome::Uncertain => return Err(Uncertain),
+                    Outcome::Verified => self.store.confirm(revision),
+                    Outcome::Rejected => self.store.rollback(revision),
+                };
+                if !matches!(result, Ok(()) | Err(StoreError::CleanupAfterCommit)) {
+                    return Err(Uncertain);
+                }
+                self.since = now().map_err(|_| Uncertain)?;
+                self.store.check_confirmed().map_err(|_| Uncertain)?;
+                if matches!(outcome, Outcome::Rejected) {
+                    return Err(Rejected);
+                }
+                Ok(Reply::Submitted {
+                    revision: revision.to_string(),
+                })
+            }
+            Method::Cancel => unreachable!(),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn suspend_expires_edits_and_observation() {
+        let start = Duration::from_secs(10);
+        let mut obs = Observation::now(7, None, Some(Route::Direct), None).unwrap();
+        obs.at = start;
+        assert!(obs.fresh(7, Duration::ZERO, start).is_some());
+        assert!(obs.fresh(6, Duration::ZERO, start).is_none());
+        assert!(obs.fresh(7, Duration::ZERO, start + OBSERVATION).is_none());
+        assert!(obs.fresh(7, start, start).is_none());
+        assert!(obs.fresh(7, Duration::ZERO, Duration::ZERO).is_none());
+        let path = std::env::temp_dir().join(format!("minos-service-boot-{}", std::process::id()));
+        let mut controller =
+            Controller::new(Store::open_for_test(&path).unwrap(), Unavailable).unwrap();
+        let at = now().unwrap();
+        let id = Some([1; 32]);
+        controller
+            .handle(
+                Method::Review,
+                id,
+                br#"{"version":1,"base_revision":"0","patch":{"router_vpn":true}}"#,
+                at + REVIEW,
+            )
+            .unwrap();
+        assert_eq!(controller.edits.len(), 1);
+        // Advance the boot-relative observation beyond expiry without touching any clock.
+        controller.prune(at + REVIEW + Duration::from_secs(1));
+        assert!(controller.edits.is_empty());
+        drop(controller);
+        std::fs::remove_dir_all(path).unwrap();
+    }
+}

@@ -106,9 +106,19 @@ impl Store {
 
     /// Check the locked directory and confirmed selection on disk as well
     /// as the controller's in-memory view. Never schedule a staged graph.
-    fn check_confirmed(&self) -> Result<()> {
-        if self.poisoned || self.state.pending {
+    pub(crate) fn check_confirmed(&self) -> Result<()> {
+        self.check_selection()?;
+        if self.state.pending {
             return Err(StoreError::Conflict);
+        }
+        Ok(())
+    }
+
+    /// Revalidate the locked selection before a service crosses the
+    /// runtime boundary. A pending generation is not a confirmation.
+    pub(crate) fn check_selection(&self) -> Result<()> {
+        if self.poisoned {
+            return Err(StoreError::Io);
         }
         let m = fs::symlink_metadata(&self.root)?;
         let locked = self.directory.metadata()?;
@@ -366,6 +376,15 @@ impl Store {
 
     pub fn stage(&mut self, candidate: Document, expected_revision: u64) -> Result<u64> {
         self.stage_candidate(candidate, expected_revision, false, || true)
+    }
+
+    pub(crate) fn stage_reviewed(
+        &mut self,
+        candidate: Document,
+        expected_revision: u64,
+        admit: impl FnOnce() -> bool,
+    ) -> Result<u64> {
+        self.stage_candidate(candidate, expected_revision, false, admit)
     }
 
     pub(crate) fn stage_refresh(

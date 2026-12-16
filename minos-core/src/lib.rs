@@ -15,6 +15,8 @@ pub mod relay;
 pub mod rpdb;
 pub mod schedule;
 #[cfg(target_os = "linux")]
+pub mod service;
+#[cfg(target_os = "linux")]
 pub mod store;
 pub mod subscription;
 #[cfg(target_os = "linux")]
