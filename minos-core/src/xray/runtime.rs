@@ -1,0 +1,583 @@
+//! Linux adapter for the serialized transaction controller. Guard means all
+//! diversion and user access to mutable listeners are fenced externally,
+//! including during rollback. No method installs routing or firewall rules.
+//! Engine absence is a separate controller event (router output returns to
+//! native routing, client transit stays behind the independent barrier).
+//! Deployment prerequisite: procd or an independent watchdog must fence
+//! access and terminate the whole service group on supervisor crash or
+//! missed heartbeat. Drop cannot provide crash recovery or reap a task
+//! stuck in uninterruptible kernel sleep. Never share SIGCHLD reaping.
+pub use super::probe::HealthState;
+use super::{probe::Plan, PrivateConfig};
+use crate::model::Health;
+use std::{
+    collections::HashSet,
+    fs::{self, File},
+    io::{self, Read, Write},
+    net::{IpAddr, Shutdown, SocketAddr},
+    os::{
+        fd::{AsRawFd, OwnedFd},
+        unix::{fs::MetadataExt, net::UnixStream},
+    },
+    path::{Path, PathBuf},
+    process::{Child, Command, Stdio},
+    thread::sleep,
+    time::{Duration, Instant},
+};
+
+#[derive(Debug, Eq, PartialEq, Clone, Copy)]
+pub enum Fault {
+    Changed,
+    Config,
+    Guard,
+    Clock,
+    Engine,
+    Timeout,
+    Payload,
+    Backoff,
+    Rollback,
+}
+impl From<io::Error> for Fault {
+    fn from(_: io::Error) -> Self {
+        Self::Engine
+    }
+}
+
+pub enum Class {
+    Block,
+    Direct,
+    ClientNode(HealthState),
+    RouterNode(HealthState),
+}
+#[derive(Debug, Eq, PartialEq)]
+pub enum Decision {
+    Block,
+    Direct,
+    Tunnel,
+    NativeEligible,
+}
+/// Advisory only, after live classification. Never bypass classification
+/// for an entire profile when one of its nodes fails.
+pub fn select(class: Class, kill_switch: bool) -> Decision {
+    match class {
+        Class::Direct => Decision::Direct,
+        Class::ClientNode(HealthState::Healthy) | Class::RouterNode(HealthState::Healthy) => {
+            Decision::Tunnel
+        }
+        Class::ClientNode(HealthState::Failed) if !kill_switch => Decision::NativeEligible,
+        _ => Decision::Block,
+    }
+}
+
+const LIMIT: Duration = Duration::from_secs(30);
+// Separate budgets for cold GeoSite parsing during preflight and startup.
+const LOAD: Duration = Duration::from_secs(20);
+fn remaining(end: Instant) -> Result<(), Fault> {
+    if Instant::now() >= end {
+        Err(Fault::Timeout)
+    } else {
+        Ok(())
+    }
+}
+fn pause(end: Instant) -> Result<(), Fault> {
+    remaining(end)?;
+    sleep(Duration::from_millis(10).min(end.saturating_duration_since(Instant::now())));
+    remaining(end)
+}
+
+pub(super) struct Process {
+    child: Child,
+    channel: UnixStream,
+}
+impl Process {
+    pub fn launch(
+        mut cmd: Command,
+        mut input: &[u8],
+        end: Instant,
+        capture: bool,
+    ) -> Result<Self, Fault> {
+        remaining(end)?;
+        let (channel, peer) = UnixStream::pair()?;
+        channel.set_nonblocking(true)?;
+        let output = if capture {
+            Stdio::from(OwnedFd::from(peer.try_clone()?))
+        } else {
+            Stdio::null()
+        };
+        let child = cmd
+            .current_dir("/")
+            .stdin(OwnedFd::from(peer))
+            .stdout(output)
+            .stderr(Stdio::null())
+            .spawn()?;
+        drop(cmd);
+        let mut proc = Self { child, channel };
+        while !input.is_empty() {
+            remaining(end)?;
+            match proc.channel.write(input) {
+                Ok(0) => return Err(Fault::Engine),
+                Ok(n) => input = &input[n..],
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => pause(end)?,
+                Err(_) => return Err(Fault::Engine),
+            }
+        }
+        proc.channel.shutdown(Shutdown::Write)?;
+        Ok(proc)
+    }
+    pub fn finish(&mut self, end: Instant) -> Result<Vec<u8>, Fault> {
+        loop {
+            remaining(end)?;
+            if let Some(status) = self.child.try_wait()? {
+                if !status.success() {
+                    return Err(Fault::Engine);
+                }
+                let mut out = vec![];
+                (&self.channel).take(4).read_to_end(&mut out)?;
+                remaining(end)?;
+                return Ok(out);
+            }
+            pause(end)?;
+        }
+    }
+    fn terminate(&mut self) -> Result<(), Fault> {
+        // Only the unreaped child owned by this handle. No PID files or kill-by-name.
+        if self.child.try_wait()?.is_some() {
+            return Ok(());
+        }
+        self.child.kill()?;
+        let end = Instant::now() + Duration::from_secs(1);
+        while self.child.try_wait()?.is_none() {
+            pause(end)?
+        }
+        Ok(())
+    }
+}
+impl Drop for Process {
+    fn drop(&mut self) {
+        let _ = self.terminate();
+    }
+}
+
+#[derive(Hash, Eq, PartialEq)]
+struct Socket {
+    addr: SocketAddr,
+    udp: bool,
+}
+pub struct Candidate {
+    input: Vec<u8>,
+    sockets: HashSet<Socket>,
+    dynamic: HashSet<u16>,
+    plan: Plan,
+}
+impl Candidate {
+    /// Supply the approved bootstrap IP for the HTTPS 204 probe and reserve
+    /// contiguous loopback ports for the selected nodes in stable ID order.
+    /// Xray expands IPv4 wildcards to dual stack. Require explicit firewall4
+    /// approval for both families on each wildcard user listener.
+    pub fn new(
+        mut config: PrivateConfig,
+        health: &Health,
+        ip: IpAddr,
+        first: u16,
+        dual_stack: &[u16],
+    ) -> Result<Self, Fault> {
+        let plan = Plan::install(&mut config, health, ip, first)?;
+        let mut sockets = HashSet::new();
+        let mut dynamic = HashSet::new();
+        for inbound in config.config["inbounds"].as_array().ok_or(Fault::Config)? {
+            let ip: IpAddr = inbound["listen"]
+                .as_str()
+                .ok_or(Fault::Config)?
+                .parse()
+                .map_err(|_| Fault::Config)?;
+            let port = inbound["port"].as_u64().ok_or(Fault::Config)? as u16;
+            let ip = if ip.is_unspecified() && inbound["settings"]["followRedirect"] != true {
+                if !dual_stack.contains(&port) {
+                    return Err(Fault::Config);
+                }
+                IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED)
+            } else {
+                ip.to_canonical()
+            };
+            let addr = SocketAddr::new(ip, port);
+            sockets.insert(Socket { addr, udp: false });
+            // Mixed ASSOCIATE allocates dynamic UDP sockets. Never report a
+            // static UDP listener for it. Reject conflicting reservations.
+            if inbound["settings"]["udp"] == true {
+                dynamic.insert(port);
+            }
+            if inbound["settings"]["network"] == "tcp,udp" {
+                sockets.insert(Socket { addr, udp: true });
+            }
+        }
+        if sockets.is_empty() || sockets.len() > 512 {
+            return Err(Fault::Config);
+        }
+        let mut input = vec![];
+        config
+            .write_private(&mut input)
+            .map_err(|_| Fault::Config)?;
+        if input.len() > 16 << 20 {
+            return Err(Fault::Config);
+        }
+        Ok(Self {
+            plan,
+            input,
+            sockets,
+            dynamic,
+        })
+    }
+}
+
+// /proc prints each native-endian u32 separately, including for IPv6.
+fn address(s: &str) -> Option<SocketAddr> {
+    let (host, port) = s.split_once(':')?;
+    let word = |s: &str| u32::from_str_radix(s, 16).ok().map(u32::to_ne_bytes);
+    let ip = match host.len() {
+        8 => IpAddr::from(word(host)?),
+        32 => {
+            let mut buf = [0; 16];
+            for (i, dst) in buf.chunks_exact_mut(4).enumerate() {
+                dst.copy_from_slice(&word(host.get(i * 8..i * 8 + 8)?)?)
+            }
+            IpAddr::from(buf).to_canonical()
+        }
+        _ => return None,
+    };
+    Some(SocketAddr::new(ip, u16::from_str_radix(port, 16).ok()?))
+}
+fn owns(pid: u32, candidate: &Candidate, end: Instant) -> Result<bool, Fault> {
+    let expected = &candidate.sockets;
+    let mut fds = HashSet::new();
+    for (i, file) in fs::read_dir(format!("/proc/{pid}/fd"))?.enumerate() {
+        if i >= 16384 {
+            return Err(Fault::Engine);
+        }
+        remaining(end)?;
+        if let Ok(link) = fs::read_link(file?.path()) {
+            if link.as_os_str().as_encoded_bytes().starts_with(b"socket:[") {
+                fds.insert(link);
+            }
+        }
+    }
+    let mut found = HashSet::new();
+    for table in ["tcp", "tcp6", "udp", "udp6"] {
+        let udp = table.starts_with("udp");
+        if candidate.dynamic.is_empty() && !expected.iter().any(|s| s.udp == udp) {
+            continue;
+        }
+        let mut data = String::new();
+        File::open(format!("/proc/net/{table}"))?
+            .take(4 << 20)
+            .read_to_string(&mut data)?;
+        if data.len() >= 4 << 20 {
+            return Err(Fault::Engine);
+        }
+        for line in data.lines().skip(1) {
+            remaining(end)?;
+            let mut f = line.split_ascii_whitespace();
+            let local = f.nth(1).ok_or(Fault::Engine)?;
+            if f.nth(1) != Some(if udp { "07" } else { "0A" }) {
+                continue;
+            }
+            let inode = f.nth(5).ok_or(Fault::Engine)?;
+            let addr = address(local).ok_or(Fault::Engine)?;
+            let socket = Socket { addr, udp };
+            let owned = fds.contains(Path::new(&format!("socket:[{inode}]")));
+            // Socket tables and fd links are not an atomic snapshot. During
+            // startup a new listener can appear between the two reads.
+            if expected.contains(&socket) {
+                if !owned || !found.insert(socket) {
+                    return Ok(false);
+                }
+                continue;
+            }
+            if !owned
+                && ((udp && candidate.dynamic.contains(&addr.port()))
+                    || expected.iter().any(|s| {
+                        s.udp == udp
+                            && s.addr.port() == addr.port()
+                            && (s.addr == addr
+                                || s.addr.ip().is_unspecified()
+                                || addr.ip().is_unspecified())
+                    }))
+            {
+                return Err(Fault::Engine);
+            }
+        }
+    }
+    Ok(found.len() == expected.len())
+}
+
+struct Running {
+    process: Process,
+    candidate: Candidate,
+}
+impl Running {
+    fn verify(&mut self, binary: &File, end: Instant) -> Result<bool, Fault> {
+        let child = &mut self.process.child;
+        if child.try_wait()?.is_some() {
+            return Err(Fault::Engine);
+        }
+        let exe = fs::metadata(format!("/proc/{}/exe", child.id()))?;
+        let pinned = binary.metadata()?;
+        if (exe.dev(), exe.ino()) != (pinned.dev(), pinned.ino()) {
+            return Err(Fault::Engine);
+        }
+        let ok = owns(child.id(), &self.candidate, end)?;
+        if child.try_wait()?.is_some() {
+            return Err(Fault::Engine);
+        }
+        remaining(end)?;
+        Ok(ok)
+    }
+}
+
+// Drift detection under the installer's exclusive generation lock. This
+// does not replace signed component verification by the installer.
+#[derive(PartialEq)]
+struct Stamp(u64, u64, u64, i64, i64);
+fn stamp(path: &Path) -> Result<Option<Stamp>, Fault> {
+    match fs::metadata(path) {
+        Ok(m) if m.is_file() => Ok(Some(Stamp(
+            m.dev(),
+            m.ino(),
+            m.size(),
+            m.ctime(),
+            m.ctime_nsec(),
+        ))),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        _ => Err(Fault::Config),
+    }
+}
+pub struct Supervisor {
+    assets: PathBuf,
+    files: Vec<(PathBuf, Option<Stamp>)>,
+    binary: File,
+    ca: Option<PathBuf>,
+    running: Option<Running>,
+}
+impl Supervisor {
+    /// Trusted installation paths only. Pin the executable across replacement
+    /// by rename. The installer must keep its assets and trust store immutable.
+    pub fn new(binary: PathBuf, assets: PathBuf, ca: Option<PathBuf>) -> Result<Self, Fault> {
+        if !binary.is_absolute()
+            || !assets.is_absolute()
+            || !assets.is_dir()
+            || ca
+                .as_ref()
+                .is_some_and(|p| !p.is_absolute() || !p.is_file())
+        {
+            return Err(Fault::Config);
+        }
+        let mut files = vec![];
+        for path in [
+            binary.clone(),
+            assets.join("geoip.dat"),
+            assets.join("geosite.dat"),
+            PathBuf::from("/usr/bin/curl"),
+        ]
+        .into_iter()
+        .chain(ca.iter().cloned())
+        {
+            let id = stamp(&path)?;
+            files.push((path, id));
+        }
+        let binary = File::open(binary)?;
+        if !binary.metadata()?.is_file() {
+            return Err(Fault::Config);
+        }
+        Ok(Self {
+            assets,
+            files,
+            binary,
+            ca,
+            running: None,
+        })
+    }
+    fn unchanged(&self) -> Result<(), Fault> {
+        for (path, id) in &self.files {
+            if stamp(path).map_err(|_| Fault::Changed)? != *id {
+                return Err(Fault::Changed);
+            }
+        }
+        Ok(())
+    }
+    fn launch(&self, c: &Candidate, test: bool, end: Instant) -> Result<Process, Fault> {
+        self.unchanged()?;
+        let mut cmd = Command::new(format!("/proc/self/fd/{}", self.binary.as_raw_fd()));
+        cmd.env_clear().env("XRAY_LOCATION_ASSET", &self.assets);
+        cmd.arg("run");
+        if test {
+            cmd.arg("-test");
+        }
+        cmd.args(["-config", "stdin:"]);
+        Process::launch(cmd, &c.input, end, false)
+    }
+    fn start(&mut self, mut c: Candidate, end: Instant) -> Result<(), Fault> {
+        for p in c.plan.probes.values_mut() {
+            p.reset()
+        }
+        let process = self.launch(&c, false, end)?;
+        let mut running = Running {
+            process,
+            candidate: c,
+        };
+        let startup = end.min(Instant::now() + LOAD);
+        for _ in 0..2 {
+            pause(startup)?;
+            while !running.verify(&self.binary, startup)? {
+                pause(startup)?
+            }
+        }
+        self.running = Some(running);
+        Ok(())
+    }
+    /// Calls must be serialized. Hold the external guard until the controller
+    /// independently confirms readiness. A restored policy starts with unknown
+    /// health and may still need intervention if its old node has gone down.
+    pub fn replace(
+        &mut self,
+        c: Candidate,
+        mut guarded: impl FnMut() -> bool,
+        mut synced: impl FnMut() -> bool,
+    ) -> Result<(), Fault> {
+        if !guarded() {
+            return Err(Fault::Guard);
+        }
+        if !synced() {
+            return Err(Fault::Clock);
+        }
+        let test_end = Instant::now() + LOAD;
+        self.launch(&c, true, test_end)?.finish(test_end)?;
+        if !guarded() {
+            return Err(Fault::Guard);
+        }
+        if !synced() {
+            return Err(Fault::Clock);
+        }
+        self.unchanged()?;
+        if let Some(r) = &mut self.running {
+            r.process.terminate()?
+        }
+        let previous = self.running.take().map(|r| r.candidate);
+        let end = Instant::now() + LIMIT;
+        let result = self
+            .start(c, end)
+            .and_then(|_| if guarded() { Ok(()) } else { Err(Fault::Guard) })
+            .and_then(|_| self.validate(end, &mut synced))
+            .and_then(|_| if guarded() { Ok(()) } else { Err(Fault::Guard) });
+        if let Err(fault) = result {
+            self.stop().map_err(|_| Fault::Rollback)?;
+            if let Some(old) = previous {
+                if !guarded() {
+                    return Err(Fault::Rollback);
+                }
+                let end = Instant::now() + LIMIT;
+                self.start(old, end).map_err(|_| Fault::Rollback)?;
+                self.validate(end, &mut synced)
+                    .map_err(|_| Fault::Rollback)?;
+                if !guarded() {
+                    return Err(Fault::Rollback);
+                }
+            }
+            return Err(fault);
+        }
+        Ok(())
+    }
+    fn validate(&mut self, end: Instant, synced: &mut impl FnMut() -> bool) -> Result<(), Fault> {
+        let plan = &mut self.running.as_mut().ok_or(Fault::Engine)?.candidate.plan;
+        for probe in plan.probes.values_mut() {
+            if !synced() {
+                return Err(Fault::Clock);
+            }
+            probe.check(&plan.url, self.ca.as_deref(), end)?;
+        }
+        self.ready(synced())?;
+        remaining(end)
+    }
+    fn live(&mut self, synced: bool) -> Result<&mut Running, Fault> {
+        self.unchanged()?;
+        let r = self.running.as_mut().ok_or(Fault::Engine)?;
+        let status = r.verify(&self.binary, Instant::now() + Duration::from_secs(1));
+        if !synced || !matches!(status, Ok(true)) {
+            for p in r.candidate.plan.probes.values_mut() {
+                p.reset()
+            }
+            return Err(if !synced { Fault::Clock } else { Fault::Engine });
+        }
+        Ok(r)
+    }
+    pub fn ready(&mut self, synced: bool) -> Result<u32, Fault> {
+        let r = self.live(synced)?;
+        let now = Instant::now();
+        if r.candidate
+            .plan
+            .probes
+            .values()
+            .all(|p| p.state(now) == HealthState::Healthy)
+        {
+            Ok(r.process.child.id())
+        } else {
+            Err(Fault::Payload)
+        }
+    }
+    pub fn state(&mut self, id: &str, synced: bool) -> Result<HealthState, Fault> {
+        Ok(self
+            .live(synced)?
+            .candidate
+            .plan
+            .probes
+            .get(id)
+            .ok_or(Fault::Config)?
+            .state(Instant::now()))
+    }
+    pub fn check(&mut self, id: &str, synced: bool) -> Result<(), Fault> {
+        let ca = self.ca.clone();
+        let plan = &mut self.live(synced)?.candidate.plan;
+        let result = plan.probes.get_mut(id).ok_or(Fault::Config)?.check(
+            &plan.url,
+            ca.as_deref(),
+            Instant::now() + LIMIT,
+        );
+        self.live(synced)?;
+        result
+    }
+    pub fn stop(&mut self) -> Result<(), Fault> {
+        if let Some(r) = &mut self.running {
+            r.process.terminate()?
+        }
+        self.running = None;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn stalled_reader_and_stalled_exit_have_deadlines() {
+        let start = Instant::now();
+        let child = || {
+            let mut cmd = Command::new("/usr/bin/sleep");
+            cmd.env_clear().arg("20");
+            cmd
+        };
+        assert!(matches!(
+            Process::launch(
+                child(),
+                &vec![0; 4 << 20],
+                start + Duration::from_millis(100),
+                false
+            ),
+            Err(Fault::Timeout)
+        ));
+        let end = Instant::now() + Duration::from_millis(100);
+        let mut p = Process::launch(child(), b"test", end, false).unwrap();
+        let pid = p.child.id();
+        assert_eq!(p.finish(end), Err(Fault::Timeout));
+        drop(p);
+        assert!(!Path::new(&format!("/proc/{pid}")).exists());
+        assert!(start.elapsed() < Duration::from_secs(3));
+    }
+}
