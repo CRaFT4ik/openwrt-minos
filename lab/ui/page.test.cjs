@@ -121,6 +121,24 @@ test('journal is lazy, read-only, bounded and refreshes without exposing unknown
 		['status','events'].includes(c.method) && !c.args.length)));
 });
 
+test('journal queues resume during a pending read without waiting for another poll', async t => {
+	const p = await open(t);
+	const log = p.locator('#minos-events');
+	await p.evaluate(() => {
+		window.eventReply = () => new Promise(resolve => { window.sendEvents = resolve; });
+	});
+	await log.locator('summary').click();
+	await p.waitForFunction(() => !!window.sendEvents);
+	await button(p,'Приостановить').click();
+	await button(p,'Продолжить').click();
+	await p.evaluate(() => {
+		window.eventReply = () => ({result:{events:[{at:0,code:'started'}]}});
+		sendEvents({result:{events:[]}});
+	});
+	await log.getByText('Служба Minos запущена').waitFor();
+	assert.equal(await p.evaluate(() => calls.filter(c=>c.method==='events').length),2);
+});
+
 test('journal ignores late replies while paused or closed and recovers after service restart', async t => {
 	const p = await open(t);
 	const log = p.locator('#minos-events');
