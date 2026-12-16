@@ -1,3 +1,7 @@
+#[path = "storage.rs"]
+mod storage;
+pub use storage::{Durable, Permit};
+
 use super::{jobs::Key, Calendar, Clock, Error, Jobs, Occurrence, Target};
 use crate::model::Component;
 use std::{collections::BTreeMap, sync::Arc};
@@ -22,7 +26,7 @@ pub enum Recovery {
     Applied,
     NotApplied,
 }
-#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Phase {
     Idle,
@@ -51,7 +55,8 @@ pub struct Status {
     pub phase: Phase,
 }
 
-#[derive(Clone, Copy, Debug, serde::Serialize)]
+#[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Pending {
     /// Generation of the checking or activation decision. Subsequent
     /// configuration observations can advance Scheduler::generation
@@ -105,7 +110,8 @@ impl std::fmt::Debug for Claim {
     }
 }
 
-#[derive(Clone)]
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Row {
     config: Key,
     since: i64,
@@ -135,17 +141,21 @@ impl Row {
         self.retry_at = None;
     }
 }
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Retired {
     since: i64,
     through: Option<i32>,
 }
 
-#[derive(Default, Clone)]
+#[derive(Default, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Book {
     revision: u64,
     snapshot: Key,
+    #[serde(with = "storage::map")]
     rows: BTreeMap<Key, Row>,
+    #[serde(with = "storage::map")]
     retired: BTreeMap<Key, Retired>,
     retired_floor: Option<Retired>,
 }
@@ -212,11 +222,16 @@ impl Book {
         next
     }
 }
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Active {
     pending: Pending,
     key: Key,
+    #[serde(skip)]
     epoch: u64,
+    #[serde(skip)]
     zone: u64,
+    #[serde(skip)]
     monotonic: u64,
 }
 

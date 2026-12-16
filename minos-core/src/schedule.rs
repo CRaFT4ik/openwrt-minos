@@ -1,4 +1,5 @@
-//! Pure router-local scheduling. No implicit clock or timezone lookup.
+//! Router-local scheduling. Scheduler models decisions only. Use Store::schedule
+//! for crash-safe admission. No implicit clock or timezone lookup.
 mod calendar;
 pub use calendar::{Calendar, Clock, Occurrence, Window, Zone};
 
@@ -12,6 +13,7 @@ pub enum Error {
     Document,
     Stale,
     Denied,
+    Storage,
 }
 
 #[cfg(target_os = "linux")]
@@ -21,4 +23,6 @@ mod state;
 #[cfg(target_os = "linux")]
 pub use jobs::{Jobs, Target};
 #[cfg(target_os = "linux")]
-pub use state::{Claim, Outcome, Pending, Phase, Recovery, Scheduler, Status, Tick};
+pub use state::{
+    Claim, Durable, Outcome, Pending, Permit, Phase, Recovery, Scheduler, Status, Tick,
+};

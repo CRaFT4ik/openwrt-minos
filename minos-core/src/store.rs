@@ -34,7 +34,7 @@ const SLOTS: [&str; 2] = ["generation-a", "generation-b"];
 
 // Revision zero is the implicit factory configuration. The high water mark
 // survives rollback and is reserved durably before any new slot is written.
-#[derive(Default, Serialize, Deserialize, Clone, Copy)]
+#[derive(Default, Serialize, Deserialize, Clone, Copy, PartialEq)]
 #[serde(deny_unknown_fields)]
 struct State {
     confirmed: u64,
@@ -61,6 +61,7 @@ pub struct Store {
     uid: u32,
     state: State,
     poisoned: bool,
+    schedule_lock: std::sync::Arc<()>,
 }
 
 impl Drop for Store {
@@ -70,7 +71,67 @@ impl Drop for Store {
     }
 }
 
+pub(crate) enum ScheduleFile {
+    Checkpoint,
+    Marker,
+}
+impl ScheduleFile {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Checkpoint => "schedule",
+            Self::Marker => "schedule-init",
+        }
+    }
+}
+
 impl Store {
+    pub(crate) fn schedule_lock(&self) -> &std::sync::Arc<()> {
+        &self.schedule_lock
+    }
+    pub(crate) fn schedule_read(&self, file: ScheduleFile, limit: u64) -> Result<Option<Vec<u8>>> {
+        let name = file.name();
+        if self.exists(name)? {
+            self.read(name, limit).map(Some)
+        } else {
+            Ok(None)
+        }
+    }
+    pub(crate) fn schedule_write(&mut self, file: ScheduleFile, bytes: &[u8]) -> Result<()> {
+        if self.poisoned {
+            return Err(StoreError::Io);
+        }
+        self.replace(file.name(), bytes)
+    }
+
+    /// Check the locked directory and confirmed selection on disk as well
+    /// as the controller's in-memory view. Never schedule a staged graph.
+    pub(crate) fn schedule_source(&self) -> Result<(u64, Option<Vec<u8>>)> {
+        if self.poisoned || self.state.pending {
+            return Err(StoreError::Conflict);
+        }
+        let m = fs::symlink_metadata(&self.root)?;
+        let locked = self.directory.metadata()?;
+        if !m.is_dir()
+            || m.uid() != self.uid
+            || m.mode() & 0o7777 != 0o700
+            || m.ino() != locked.ino()
+            || m.dev() != locked.dev()
+        {
+            return Err(StoreError::Unsafe);
+        }
+        let state: State =
+            serde_json::from_slice(&self.read(STATE, 1024)?).map_err(|_| StoreError::Invalid)?;
+        if state != self.state {
+            return Err(StoreError::Conflict);
+        }
+        let bytes = if state.confirmed == 0 {
+            None
+        } else {
+            Some(self.read(SLOTS[state.slot as usize], MAX_DOCUMENT)?)
+        };
+        Ok((state.confirmed, bytes))
+    }
+
     /// Acquire until drop. Only a new controller can recover an interrupted apply.
     pub fn open(root: &Path) -> Result<Self> {
         if root.as_os_str() != "/etc/minos" {
@@ -132,6 +193,7 @@ impl Store {
             uid,
             state: State::default(),
             poisoned: false,
+            schedule_lock: std::sync::Arc::new(()),
         };
         #[cfg(test)]
         if CUT.get() > 0 {
@@ -402,6 +464,132 @@ mod tests {
         let wrong = fs::metadata(&tmp).unwrap().uid() ^ 1;
         assert!(Store::acquire(&tmp, wrong).is_err());
         fs::remove_dir(&tmp).unwrap();
+    }
+
+    #[test]
+    fn schedule_crash_boundaries() {
+        use crate::{
+            model::{Component, Route, Schedule, Update, UpdateSource, Weekday},
+            schedule::{Calendar, Clock, Jobs, Outcome, Recovery, Tick, Zone},
+        };
+        let calendar = Calendar::new(1, Zone::Posix("UTC0")).unwrap();
+        let now = Tick {
+            epoch: 1,
+            clock: Clock {
+                unix: 0,
+                monotonic: 2,
+                synced_at: Some(1),
+                zone_at: Some(1),
+                zone_generation: 1,
+            },
+        };
+        let mut d = Document::default();
+        d.updates.push(Update {
+            component: Component::Minos,
+            schedule: Schedule {
+                weekday: Weekday::Daily,
+                check: true,
+                automatic: true,
+                hour: 0,
+                minute: 0,
+                route: Route::Direct,
+            },
+            source: UpdateSource::SignedPackage,
+        });
+        for action in 0..4 {
+            // File sync, atomic rename, directory sync, plus the same
+            // sequence for the initialization marker on first publish.
+            for cut in 1..=if action == 0 { 6 } else { 3 } {
+                let root = PathBuf::from(format!(
+                    "/tmp/minos-schedule-cut-{}-{action}-{cut}",
+                    std::process::id()
+                ));
+                fs::DirBuilder::new().mode(0o700).create(&root).unwrap();
+                let mut store = Store::open_for_test(&root).unwrap();
+                store.stage(d.clone(), 0).unwrap();
+                store.confirm(1).unwrap();
+                let doc = store.load().unwrap();
+                let j = Jobs::new(&doc).unwrap();
+                let mut r = store.schedule().unwrap();
+                let permit =
+                    (action > 0).then(|| r.poll(&mut store, &j, &calendar, now).unwrap().unwrap());
+                if action == 3 {
+                    r.begin_activation(&mut store, &j, &calendar, now, permit.as_ref().unwrap())
+                        .unwrap();
+                }
+                CUT.set(cut);
+                let result = catch_unwind(AssertUnwindSafe(|| match action {
+                    0 => {
+                        r.poll(&mut store, &j, &calendar, now).unwrap();
+                    }
+                    1 => r
+                        .begin_activation(&mut store, &j, &calendar, now, permit.as_ref().unwrap())
+                        .unwrap(),
+                    2 => r
+                        .complete(
+                            &mut store,
+                            &j,
+                            &calendar,
+                            now,
+                            permit.as_ref().unwrap(),
+                            Outcome::Success,
+                        )
+                        .unwrap(),
+                    _ => r
+                        .recover(
+                            &mut store,
+                            &j,
+                            &calendar,
+                            now,
+                            r.pending().unwrap().generation,
+                            Recovery::Applied,
+                        )
+                        .unwrap(),
+                }));
+                assert!(result.is_err());
+                assert_eq!(CUT.get(), 0);
+                assert!(store.schedule().is_err());
+                assert!(r.poll(&mut store, &j, &calendar, now).is_err());
+                drop(store);
+                let mut store = Store::open_for_test(&root).unwrap();
+                let mut r = store.schedule().unwrap();
+                if action == 0 && cut == 1 {
+                    assert_eq!(r.generation(), 0);
+                    assert!(r.poll(&mut store, &j, &calendar, now).unwrap().is_some());
+                } else {
+                    assert!(r.poll(&mut store, &j, &calendar, now).unwrap().is_none());
+                    if action >= 2 && cut >= 2 {
+                        assert!(r.pending().is_none());
+                    } else {
+                        let p = r.pending().unwrap();
+                        assert_eq!(p.activating, (action == 1 && cut >= 2) || action == 3);
+                        r.recover(
+                            &mut store,
+                            &j,
+                            &calendar,
+                            now,
+                            p.generation,
+                            if p.activating {
+                                Recovery::NotApplied
+                            } else {
+                                Recovery::AbandonCheck
+                            },
+                        )
+                        .unwrap();
+                    }
+                }
+                drop(store);
+                let mut store = Store::open_for_test(&root).unwrap();
+                assert!(store
+                    .schedule()
+                    .unwrap()
+                    .poll(&mut store, &j, &calendar, now)
+                    .unwrap()
+                    .is_none());
+                drop(store);
+                fs::remove_dir_all(&root).unwrap();
+            }
+        }
     }
 
     #[test]

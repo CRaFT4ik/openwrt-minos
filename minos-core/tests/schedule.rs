@@ -493,6 +493,363 @@ mod jobs {
         }
         assert!(s.poll(&first, &c, now).is_err());
     }
+    #[cfg(debug_assertions)]
+    mod durable {
+        use super::*;
+        use minos_core::store::{Store, StoreError};
+        use std::{
+            fs,
+            os::unix::fs::{symlink, DirBuilderExt, MetadataExt, PermissionsExt},
+            path::PathBuf,
+            sync::atomic::{AtomicUsize, Ordering},
+        };
+
+        struct Root(PathBuf);
+        impl Root {
+            fn new() -> Self {
+                static NUM: AtomicUsize = AtomicUsize::new(0);
+                let path = PathBuf::from(format!(
+                    "/tmp/schedule-{}-{}",
+                    std::process::id(),
+                    NUM.fetch_add(1, Ordering::Relaxed)
+                ));
+                fs::DirBuilder::new().mode(0o700).create(&path).unwrap();
+                Self(path)
+            }
+            fn open(&self) -> Store {
+                Store::open_for_test(&self.0).unwrap()
+            }
+            fn configured(&self) -> (Store, Document) {
+                let mut store = self.open();
+                let mut d = document(1);
+                d.subscriptions[0].schedule.automatic = true;
+                store.stage(d.clone(), 0).unwrap();
+                store.confirm(1).unwrap();
+                (store, d)
+            }
+        }
+        impl Drop for Root {
+            fn drop(&mut self) {
+                fs::remove_dir_all(&self.0).unwrap();
+            }
+        }
+
+        #[test]
+        fn migrate_factory_and_block_before_failed_publish() {
+            let root = Root::new();
+            let c = local("UTC0");
+            let now = tick(DUE);
+            let mut store = root.open();
+            let mut r = store.schedule().unwrap();
+            let factory = store.load().unwrap();
+            assert!(r
+                .poll(&mut store, &Jobs::new(&factory).unwrap(), &c, now)
+                .unwrap()
+                .is_none());
+            let first = fs::read(root.0.join("schedule")).unwrap();
+            let d = document(1);
+            store.stage(d.clone(), 0).unwrap();
+            store.confirm(1).unwrap();
+            let j = Jobs::new(&d).unwrap();
+            let temp = root.0.join("writing");
+            fs::create_dir(&temp).unwrap();
+            assert!(r.poll(&mut store, &j, &c, now).is_err());
+            assert_eq!(fs::read(root.0.join("schedule")).unwrap(), first);
+            fs::remove_dir(temp).unwrap();
+            assert!(r.poll(&mut store, &j, &c, now).is_err());
+            drop(store);
+            let mut store = root.open();
+            let mut r = store.schedule().unwrap();
+            assert!(r.poll(&mut store, &j, &c, now).unwrap().is_some());
+        }
+
+        #[test]
+        fn durable_claim_survives_reboot_without_authority() {
+            let root = Root::new();
+            let (mut store, d) = root.configured();
+            assert!(matches!(
+                Store::open_for_test(&root.0),
+                Err(StoreError::Busy)
+            ));
+            let j = Jobs::new(&d).unwrap();
+            let c = local("UTC0");
+            let now = tick(DUE);
+            let mut runner = store.schedule().unwrap();
+            let mut stale = store.schedule().unwrap();
+            assert_eq!(runner.generation(), 0);
+            runner.status(&store, &j, &c, now).unwrap();
+            assert!(!root.0.join("schedule").exists());
+            let permit = runner.poll(&mut store, &j, &c, now).unwrap().unwrap();
+            assert_eq!(permit.target_in(&j).unwrap(), Target::Subscription(0));
+            assert!(stale.poll(&mut store, &j, &c, now).is_err());
+            runner
+                .begin_activation(&mut store, &j, &c, now, &permit)
+                .unwrap();
+            let generation = runner.pending().unwrap().generation;
+            drop(store);
+            let mut store = root.open();
+            assert!(runner.authorize(&store, &j, &c, now, &permit).is_err());
+            let mut restored = store.schedule().unwrap();
+            assert!(restored.authorize(&store, &j, &c, now, &permit).is_err());
+            assert!(restored.poll(&mut store, &j, &c, now).unwrap().is_none());
+            assert!(restored.pending().unwrap().activating);
+            assert!(restored
+                .recover(&mut store, &j, &c, now, generation, Recovery::AbandonCheck)
+                .is_err());
+            restored
+                .recover(&mut store, &j, &c, now, generation, Recovery::Applied)
+                .unwrap();
+            drop(store);
+            let mut store = root.open();
+            let mut r = store.schedule().unwrap();
+            assert!(r.poll(&mut store, &j, &c, now).unwrap().is_none());
+            assert_eq!(
+                r.status(&store, &j, &c, now).unwrap()[0].phase,
+                Phase::Succeeded
+            );
+        }
+
+        #[test]
+        fn confirmed_private_graph_and_unchanged_polls() {
+            let root = Root::new();
+            let (mut store, d) = root.configured();
+            let mut runner = store.schedule().unwrap();
+            let c = local("UTC0");
+            let mut changed = d.clone();
+            changed.subscriptions[0].url = "https://feed.invalid/changed".into();
+            let altered = Jobs::new(&changed).unwrap();
+            assert!(runner.poll(&mut store, &altered, &c, tick(DUE)).is_err());
+            assert_eq!(runner.generation(), 0);
+            let j = Jobs::new(&d).unwrap();
+            assert!(runner
+                .poll(&mut store, &j, &c, tick(DUE - 1))
+                .unwrap()
+                .is_none());
+            let files = || {
+                ["schedule", "schedule-init"].map(|file| {
+                    let path = root.0.join(file);
+                    let m = path.metadata().unwrap();
+                    assert_eq!(m.mode() & 0o7777, 0o600);
+                    let bytes = fs::read(&path).unwrap();
+                    let raw = String::from_utf8_lossy(&bytes);
+                    assert!(!raw.contains("private0") && !raw.contains("feed.invalid"));
+                    (m.ino(), m.mtime_nsec(), bytes)
+                })
+            };
+            let before = files();
+            assert!(runner
+                .poll(&mut store, &j, &c, tick(DUE - 1))
+                .unwrap()
+                .is_none());
+            runner.status(&store, &j, &c, tick(DUE)).unwrap();
+            assert_eq!(before, files());
+            store.stage(changed, 1).unwrap();
+            assert!(runner.poll(&mut store, &j, &c, tick(DUE)).is_err());
+            store.rollback(2).unwrap();
+            drop(store);
+            let mut store = root.open();
+            let mut r = store.schedule().unwrap();
+            let check = r.poll(&mut store, &j, &c, tick(DUE + 60)).unwrap().unwrap();
+            r.complete(
+                &mut store,
+                &j,
+                &c,
+                tick(DUE + 77),
+                &check,
+                Outcome::Transient,
+            )
+            .unwrap();
+            drop(store);
+            let mut store = root.open();
+            let mut r = store.schedule().unwrap();
+            assert!(r
+                .poll(&mut store, &j, &c, tick(DUE + 136))
+                .unwrap()
+                .is_none());
+            let retry = r
+                .poll(&mut store, &j, &c, tick(DUE + 137))
+                .unwrap()
+                .unwrap();
+            assert_eq!(retry.attempt(), 2);
+            r.complete(
+                &mut store,
+                &j,
+                &c,
+                tick(DUE + 437),
+                &retry,
+                Outcome::Transient,
+            )
+            .unwrap();
+            drop(store);
+            let mut store = root.open();
+            let mut r = store.schedule().unwrap();
+            assert!(r
+                .poll(&mut store, &j, &c, tick(DUE + 736))
+                .unwrap()
+                .is_none());
+            assert_eq!(
+                r.poll(&mut store, &j, &c, tick(DUE + 737))
+                    .unwrap()
+                    .unwrap()
+                    .attempt(),
+                3
+            );
+        }
+
+        #[test]
+        fn durable_activation_evidence_survives_removal_and_reorder() {
+            let root = Root::new();
+            let mut store = root.open();
+            let mut d = document(3);
+            d.subscriptions[0].schedule = plan(Daily, 23, 59);
+            d.subscriptions[0].schedule.automatic = true;
+            store.stage(d.clone(), 0).unwrap();
+            store.confirm(1).unwrap();
+            let c = local("UTC0");
+            let jobs = Jobs::new(&d).unwrap();
+            let before = tick(DUE - 60);
+            let mut r = store.schedule().unwrap();
+            let permit = r.poll(&mut store, &jobs, &c, before).unwrap().unwrap();
+            r.begin_activation(&mut store, &jobs, &c, before, &permit)
+                .unwrap();
+            let evidence = r.pending().unwrap();
+            let mut changed = d.clone();
+            changed.revision = 2;
+            changed.subscriptions.remove(0);
+            changed.subscriptions[0].schedule.check = false;
+            store.stage(changed.clone(), 1).unwrap();
+            store.confirm(2).unwrap();
+            assert!(r.authorize(&store, &jobs, &c, before, &permit).is_err());
+            assert!(r
+                .poll(
+                    &mut store,
+                    &Jobs::new(&changed).unwrap(),
+                    &c,
+                    tick(DUE - 10)
+                )
+                .unwrap()
+                .is_none());
+            drop(store);
+            let mut store = root.open();
+            let mut r = store.schedule().unwrap();
+            let mut restored = d.clone();
+            restored.revision = 3;
+            restored.subscriptions.reverse();
+            store.stage(restored.clone(), 2).unwrap();
+            store.confirm(3).unwrap();
+            let jobs = Jobs::new(&restored).unwrap();
+            let after = tick(DUE + 20);
+            assert!(r.poll(&mut store, &jobs, &c, after).unwrap().is_none());
+            drop(store);
+            let mut store = root.open();
+            let mut r = store.schedule().unwrap();
+            assert_eq!(r.generation(), evidence.generation + 2);
+            let pending = r.pending().unwrap();
+            assert!(pending.activating);
+            assert_eq!(pending.revision, 1);
+            assert_eq!(pending.generation, evidence.generation);
+            r.recover(
+                &mut store,
+                &jobs,
+                &c,
+                after,
+                pending.generation,
+                Recovery::Applied,
+            )
+            .unwrap();
+            let due = r.poll(&mut store, &jobs, &c, after).unwrap().unwrap();
+            assert_eq!(due.target_in(&jobs).unwrap(), Target::Subscription(0));
+            r.complete(&mut store, &jobs, &c, after, &due, Outcome::Success)
+                .unwrap();
+            assert!(r.poll(&mut store, &jobs, &c, after).unwrap().is_none());
+        }
+
+        #[test]
+        fn reject_inconsistent_state_even_with_updated_checksum() {
+            use sha2::{Digest, Sha256};
+            let root = Root::new();
+            let (mut store, d) = root.configured();
+            let mut r = store.schedule().unwrap();
+            let j = Jobs::new(&d).unwrap();
+            let c = local("UTC0");
+            let now = tick(DUE);
+            let p = r.poll(&mut store, &j, &c, now).unwrap().unwrap();
+            r.complete(&mut store, &j, &c, now, &p, Outcome::Success)
+                .unwrap();
+            drop(store);
+            let path = root.0.join("schedule");
+            let original = fs::read(&path).unwrap();
+            let json = std::str::from_utf8(&original[..original.len() - 32]).unwrap();
+            let cursor_start = json.find("\"cursor\":[").unwrap() + "\"cursor\":".len();
+            let cursor =
+                &json[cursor_start..=cursor_start + json[cursor_start..].find(']').unwrap()];
+            for (field, malformed) in [
+                ("minos-schedule-1", "minos-schedule-2"),
+                ("\"attempts\":1", "\"attempts\":4"),
+                ("\"generation\":2", "\"generation\":0"),
+                ("\"phase\":\"succeeded\"", "\"phase\":\"checking\""),
+                ("\"through\":20000", "\"through\":20001"),
+                (cursor, "null"),
+            ] {
+                let mut bytes = if field == cursor {
+                    format!(
+                        "{}null{}",
+                        &json[..cursor_start],
+                        &json[cursor_start + cursor.len()..]
+                    )
+                    .into_bytes()
+                } else {
+                    json.replacen(field, malformed, 1).into_bytes()
+                };
+                assert_ne!(bytes, json.as_bytes());
+                let digest = Sha256::digest(&bytes);
+                bytes.extend_from_slice(&digest);
+                fs::write(&path, bytes).unwrap();
+                assert!(root.open().schedule().is_err());
+            }
+        }
+
+        #[test]
+        fn dangerous_files_block_only_scheduling() {
+            for file in ["schedule", "schedule-init"] {
+                for action in 0..6 {
+                    let root = Root::new();
+                    let (mut store, d) = root.configured();
+                    let mut r = store.schedule().unwrap();
+                    let j = Jobs::new(&d).unwrap();
+                    let c = local("UTC0");
+                    let now = tick(DUE);
+                    let permit = r.poll(&mut store, &j, &c, now).unwrap().unwrap();
+                    let path = root.0.join(file);
+                    match action {
+                        0 => fs::write(&path, b"broken").unwrap(),
+                        1 => fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap(),
+                        2 => fs::hard_link(&path, root.0.join("link")).unwrap(),
+                        3 => {
+                            fs::remove_file(&path).unwrap();
+                            symlink("state", &path).unwrap();
+                        }
+                        4 => fs::File::options()
+                            .write(true)
+                            .open(&path)
+                            .unwrap()
+                            .set_len(1024 * 1024)
+                            .unwrap(),
+                        _ => fs::remove_file(&path).unwrap(),
+                    }
+                    assert!(r.authorize(&store, &j, &c, now, &permit).is_err());
+                    drop(store);
+                    let store = root.open();
+                    assert_eq!(store.load().unwrap().revision, 1);
+                    if action == 5 && file == "schedule-init" {
+                        assert!(store.schedule().unwrap().pending().is_some());
+                    } else {
+                        assert!(store.schedule().is_err());
+                    }
+                }
+            }
+        }
+    }
     #[test]
     fn register_future_only_catch_up_latest_and_preserve_across_edits() {
         let mut d = document(1);

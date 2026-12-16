@@ -28,11 +28,23 @@ pub struct Jobs<'a> {
     pub(super) rows: BTreeMap<Key, Job<'a>>,
 }
 
-fn hash(domain: &[u8], value: &impl serde::Serialize) -> Result<Key, Error> {
+fn start_hash(domain: &[u8]) -> Sha256 {
     let mut digest = Sha256::new();
     digest.update(b"minos/schedule/v1/");
     digest.update(domain);
     digest.update([0]);
+    digest
+}
+
+pub(super) fn raw_snapshot(bytes: &[u8]) -> Key {
+    start_hash(b"document")
+        .chain_update(bytes)
+        .finalize()
+        .into()
+}
+
+fn hash(domain: &[u8], value: &impl serde::Serialize) -> Result<Key, Error> {
+    let mut digest = start_hash(domain);
     serde_json::to_writer(&mut digest, value).map_err(|_| Error::Document)?;
     Ok(digest.finalize().into())
 }

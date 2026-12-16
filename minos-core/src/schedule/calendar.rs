@@ -27,7 +27,8 @@ pub struct Calendar {
     generation: u64,
     zone: TimeZone,
 }
-#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Occurrence {
     /// Scheduled civil date as days since 1970-01-01. A DST gap can move
     /// the actual instant to a later date without changing this identity.
