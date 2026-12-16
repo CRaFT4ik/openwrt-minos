@@ -747,6 +747,87 @@ mod jobs {
     }
 
     #[test]
+    fn deleted_job_never_predates_first_eligibility_after_rollback() {
+        let c = local("UTC0");
+        let mut s = Scheduler::default();
+        let mut d = document(1);
+        assert!(s
+            .poll(&Jobs::new(&d).unwrap(), &c, tick(DUE + 5))
+            .unwrap()
+            .is_none());
+        let mut empty = document(0);
+        empty.revision = 2;
+        assert!(s
+            .poll(&Jobs::new(&empty).unwrap(), &c, tick(DUE + 6))
+            .unwrap()
+            .is_none());
+        d.revision = 3;
+        let restored = Jobs::new(&d).unwrap();
+        let rollback = |at| Tick {
+            epoch: 2,
+            ..tick(at)
+        };
+        for at in [DUE - 1, DUE] {
+            assert!(s.poll(&restored, &c, rollback(at)).unwrap().is_none());
+        }
+        assert!(s
+            .poll(&restored, &c, rollback(DUE + 86400))
+            .unwrap()
+            .is_some());
+    }
+
+    #[test]
+    fn retired_roster_overflow_preserves_eligibility_and_attempts() {
+        let c = local("UTC0");
+        for attempted in [false, true] {
+            let mut s = Scheduler::default();
+            let roster = |revision, batch| {
+                let mut d = document(80);
+                d.revision = revision;
+                for sub in &mut d.subscriptions {
+                    sub.id.push_str(&format!("batch{batch}"));
+                }
+                d
+            };
+            let at = if attempted { DUE } else { DUE + 5 };
+            for batch in 0..2 {
+                let d = roster(batch + 1, batch);
+                let jobs = Jobs::new(&d).unwrap();
+                if attempted {
+                    for _ in 0..80 {
+                        let claim = s.poll(&jobs, &c, tick(at)).unwrap().unwrap();
+                        s.complete(&jobs, &c, tick(at), &claim, Outcome::Success)
+                            .unwrap();
+                    }
+                }
+                assert!(s.poll(&jobs, &c, tick(at)).unwrap().is_none());
+            }
+            let mut empty = document(0);
+            empty.revision = 3;
+            assert!(s
+                .poll(&Jobs::new(&empty).unwrap(), &c, tick(at + 1))
+                .unwrap()
+                .is_none());
+            let rollback = |unix| Tick {
+                epoch: 2,
+                ..tick(unix)
+            };
+            for batch in 0..2 {
+                let d = roster(batch + 4, batch);
+                let restored = Jobs::new(&d).unwrap();
+                for unix in [DUE - 1, DUE] {
+                    assert!(s.poll(&restored, &c, rollback(unix)).unwrap().is_none());
+                }
+            }
+            let d = roster(6, 0);
+            assert!(s
+                .poll(&Jobs::new(&d).unwrap(), &c, rollback(DUE + 86400))
+                .unwrap()
+                .is_some());
+        }
+    }
+
+    #[test]
     fn folds_zone_changes_and_instance_identity_do_not_reuse_permission() {
         let mut d = document(1);
         d.subscriptions[0].schedule = plan(Daily, 1, 30);

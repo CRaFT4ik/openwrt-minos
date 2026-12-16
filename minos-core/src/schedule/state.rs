@@ -135,13 +135,19 @@ impl Row {
         self.retry_at = None;
     }
 }
+#[derive(Clone, Copy)]
+struct Retired {
+    since: i64,
+    through: Option<i32>,
+}
+
 #[derive(Default, Clone)]
 struct Book {
     revision: u64,
     snapshot: Key,
     rows: BTreeMap<Key, Row>,
-    retired: BTreeMap<Key, i32>,
-    retired_floor: Option<i32>,
+    retired: BTreeMap<Key, Retired>,
+    retired_floor: Option<Retired>,
 }
 impl Book {
     fn project(&self, jobs: &Jobs<'_>, now: i64) -> Self {
@@ -152,9 +158,13 @@ impl Book {
             if jobs.rows.contains_key(key) {
                 return true;
             }
-            if let Some(day) = row.through {
-                next.retired.insert(*key, day);
-            }
+            next.retired.insert(
+                *key,
+                Retired {
+                    since: row.since,
+                    through: row.through,
+                },
+            );
             false
         });
         for (key, job) in &jobs.rows {
@@ -164,7 +174,10 @@ impl Book {
                 }
                 (row.through, row.since.max(now))
             } else {
-                (next.retired.remove(key).or(next.retired_floor), now)
+                match next.retired.remove(key).or(next.retired_floor) {
+                    Some(old) => (old.through, old.since.max(now)),
+                    None => (None, now),
+                }
             };
             next.rows.insert(
                 *key,
@@ -180,15 +193,21 @@ impl Book {
                 },
             );
         }
-        // Keep at most one full retired roster. On further churn preserve
-        // a conservative floor for unknown identities rather than replaying
-        // already attempted days after deletion and a clock rollback.
+        // Beyond one retired roster, unknown jobs inherit both maxima.
+        // This may defer a genuinely new job, but prevents rollback
+        // from replaying a day or predating an evicted job's eligibility.
         while next.retired.len() > 133 {
-            let Some((&key, &day)) = next.retired.iter().min_by_key(|(_, day)| **day) else {
+            let Some((&key, &old)) = next
+                .retired
+                .iter()
+                .min_by_key(|(_, r)| (r.through, r.since))
+            else {
                 break;
             };
             next.retired.remove(&key);
-            next.retired_floor = next.retired_floor.max(Some(day));
+            let floor = next.retired_floor.get_or_insert(old);
+            floor.since = floor.since.max(old.since);
+            floor.through = floor.through.max(old.through);
         }
         next
     }
