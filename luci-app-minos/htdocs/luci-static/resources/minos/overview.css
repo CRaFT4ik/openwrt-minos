@@ -149,3 +149,43 @@ html[data-darkmode="true"] #minos-overview {
 	border-left: .25rem solid var(--minos-accent);
 	max-width: 76ch;
 }
+
+#minos-events {
+	max-width: 72rem;
+	margin: 1.5rem auto;
+	padding: 0 .75rem;
+	line-height: 1.5;
+	overflow-wrap: anywhere;
+}
+#minos-events summary {
+	padding: .8rem 0;
+	border-top: 1px solid color-mix(in srgb, currentColor 20%, transparent);
+	cursor: pointer;
+	font-size: 1.1rem;
+	font-weight: 600;
+}
+#minos-events > div {
+	display: flex;
+	align-items: center;
+	justify-content: space-between;
+	gap: .5rem;
+	flex-wrap: wrap;
+	margin: .25rem 0 .75rem;
+}
+#minos-events ol {
+	list-style: none;
+	padding: 0;
+	margin: 0;
+	max-height: 24rem;
+	overflow-y: auto;
+}
+#minos-events li {
+	display: grid;
+	grid-template-columns: repeat(auto-fit, minmax(min(12rem, 100%), 1fr));
+	padding: .55rem 0;
+	border-top: 1px solid color-mix(in srgb, currentColor 12%, transparent);
+}
+#minos-events li > :first-child {
+	font-variant-numeric: tabular-nums;
+	opacity: .85;
+}

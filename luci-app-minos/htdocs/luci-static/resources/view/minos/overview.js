@@ -8,6 +8,7 @@ const access = rpc.declare({
 	object: 'session', method: 'access', params: ['scope', 'object', 'function'], reject: true
 });
 const status = rpc.declare({ object: 'minos', method: 'status', reject: true });
+const events = rpc.declare({ object: 'minos', method: 'events', reject: true });
 const review = rpc.declare({ object: 'minos', method: 'review', params: ['tab', 'payload'], reject: true });
 const submit = rpc.declare({ object: 'minos', method: 'submit', params: ['tab', 'payload'], reject: true });
 const cancel = rpc.declare({ object: 'minos', method: 'cancel', params: ['tab', 'payload'], reject: true });
@@ -80,6 +81,93 @@ async function snapshot() {
 	}
 }
 
+function journal() {
+	const labels = new Map([
+		['started', _('Служба Minos запущена')],
+		['applied', _('Настройки применены')],
+		['rejected', _('Изменения отклонены')],
+		['uncertain', _('Результат применения неизвестен')],
+		['client_vpn', _('Клиенты используют VPN')],
+		['client_direct', _('Клиенты выходят напрямую')],
+		['client_blocked', _('Выход клиентов заблокирован')],
+		['client_error', _('Ошибка маршрута клиентов')],
+		['router_vpn', _('Роутер использует VPN')],
+		['router_direct', _('Роутер выходит напрямую')],
+		['router_blocked', _('Выход роутера заблокирован')],
+		['router_error', _('Ошибка маршрута роутера')],
+		['protection_active', _('Kill Switch включён')],
+		['protection_off', _('Kill Switch выключен')],
+		['protection_error', _('Ошибка Kill Switch')],
+		['unavailable', _('Состояние сети неизвестно')]
+	]);
+	const pause = E('button', { type:'button', 'class':'cbi-button' }, _('Приостановить'));
+	const message = E('span', { role:'status' });
+	const list = E('ol');
+	const node = E('details', { id:'minos-events' }, [
+		E('summary', {}, _('Журнал Minos')),
+		E('div', {}, [message, pause]),
+		E('p', {}, _('Последние 24 события с запуска службы. Время указано для вашего устройства.')),
+		list
+	]);
+	let epoch = 0, pending = false, paused = false, previous;
+	function row(event) {
+		if (!event || Object.keys(event).length !== 2 || !labels.has(event.code) ||
+			!Number.isSafeInteger(event.at) || event.at < 0 || event.at > 253402300799)
+			throw 'malformed';
+		const date = new Date(event.at * 1000);
+		const time = event.at ? E('time', { datetime:date.toISOString() },
+			date.toLocaleString(undefined, { day:'2-digit', month:'2-digit', hour:'2-digit',
+				minute:'2-digit', second:'2-digit' })) : E('span', {}, _('Без времени'));
+		return E('li', {}, [time, E('span', {}, labels.get(event.code))]);
+	}
+	async function refresh() {
+		if (paused || !node.open || pending || document.hidden)
+			return;
+		const current = ++epoch;
+		pending = true;
+		try {
+			const reply = await request(events);
+			if (current !== epoch || !node.open || document.hidden)
+				return;
+			const rows = reply.events;
+			if (Object.keys(reply).length !== 1 || !Array.isArray(rows) || rows.length > 24)
+				throw 'malformed';
+			const key = JSON.stringify(rows);
+			if (key !== previous) {
+				list.replaceChildren(...rows.map(row));
+				previous = key;
+			}
+			const text = rows.length ? _('Автообновление включено') : _('Событий пока нет');
+			if (message.textContent !== text)
+				message.textContent = text;
+		}
+		catch {
+			if (current === epoch)
+				message.textContent = _('Журнал не обновлён. Повторим автоматически.');
+		}
+		finally {
+			pending = false;
+		}
+	}
+	function reset() {
+		epoch++;
+		if (paused)
+			message.textContent = _('Обновление приостановлено');
+		else if (node.open && !document.hidden) {
+			message.textContent = _('Обновляем журнал…');
+			refresh();
+		}
+	}
+	pause.addEventListener('click', () => {
+		paused = !paused;
+		pause.textContent = paused ? _('Продолжить') : _('Приостановить');
+		reset();
+	});
+	node.addEventListener('toggle', reset);
+	document.addEventListener('visibilitychange', reset);
+	return { node, refresh };
+}
+
 return view.extend({
 	handleSave: null,
 	handleSaveApply: null,
@@ -90,6 +178,7 @@ return view.extend({
 	},
 
 	render([tab, initial]) {
+		const log = journal();
 		let epoch = 0, submitting = false, expiry, freshUntil;
 		const panel = overview.create({
 			canEdit: !!tab,
@@ -152,7 +241,8 @@ return view.extend({
 				refresh();
 		});
 		display(initial);
+		poll.add(log.refresh, 3);
 		poll.add(refresh, 3);
-		return [E('link', { rel: 'stylesheet', href: L.resource('minos/overview.css') }), panel.node];
+		return [E('link', { rel: 'stylesheet', href: L.resource('minos/overview.css') }), panel.node, log.node];
 	}
 });

@@ -45,7 +45,9 @@ async function open(t, { width = 1100, missing = '', mode = '' } = {}) {
 		L.hasViewPermission = () => true;
 		window.E = (...a) => L.dom.create(...a);
 		L.Request.get = async url => ({ ok: true, url, text: () => sources[url.substring(url.indexOf('/')+1)] });
-		L.Poll.add = (fn, interval) => { window.refresh = fn; window.interval = interval; };
+		const tasks = [];
+		L.Poll.add = (fn, interval) => { tasks.push(fn); window.interval = interval; };
+		window.refresh = () => Promise.all(tasks.map(fn => fn()));
 		window.statusMode = mode;
 		window.snapshot = { revision, policy: { client_vpn:true, router_vpn:false, kill_switch:true },
 			runtime: { client_vpn:'vpn', router_vpn:'direct', kill_switch:'active' } };
@@ -53,6 +55,7 @@ async function open(t, { width = 1100, missing = '', mode = '' } = {}) {
 		window.rpcCall = async (options,args) => {
 			const { object,method,params } = options;
 			calls.push({object,method,params,args});
+			if (method === 'events') return window.eventReply();
 			if (object === 'session' && method === 'access') {
 				if (missing === 'transport') throw new Error('private');
 				if (window.pauseAccess && args[2] === 'submit')
@@ -86,6 +89,62 @@ const button = (p,name) => p.getByRole('button',{name});
 const box = (p,name) => p.getByRole('checkbox',{name});
 const view = p => p.locator('#minos-overview');
 const poll = (p,mode='') => p.evaluate(mode => {statusMode=mode; return refresh();}, mode);
+
+test('journal is lazy, read-only, bounded and refreshes without exposing unknown event fields', async t => {
+	const p = await open(t, { width:320, missing:'submit' });
+	const log = p.locator('#minos-events');
+	assert.equal(await p.evaluate(() => calls.some(c => c.method === 'events')), false);
+	await p.evaluate(() => {
+		window.rows = [{at:1771111111,code:'started'}];
+		window.eventReply = () => ({result:{events:rows}});
+	});
+	await log.locator('summary').click();
+	await log.getByText('Служба Minos запущена').waitFor();
+	assert.equal(await log.locator('time').getAttribute('datetime'), new Date(1771111111000).toISOString());
+	await p.evaluate(() => rows.unshift({at:0,code:'protection_active'}));
+	await poll(p);
+	assert.match(await log.locator('li').first().innerText(), /Kill Switch включён/);
+	await p.evaluate(() => rows.unshift({at:2,code:'<img src=x>PRIVATE'}));
+	await poll(p);
+	assert.doesNotMatch(await log.innerText(), /PRIVATE/);
+	assert.match(await log.innerText(), /не обновлён/);
+	assert.equal(await log.locator('li').count(),2);
+	await p.evaluate(() => { rows = Array(25).fill({at:0,code:'applied'}); });
+	await poll(p);
+	assert.equal(await log.locator('li').count(),2);
+	await p.evaluate(() => { rows = [{at:0,code:'rejected'}]; });
+	await poll(p);
+	assert.equal(await log.locator('li').count(),1);
+	assert.match(await log.innerText(), /отклонены/);
+	assert.ok(await p.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
+	assert.ok(await p.evaluate(() => calls.filter(c => c.object === 'minos').every(c =>
+		['status','events'].includes(c.method) && !c.args.length)));
+});
+
+test('journal ignores late replies while paused or closed and recovers after service restart', async t => {
+	const p = await open(t);
+	const log = p.locator('#minos-events');
+	await p.evaluate(() => {
+		window.eventReply = () => new Promise(resolve => { window.sendEvents = resolve; });
+	});
+	await log.locator('summary').click();
+	await p.waitForFunction(() => !!window.sendEvents);
+	await button(p,'Приостановить').click();
+	await p.evaluate(() => sendEvents({result:{events:[{at:0,code:'applied'}]}}));
+	await poll(p);
+	assert.equal(await log.locator('li').count(),0);
+	assert.equal(await p.evaluate(() => calls.filter(c=>c.method==='events').length),1);
+	await p.evaluate(() => { window.eventReply = () => ({error:'unavailable'}); });
+	await button(p,'Продолжить').click();
+	await log.getByText(/не обновлён/).waitFor();
+	await p.evaluate(() => { window.eventReply = () => ({result:{events:[]}}); });
+	await poll(p);
+	assert.match(await log.innerText(), /Событий пока нет/);
+	await log.locator('summary').click();
+	const before = await p.evaluate(() => calls.length);
+	await poll(p);
+	assert.deepEqual(await p.evaluate(n => calls.slice(n).map(c=>c.method),before),['status']);
+});
 
 for (const missing of ['review','cancel','submit','transport']) {
 	test('denied or unknown ' + missing + ' locks the editor despite menu permission', async t => {
