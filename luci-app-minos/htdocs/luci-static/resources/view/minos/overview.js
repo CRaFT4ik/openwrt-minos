@@ -121,7 +121,7 @@ function sitePanel() {
 		E('p',{},'После замены роутера или изменения сетей Docker сверьте подключения и исключения. Проверка не меняет маршруты.'),
 		message,list
 	]);
-	const count = n=>Number.isSafeInteger(n) && n>=0 && n<=65535;
+	const count = n=>Number.isSafeInteger(n) && n>=0 && n<=65536;
 	const line = text=>E('li',{},document.createTextNode(text));
 	function link(name,d) {
 		if (!kinds.has(d.kind) || !count(d.ports) || [d.ipv4,d.ipv6,d.dynamic].some(b=>typeof b!=='boolean'))
@@ -148,14 +148,22 @@ function sitePanel() {
 			if (r.revision !== revision) throw 'stale';
 			if (r.state === 'checking') return clear('Сверяем настройки с работающей сетью…');
 			const d = r.docker;
-			if (!['unsupported','observed'].includes(r.state) || !Array.isArray(r.blockers) ||
+			if (!['unsupported','observed','unavailable'].includes(r.state) || !Array.isArray(r.blockers) ||
 				r.blockers.length>issues.size || r.blockers.some(key=>!issues.has(key)) ||
 				!acceleration.has(r.offload) || ![d.bridges,d.selectors,d.matched].every(count) ||
-				d.matched>d.selectors || (r.state==='observed' && r.blockers.length)) throw 'malformed';
+				d.matched>d.selectors || (r.state==='observed' && (r.blockers.length || r.offload!=='clear')))
+				throw 'malformed';
+			const reason = key=>key==='offload' && r.offload!=='enabled' ?
+				'Сверьте ускорение потоков с настройками межсетевого экрана. Minos не подтвердил его состояние.' : issues.get(key);
+			if (r.state==='unavailable') {
+				clear('Нет актуальных данных. Повторим автоматически.');
+				list.replaceChildren(...r.blockers.map(key=>line(reason(key))));
+				return;
+			}
 			list.replaceChildren(link('LAN',r.lan),link('WAN',r.wan),
 				line('Docker · мостов '+d.bridges+' · совпало условий '+d.matched+' из '+d.selectors),
 				line('Ускорение потоков · '+acceleration.get(r.offload)),
-				...r.blockers.map(key=>line(issues.get(key))));
+				...r.blockers.map(key=>line(reason(key))));
 			message.textContent = r.state==='observed' ? 'Наблюдение завершено. Готовность VPN проверяется отдельно.' : 'Есть препятствия для переключения.';
 		}
 		catch (_) { if (token===epoch) clear('Нет актуальных данных. Повторим автоматически.'); }

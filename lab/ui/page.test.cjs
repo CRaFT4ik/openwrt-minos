@@ -184,6 +184,18 @@ test('site preflight rejects stale and untrusted reports',async t=>{
 	}
 });
 
+test('site preflight does not recommend disabling an unknown offload setting',async t=>{
+	const [p,section]=await sitePanel(t);
+	await p.evaluate(()=>{report.offload='unknown';});
+	await section.locator('summary').click();
+	await section.getByText(/Сверьте ускорение/).waitFor({timeout:1500});
+	assert.doesNotMatch(await section.innerText(),/Отключите/);
+	await p.evaluate(()=>{report.state='unavailable';report.blockers=['netifd'];});
+	await poll(p);
+	assert.match(await section.innerText(),/Проверьте состояние сетевых интерфейсов/);
+	assert.doesNotMatch(await section.innerText(),/IPv4|Docker · мостов/);
+});
+
 test('site preflight ignores a pending result after closing the panel',async t=>{
 	const [p,section]=await sitePanel(t);
 	await p.evaluate(()=>{window.siteReply=()=>new Promise(resolve=>{window.siteDone=resolve;});});
