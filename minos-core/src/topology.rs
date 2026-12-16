@@ -1,12 +1,15 @@
 //! Short-lived observations only. Equality does not prove continuity across
 //! deletion and reuse, even with matching hardware address and ifindex.
-//! The caller owns event monitoring, policy validation and independent
-//! producer checks (including TCX, BPF links and legacy packet filters).
+//! Use Watch for link, address and TC notifications. The caller owns policy
+//! validation, fencing and independent producer checks (including TCX, BPF
+//! links and legacy packet filters).
 mod linux;
 mod observe;
+mod watch;
 pub use crate::rpdb::Error;
 pub use observe::observe;
 use std::{collections::BTreeMap, net::IpAddr};
+pub use watch::{Evidence, Watch};
 type Result<T> = std::result::Result<T, Error>;
 
 // No Debug or serialization of raw observations.
