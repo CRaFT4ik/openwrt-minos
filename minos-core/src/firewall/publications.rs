@@ -245,10 +245,9 @@ impl Manifest {
                     && policy.internal.iter().any(|l| {
                         &l.dev == dev && l.network == net.network() && l.prefix == net.prefix_len()
                     })
-                    && inv
-                        .links
-                        .values()
-                        .any(|l| &l.name == dev && l.kind.as_deref() == Some("bridge")),
+                    // resolve verified this assignment's exact bridge and veth peers.
+                    // Client would skip the container address bypass restrictions.
+                    && i.assignments.iter().any(|a| &a.name == dev && matches!(a.role, Role::Docker)),
             )?;
         }
         let wan: Vec<_> = inv

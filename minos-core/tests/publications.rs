@@ -173,6 +173,24 @@ fn openwrt_fw4() {
 #[test]
 #[ignore = "isolated OpenWrt xt VM only"]
 fn openwrt_xt() {
+    let mut e = Watch::subscribe().unwrap().acquire().unwrap();
+    let mut i = intent(
+        e.inventory(),
+        &[
+            ("eth0", Role::Port),
+            ("eth1", Role::Wan),
+            ("br-lan", Role::Client { mac_visible: false }),
+        ],
+    );
+    i.verified.native_nat = false;
+    let m = fixture(Producer::Docker, true, false);
+    let doc = Document::default();
+    m.check_kernel(&doc, &i.policy, None, &verified()).unwrap();
+    assert!(m.attest(&mut e, &doc, i, None, &verified()).is_err());
+}
+#[test]
+#[ignore = "isolated OpenWrt xt VM with veth bridge only"]
+fn openwrt_xt_veth() {
     exercise(Producer::Docker, true, false)
 }
 #[test]
@@ -188,7 +206,13 @@ fn kernel() {
 fn exercise(producer: Producer, guest: bool, deny: bool) {
     let mut e = Watch::subscribe().unwrap().acquire().unwrap();
     let client = Role::Client { mac_visible: false };
-    let roles = if guest {
+    let roles = if guest && producer == Producer::Docker {
+        vec![
+            ("xtport", Role::Port),
+            ("eth1", Role::Wan),
+            ("br-lan", Role::Docker),
+        ]
+    } else if guest {
         vec![
             ("eth0", Role::Port),
             ("eth1", Role::Wan),
@@ -206,7 +230,12 @@ fn exercise(producer: Producer, guest: bool, deny: bool) {
         ]
     };
     let d = Document::default();
-    let m = fixture(producer, guest, false);
+    let mut m = fixture(producer, guest, false);
+    if !guest && std::env::var("STAGE").unwrap() == "masquerade" {
+        m.services.clear();
+        check_bridge_roles(&mut e, &roles, &m);
+        return;
+    }
     let attest = |e: &mut minos_core::topology::Evidence, m: &Manifest, c: &Checks| {
         let mut i = intent(e.inventory(), &roles);
         i.verified.native_nat = false;
@@ -215,6 +244,9 @@ fn exercise(producer: Producer, guest: bool, deny: bool) {
     if deny {
         assert!(attest(&mut e, &m, &verified()).is_err());
         return;
+    }
+    if !guest && producer == Producer::Docker {
+        check_bridge_roles(&mut e, &roles, &m);
     }
     if !guest {
         let mut c = verified();
@@ -389,4 +421,40 @@ fn independent_proxy_listeners_must_agree_in_both_directions() {
     c.proxy_listeners = proxies();
     c.proxy_listeners.push(c.proxy_listeners[0]);
     assert!(m.check_listeners(&c).is_err());
+}
+
+fn check_bridge_roles(
+    e: &mut minos_core::topology::Evidence,
+    roles: &[(&str, Role)],
+    m: &Manifest,
+) {
+    use minos_core::model::{Access, Acl, Selector, Source, Transport};
+    let mut valid = intent(e.inventory(), roles);
+    valid.verified.native_nat = false;
+    let mut stale = valid.clone();
+    stale
+        .assignments
+        .iter_mut()
+        .find(|a| a.name == "containers")
+        .unwrap()
+        .role = Role::Client { mac_visible: true };
+    let mut d = Document::default();
+    m.attest(e, &d, valid.clone(), None, &verified()).unwrap();
+    let stale_admitted = m.attest(e, &d, stale.clone(), None, &verified()).is_ok();
+    d.acls.push(Acl {
+        id: "test".into(),
+        enabled: true,
+        selector: Selector {
+            bridge: Some("containers".into()),
+            sources: vec![Source::Ip("192.0.2.6".into())],
+            transport: Transport::Both,
+            ports: vec![],
+        },
+        action: Access::Bypass,
+    });
+    let stale_bypass = m.attest(e, &d, stale, None, &verified()).is_ok();
+    assert_eq!((stale_admitted, stale_bypass), (false, false));
+    assert!(m.attest(e, &d, valid.clone(), None, &verified()).is_err());
+    d.acls[0].selector.sources = vec![Source::Ip("192.0.2.4/30".into())];
+    m.attest(e, &d, valid, None, &verified()).unwrap();
 }

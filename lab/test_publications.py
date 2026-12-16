@@ -65,12 +65,14 @@ table inet fw4 {
             self.command("nft delete table inet fw4")
             self.fw()
 
-    def xt(self, port):
+    def xt(self, port, publish=True):
         xt = Path(os.environ["MINOS_TOOLS"]) / "xt-lab/usr"
         libs = xt / "lib/x86_64-linux-gnu"
         for tool, prefix, local, backend in [
                 ("iptables", "192.0.2.4/30", "127.0.0.0/8", "192.0.2.6"),
                 ("ip6tables", "2001:db8:2::/64", "::1/128", "[2001:db8:2::2]")]:
+            rules = f"""-A DOCKER ! -i containers -p tcp -m tcp --dport 18443 -j DNAT --to-destination {backend}:9443
+-A DOCKER ! -i containers -p udp -m udp --dport 18120 -j DNAT --to-destination {backend}:{port}""" if publish else ""
             subprocess.run(["ip", "netns", "exec", self.net.names["router"],
                             "env", f"LD_LIBRARY_PATH={libs}", f"XTABLES_LIBDIR={libs}/xtables",
                             f"XTABLES_LOCKFILE={self.work}/lock", xt / f"sbin/{tool}-nft-restore"],
@@ -82,10 +84,13 @@ table inet fw4 {
 -A PREROUTING -m addrtype --dst-type LOCAL -j DOCKER
 -A OUTPUT ! -d {local} -m addrtype --dst-type LOCAL -j DOCKER
 -A POSTROUTING -s {prefix} ! -o containers -j MASQUERADE
--A DOCKER ! -i containers -p tcp -m tcp --dport 18443 -j DNAT --to-destination {backend}:9443
--A DOCKER ! -i containers -p udp -m udp --dport 18120 -j DNAT --to-destination {backend}:{port}
+{rules}
 COMMIT
 """)
+
+    def test_masquerade_without_publications(self):
+        self.xt(18120, publish=False)
+        self.check("xt", "masquerade")
 
     def test_xt(self):
         self.xt(18121)
