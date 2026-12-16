@@ -177,6 +177,7 @@ return baseclass.extend({
 				['mismatch','Ответ службы не совпадает с запросом. Откройте раздел снова.'],
 				['expired_edit','Срок проверки истёк. Проверьте изменения снова.'],
 				['no_changes','Настройки не изменились.'],
+				['rejected','Изменение отклонено. Сохранены прежние настройки.'],
 				['scope','Укажите мост или источники для исключения.'],
 				['oversize','Изменение больше 4096 байт. Разделите условия между несколькими правилами.'],
 				['duplicate','Правило повторяется в профиле. Уберите повтор или выберите другое правило.'],
@@ -185,6 +186,17 @@ return baseclass.extend({
 				['uncertain','Результат неизвестен. Сверьте сохранённые настройки перед следующей правкой.']
 			]);
 			message.textContent = messages.get(reason) ?? 'Не удалось получить данные. Откройте раздел снова.';
+		}
+		function suspend() {
+			state = null;
+			fresh = 0;
+			// An in-flight review must also expire. Do not send a competing
+			// cancel RPC while dispatching the other editor's transaction.
+			if (approval || (body.inert && !pending)) {
+				approval = null;
+				invalidate();
+				fail('expired_edit');
+			}
 		}
 		function update(data,until) {
 			state = data;
@@ -291,6 +303,7 @@ return baseclass.extend({
 		}
 		async function review(row,old) {
 			if (pending) return;
+			if (!state) return fail('unavailable');
 			const ticket = ++epoch;
 			const revision = base;
 			body.inert = true;
@@ -339,13 +352,16 @@ return baseclass.extend({
 				if (ticket !== epoch || !freshForApply() || !agree.checked) throw 'expired_edit';
 				attempted = true;
 				approval = null;
+				body.replaceChildren();
+				message.textContent = 'Применяем изменения…';
 				const answer = await api.submit({version:1,base_revision:base,edit_id:id,acknowledge_access:true});
-				if (typeof answer.revision !== 'string' || !/^\d+$/.test(answer.revision) ||
-					BigInt(answer.revision) !== BigInt(base)+1n) throw 'uncertain';
+				if (typeof answer.revision !== 'string' || !/^[1-9][0-9]{0,19}$/.test(answer.revision) ||
+					BigInt(answer.revision) > 18446744073709551615n ||
+					BigInt(answer.revision) <= BigInt(before)) throw 'uncertain';
 				reconciliation = {before,after:answer.revision};
 				message.textContent = 'Обновляем сохранённые настройки…';
 			} catch (error) {
-				if (attempted && !['denied','conflict','expired_edit'].includes(error)) {
+				if (attempted && !['denied','conflict','expired_edit','rejected'].includes(error)) {
 					reconciliation = {before};
 					fail('uncertain');
 				}
@@ -353,13 +369,13 @@ return baseclass.extend({
 			} finally { pending = false; body.inert = false; }
 			invalidate();
 			base = null;
-			if (reconciliation) await api.refresh();
+			if (attempted) await api.refresh();
 		}
 		for (const [key,label] of tabs) {
 			const b = button(label,()=>open(key));
 			b.dataset.section = key;
 			tools.append(b);
 		}
-		return {node,update};
+		return {node,update,suspend};
 	}
 });

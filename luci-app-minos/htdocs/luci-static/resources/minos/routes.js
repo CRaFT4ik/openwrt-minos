@@ -88,7 +88,8 @@ function rule(parent, current, helpers) {
 		return () => {
 			const selected = checks.filter(([,el])=>el.checked).map(([id])=>id);
 			const original = a?.protocols ?? [];
-			const protocols = selected.length === original.length && original.every(id=>selected.includes(id)) ? original : selected;
+			const unchanged = selected.length === new Set(original).size && original.every(id=>selected.includes(id));
+			const protocols = unchanged ? original : selected;
 			return {selector:selector(),domains:lines(domains,false),exclude_domains:lines(exclude,false),ips:lines(ips,true),protocols};
 		};
 	},'Вариант','Добавить вариант',64,helpers.button,false);
@@ -135,10 +136,14 @@ return baseclass.extend({
 	},
 	describe(item,helpers) {
 		if (item.alternatives) return item.alternatives.map((a,i)=>[
-			'Вариант '+(i+1),format(a.domains).join(', '),
-			a.exclude_domains.length ? 'Исключить '+format(a.exclude_domains).join(', ') : '',
-			format(a.ips).join(', '),a.protocols.join(', '),a.selector.bridge,helpers.sourceList(a.selector),
-			helpers.portList(a.selector),a.selector.transport === 'both' ? 'TCP и UDP' : a.selector.transport.toUpperCase()
+			'Вариант '+(i+1),a.domains.length ? 'Домены — '+format(a.domains).join(', ') : '',
+			a.exclude_domains.length ? 'Исключить домены — '+format(a.exclude_domains).join(', ') : '',
+			a.ips.length ? 'IP назначения — '+format(a.ips).join(', ') : '',
+			a.protocols.length ? 'Протоколы — '+a.protocols.join(', ') : '',
+			a.selector.bridge && 'Мост — '+a.selector.bridge,
+			a.selector.sources.length ? 'Источники — '+helpers.sourceList(a.selector) : '',
+			a.selector.ports.length ? 'Порты назначения — '+helpers.portList(a.selector) : '',
+			'Транспорт — '+(a.selector.transport === 'both' ? 'TCP и UDP' : a.selector.transport.toUpperCase())
 		].filter(Boolean).join(' · ')).join(' ИЛИ ');
 		const label = (options,key)=>new Map(options).get(key);
 		return [label(strategies,item.strategy),label(sniffing,item.sniffing),label(matcher,item.matcher),
