@@ -242,9 +242,11 @@ pub struct Foreign {
 pub enum Nft {
     #[default]
     Absent,
-    /// Verified last committed generation. When retiring a terminal
-    /// prohibition verify the active forward guard too, or reject inventory.
+    /// Verified ownership alone never authorizes retiring a barrier.
     Owned,
+    /// Verified ownership and intact active forward guard.
+    #[serde(rename = "owned_guarded")]
+    OwnedGuarded,
     Foreign,
 }
 
@@ -311,7 +313,7 @@ pub fn compile(p: &Policy, observed: &Inventory) -> Result<Plan, Error> {
             if existing.remove(&barrier) {
                 // After a flush first restore the guarded generation.
                 // Otherwise a failed commit could temporarily expose transit.
-                if matches!(observed.nft, Nft::Absent) {
+                if !matches!(observed.nft, Nft::OwnedGuarded) {
                     return Err(Error::MissingGuard);
                 }
                 rpdb.push(inverse(&barrier));
@@ -397,7 +399,7 @@ fn commands(p: &Policy) -> Vec<Vec<String>> {
 
 fn batch(p: &Policy, state: &Nft) -> String {
     let mut s = String::new();
-    if matches!(state, Nft::Owned) {
+    if matches!(state, Nft::Owned | Nft::OwnedGuarded) {
         s.push_str("delete table inet minos\n");
     }
     s.push_str("create table inet minos\n");

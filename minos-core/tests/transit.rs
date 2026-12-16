@@ -178,6 +178,8 @@ fn switch_delta_is_reversible_and_owned() {
     // After an nft flush never remove the last barrier ahead of commit.
     assert!(compile(&off, &inv).is_err());
     inv.nft = Nft::Owned;
+    assert!(compile(&off, &inv).is_err());
+    inv.nft = Nft::OwnedGuarded;
     let disable = compile(&off, &inv).unwrap();
     assert_eq!(disable.rpdb.len(), 2);
     for (family, cmd) in ["-4", "-6"].into_iter().zip(&disable.rpdb) {
@@ -187,12 +189,21 @@ fn switch_delta_is_reversible_and_owned() {
         );
     }
     inv.owned = disabled.rpdb;
+    inv.nft = Nft::Owned;
     assert!(compile(&off, &inv).unwrap().rpdb.is_empty());
     let enable = compile(&on, &inv).unwrap();
     assert_eq!(enable.rpdb, disable.undo);
     assert_eq!(disable.rpdb, enable.undo);
-    inv.owned.push(enable.rpdb[0].clone());
-    assert_eq!(compile(&off, &inv).unwrap().rpdb, disable.rpdb[..1]);
+    for (add, del) in enable.rpdb.iter().zip(&disable.rpdb) {
+        inv.owned.push(add.clone());
+        for state in [Nft::Owned, Nft::Absent, Nft::Foreign] {
+            inv.nft = state;
+            assert!(compile(&off, &inv).is_err());
+        }
+        inv.nft = Nft::OwnedGuarded;
+        assert_eq!(compile(&off, &inv).unwrap().rpdb, std::slice::from_ref(del));
+        inv.owned.pop();
+    }
     inv.owned.last_mut().unwrap().push("unknown".into());
     assert!(compile(&off, &inv).is_err());
 }

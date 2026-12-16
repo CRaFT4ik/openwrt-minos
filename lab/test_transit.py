@@ -62,6 +62,32 @@ class Transit(unittest.TestCase):
         self.unavailable("docker", WAN6, True)
         self.s.check_ssh(old)
 
+    def test_reenable_blocks_held_native_sockets(self):
+        ssh = self.s.ssh()
+        self.s.configure(kill_switch=False)
+        stop(self.s.upstream)
+        for host in (WAN, WAN6):
+            for udp in (False, True):
+                self.unavailable("lan", host, udp)
+        self.s.check_ssh(ssh)
+        self.exchange(self.s.proxy(10801, socks=True), True)
+        stop(self.s.core)
+        self.s.configure(transparent_port=None, router_vpn=False, kill_switch=False)
+        held = [self.s.connect("lan", host, udp=udp)
+                for host in (WAN, WAN6) for udp in (False, True)]
+        for sock in held:
+            self.exchange(sock, True)
+        self.s.configure(transparent_port=None, router_vpn=False, kill_switch=True)
+        tokens = [secrets.token_hex(16).encode() for _ in held]
+        for sock, token in zip(held, tokens, strict=True):
+            sock.sendall(token)
+        time.sleep(.6)
+        for token in tokens:
+            self.assertEqual(self.capture.count(token), 0)
+        self.s.check_ssh(ssh)
+        self.s.check_ssh(self.s.ssh())
+        self.capture.verify_controls("bypass")
+
     def test_disabled_does_not_override_fw4(self):
         nft(self.s.net, """table inet fw4 {
  chain input { type filter hook input priority filter;

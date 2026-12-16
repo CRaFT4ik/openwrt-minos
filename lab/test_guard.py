@@ -4,6 +4,7 @@ import secrets
 import subprocess
 import time
 import unittest
+from dataclasses import dataclass
 from unittest.mock import patch
 from threading import Event
 from concurrent.futures import ThreadPoolExecutor
@@ -20,10 +21,16 @@ POLICY = {"bypass": ["bypass"], "internal": [
 ]}
 
 
+@dataclass
+class Inventory:
+    rpdb: list
+    nft: str
+
+
 def plan(policy=POLICY, owned=None):
     foreign = {"reserved_bits": 0, "tables": [500], "rules": [{"priority": 500, "table": 500, "mask": 8}]}
     observed = {"v4": foreign, "v6": foreign,
-                "owned": owned or [], "nft": "owned" if owned else "absent"}
+                "owned": owned.rpdb if owned else [], "nft": owned.nft if owned else "absent"}
     result = subprocess.run([os.environ["MINOS_TRANSIT_LAB"]],
                             input=json.dumps(dict(policy=policy, observed=observed)),
                             text=True, capture_output=True, timeout=5)
@@ -44,7 +51,7 @@ def nft(net, batch, stages=(["-c"], [])):
 def apply(net, compiled, owned=None):
     nft(net, compiled["nft_batch"], (["-c"],))
     # Synthetic inventory under exclusive control of this fixture.
-    current = list(owned or [])
+    current = list(owned.rpdb) if owned else []
     completed = []
     try:
         for argv, undo in zip(compiled["rpdb"], compiled["undo"], strict=True):
@@ -59,7 +66,13 @@ def apply(net, compiled, owned=None):
         for argv in reversed(completed):
             net.run("router", argv)
         raise
-    return current
+    # Only a successful atomic commit updates the synthetic nft generation.
+    table = net.run("router", ["nft", "-j", "list", "table", "inet", "minos"])
+    guarded = any(chain.get("name") == "guard" and chain.get("hook") == "forward"
+                  and chain.get("policy") == "drop" and chain.get("prio") == -150
+                  for entry in json.loads(table.stdout)["nftables"]
+                  if (chain := entry.get("chain")))
+    return Inventory(current, "owned_guarded" if guarded else "owned")
 
 
 class DriverTests(unittest.TestCase):
@@ -104,8 +117,7 @@ class GuardTests(unittest.TestCase):
             self.net.run("router", ["ip", family, "rule", "add", "priority", "500",
                                     "fwmark", "8/8", "lookup", "500"])
         self.original = self.sentinels()
-        self.compiled = plan()
-        apply(self.net, self.compiled)
+        self.owned = apply(self.net, plan())
 
     def sentinels(self):
         state = []
@@ -155,8 +167,27 @@ for family, addr in [(socket.AF_INET, "198.51.100.2"),
         self.assertEqual(len(counts), 1)
         self.assertGreaterEqual(counts[0], 16)
 
+    def test_interrupted_activation_needs_guarded_repair(self):
+        off = dict(POLICY, kill_switch=False)
+        owned = self.owned
+        for pending in ((0,), (1,), (0, 1)):
+            owned = apply(self.net, plan(off, owned), owned)
+            self.capture.verify_controls("lan")
+            activate = plan(POLICY, owned)
+            for index in pending:
+                cmd = activate["rpdb"][index]
+                self.net.run("router", cmd)
+                owned.rpdb.append(cmd)
+            # Simulate fresh reconciliation after losing the apply journal.
+            with self.assertRaisesRegex(RuntimeError, "MissingGuard"):
+                plan(off, owned)
+            owned = apply(self.net, plan(POLICY, owned), owned)
+            self.blocked("lan")
+        apply(self.net, plan(off, owned), owned)
+        self.capture.verify_controls("lan")
+
     def test_partial_switch_rollback(self):
-        owned = self.compiled["rpdb"]
+        owned = self.owned
         for enabled in (False, True):
             policy = dict(POLICY, kill_switch=enabled)
             for stage in ("second_family", "commit"):
@@ -192,7 +223,7 @@ for family, addr in [(socket.AF_INET, "198.51.100.2"),
 }
 table inet fw4 {}
 """)
-        owned = self.compiled["rpdb"]
+        owned = self.owned
 
         def toggle(step):
             nonlocal owned
@@ -304,9 +335,9 @@ table inet fw4 {
         self.net.run("router", ["sysctl", "-qw", "net.ipv4.conf.wan.rp_filter=0"])
         self.capture.verify_controls("bypass")
         self.blocked("lan")
-        replay = plan(owned=self.compiled["rpdb"])
+        replay = plan(owned=self.owned)
         self.assertFalse(replay["rpdb"])
-        apply(self.net, replay)
+        apply(self.net, replay, self.owned)
         # Simulate transparent classification without a listener. Also set
         # trust so loss of priority 11 would let probes out through main.
         nft(self.net, """table inet injector {
