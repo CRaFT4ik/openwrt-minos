@@ -13,7 +13,7 @@
 - Support both independent direct supervision and no Direct listener. No automatic retry after exhaustion until explicitly requested, guard remains. If the owner cannot safely preserve evidence show unavailable. Do not disclose destinations, configuration or internal secrets.
 
 ### Task 1. Operator recovery
-- [ ] Verify authorized one-shot retry of known exhaustion and demonstrate cancellation, freshness, concurrency, cooldown, stale consent, tamper and denial cases.
-- [ ] Add actual service intent, typed RPC, ACL and integrated LuCI dashboard with guidance. No duplicate attempts on loss of reply.
-- [ ] Test real authenticated recovery with the WAN peer absent through exhaustion then restored. Confirm working traffic, original configuration and guard. Cover both LuCI permissions and failure states.
-- [ ] Independent QA and architecture and quality review before merge.
+- [x] Verify authorized one-shot retry of known exhaustion and demonstrate cancellation, freshness, concurrency, cooldown, stale consent, tamper and denial cases.
+- [x] Add actual service intent, typed RPC, ACL and integrated LuCI dashboard with guidance. No duplicate attempts on loss of reply.
+- [x] Test real authenticated recovery with the WAN peer absent through exhaustion then restored. Confirm working traffic, original configuration and guard. Cover both LuCI permissions and failure states.
+- [x] Independent QA and architecture and quality review before merge.
