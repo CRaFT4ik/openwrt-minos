@@ -271,3 +271,20 @@ fn detects_replacement_between_passes() {
     });
     assert_eq!(result.err(), Some(ObserveError::Stale));
 }
+
+#[test]
+fn fifo_is_pinned_for_metadata_only() {
+    use std::os::{fd::AsRawFd, unix::fs::FileTypeExt};
+    let s = Lab::new();
+    assert!(std::process::Command::new("mkfifo")
+        .arg(s.0.join("fifo"))
+        .status()
+        .unwrap()
+        .success());
+    let root = fs::File::open(&s.0).unwrap();
+    let f = observe::descend(&root, "/fifo").unwrap();
+    // SAFETY: f owns a live descriptor and F_GETFL takes no further arguments.
+    let flags = unsafe { libc::fcntl(f.as_raw_fd(), libc::F_GETFL) };
+    assert!(flags >= 0 && flags & libc::O_PATH != 0, "flags {flags:#x}");
+    assert!(f.metadata().unwrap().file_type().is_fifo());
+}

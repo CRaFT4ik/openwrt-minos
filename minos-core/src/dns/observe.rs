@@ -53,12 +53,13 @@ impl Snapshot {
 use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet},
-    fs::{self, File, Metadata, OpenOptions},
+    ffi::CString,
+    fs::{self, File, Metadata},
     io::{self, Read},
     net::IpAddr,
     os::{
-        fd::AsRawFd,
-        unix::fs::{MetadataExt, OpenOptionsExt},
+        fd::{AsRawFd, FromRawFd},
+        unix::fs::MetadataExt,
     },
     path::PathBuf,
 };
@@ -104,16 +105,33 @@ fn pinned(f: &File) -> PathBuf {
 
 // Traverse only real directories beneath the pinned root. Inspect type
 // with O_PATH before opening for data, including for device nodes and FIFOs.
-fn descend(root: &File, name: &str) -> Check<File> {
+pub(super) fn descend(root: &File, name: &str) -> Check<File> {
     let mut f = root.try_clone()?;
     for part in name.strip_prefix('/').ok_or(UnsafePath)?.split('/') {
         if matches!(part, "" | "." | "..") || !f.metadata()?.is_dir() {
             return Err(UnsafePath);
         }
-        f = OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_PATH | libc::O_NOFOLLOW | libc::O_NONBLOCK)
-            .open(pinned(&f).join(part))?;
+        // OpenOptions may strip O_PATH on the target. Pass it directly.
+        let part = CString::new(part).map_err(|_| UnsafePath)?;
+        // SAFETY: f and the NUL-terminated single component remain live.
+        // No creation flags are supplied, so openat needs no mode argument.
+        let fd = unsafe {
+            libc::openat(
+                f.as_raw_fd(),
+                part.as_ptr(),
+                libc::O_PATH | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            )
+        };
+        if fd < 0 {
+            return Err(io::Error::last_os_error().into());
+        }
+        // SAFETY: openat returned a new descriptor, transferred exactly once.
+        f = unsafe { File::from_raw_fd(fd) };
+        // SAFETY: f is live and F_GETFL takes no further arguments.
+        let flags = unsafe { libc::fcntl(f.as_raw_fd(), libc::F_GETFL) };
+        if flags < 0 || flags & libc::O_PATH == 0 {
+            return Err(UnsafePath);
+        }
     }
     Ok(f)
 }
