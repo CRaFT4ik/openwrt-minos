@@ -191,7 +191,7 @@ return view.extend({
 			catalog: body => request(catalog,JSON.stringify(body)),
 			review: body => request(review,rowTab,JSON.stringify(body)),
 			cancel: edit_id => request(cancel,rowTab,JSON.stringify({edit_id})),
-			submit: body => request(submit,rowTab,JSON.stringify(body)),
+			submit: body => apply(rowTab,body),
 			refresh
 		});
 		let epoch = 0, submitting = false, expiry, freshUntil;
@@ -203,18 +203,7 @@ return view.extend({
 					throw 'expired_edit';
 			},
 			review: body => request(review, tab, JSON.stringify(body)),
-			async prepare(body) {
-				// A status request started before the apply cannot restore
-				// stale facts after a rejected or interrupted transaction.
-				epoch++;
-				submitting = true;
-				try {
-					return await request(submit, tab, JSON.stringify(body));
-				}
-				finally {
-					submitting = false;
-				}
-			},
+			prepare: body => apply(tab,body),
 			async cancel(edit_id) {
 				if (edit_id) {
 					try {
@@ -227,6 +216,24 @@ return view.extend({
 				}
 			}
 		});
+
+		async function apply(scope,body) {
+			if (submitting || document.hidden || Date.now() >= freshUntil)
+				throw 'expired_edit';
+			// A rollback can keep the same revision. Discard earlier polls
+			// and both editors' consent before handing off to the service.
+			epoch++;
+			submitting = true;
+			try {
+				rows.suspend();
+				if (scope === rowTab)
+					panel.update(null,'pending');
+				return await request(submit,scope,JSON.stringify(body));
+			}
+			finally {
+				submitting = false;
+			}
+		}
 
 		function display({ data, error, expires }) {
 			window.clearTimeout(expiry);
