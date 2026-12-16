@@ -141,6 +141,19 @@ async function accessPanel(t, options) {
 	return [p,p.locator('#minos-access')];
 }
 
+test('sources-panel rejects multiple pasted links even after input line folding',async t=>{
+	const [p,area] = await accessPanel(t,{secure:true});
+	await area.getByText('Узлы',{exact:true}).click();
+	await area.getByRole('button',{name:'Добавить'}).click();
+	await area.getByLabel('Идентификатор').fill('manual');
+	const input = area.getByLabel('Ссылка VLESS');
+	await input.focus();
+	await p.keyboard.insertText('vless://fixture@one.invalid:443#label\nvless://fixture@two.invalid:443');
+	await area.getByRole('button',{name:'Проверить'}).click();
+	await area.getByText(/Проверьте значения полей/).waitFor({timeout:1500});
+	assert.equal(await p.evaluate(()=>calls.some(c=>c.method==='review')),false);
+});
+
 test('sources-panel protects managed nodes and excludes private values from review or submission',async t=>{
 	const [p,area] = await accessPanel(t,{secure:true,width:360});
 	await area.getByText('Узлы',{exact:true}).click();

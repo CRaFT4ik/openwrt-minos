@@ -16,5 +16,5 @@
 
 **Files:** minos-core/src/draft*, minos-core/src/subscription*, minos-core/src/model*, minos-core/src/service*, minos-cli/src/rpc.rs, luci-app-minos, lab/ui, service tests and docs/luci.md.
 
-- [ ] Verify manual VLESS Vision import, SOCKS and shunt, protected managed nodes, URL edits preserving all other private values, referential integrity, stale confirmation, malformed links, scope isolation and redaction. Include real LuCI in isolated guest.
-- [ ] Implement node and subscription forms, bounded typed RPC, preview with only operation and public metadata, confirmed handoff and documentation. No production enablement.
+- [x] Verify manual VLESS Vision import, SOCKS and shunt, protected managed nodes, URL edits preserving all other private values, referential integrity, stale confirmation, malformed links, scope isolation and redaction. Include real LuCI in isolated guest.
+- [x] Implement node and subscription forms, bounded typed RPC, preview with only operation and public metadata, confirmed handoff and documentation. No production enablement.
