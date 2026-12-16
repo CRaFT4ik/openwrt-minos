@@ -471,6 +471,11 @@ mod exchange {
 
 #[cfg(all(target_os = "linux", debug_assertions))]
 mod pinned {
+    // The transport has two process-wide permits. The exchange tests can
+    // occupy one. Serialize these cases so they exercise path validation
+    // even when the test runner starts every case at once.
+    static PATH_CASE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
     use super::*;
     use minos_core::{store::Store, transit::Policy};
     use std::{net::SocketAddr, path::PathBuf, time::Duration};
@@ -669,6 +674,7 @@ mod pinned {
     }
     #[tokio::test]
     async fn dedicated_proxy_cannot_overlap_user_listeners() {
+        let _case = PATH_CASE.lock().await;
         let client = Client::system().unwrap();
         for (bind, listener, blocked) in [
             ("127.0.0.1", "127.0.0.1:10800", true),
@@ -701,6 +707,7 @@ mod pinned {
     }
     #[tokio::test]
     async fn stale_or_invalid_paths_never_reach_a_socket() {
+        let _case = PATH_CASE.lock().await;
         let client = Client::system().unwrap();
         let direct = configured(443, false);
         let proxied = configured(443, true);
@@ -734,6 +741,7 @@ mod pinned {
     }
     #[tokio::test]
     async fn stale_pending_or_update_jobs_cannot_download_a_subscription() {
+        let _case = PATH_CASE.lock().await;
         let client = Client::system().unwrap();
         let (_tmp, mut store) = Scratch::init(configured(443, false), "conflict");
         let d = store.load().unwrap();
