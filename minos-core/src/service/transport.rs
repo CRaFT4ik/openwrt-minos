@@ -346,6 +346,8 @@ impl Server {
         let (tx, rx) = mpsc::sync_channel::<Job>(1);
         let busy = Arc::new(AtomicBool::new(false));
         let occupied = busy.clone();
+        let stopping = Arc::new(AtomicBool::new(false));
+        let shutdown = stopping.clone();
         let worker = thread::Builder::new().spawn(move || {
             let mut last_tick = now()?;
             loop {
@@ -354,13 +356,17 @@ impl Server {
                 let at = now()?;
                 controller.prune(at);
                 let mut wake = controller.edits.values().map(|e| e.expires).min();
-                if !controller.uncertain && controller.runtime.periodic_observation() {
+                if !controller.uncertain
+                    && !shutdown.load(Ordering::Acquire)
+                    && (controller.runtime.periodic_observation()
+                        || controller.runtime.recovery_pending())
+                {
                     let due = last_tick.max(controller.last_verified) + RENEW;
                     if at >= due {
                         // A request already handed off keeps its busy bit and
                         // original deadline. Never consume a client's job here.
                         let queued = occupied.swap(true, Ordering::AcqRel);
-                        let _ = controller.handle(Method::Status, None, b"{}", at + READ);
+                        controller.tick(at + READ);
                         if !queued {
                             occupied.store(false, Ordering::Release);
                         }
@@ -388,6 +394,7 @@ impl Server {
             Ok::<_, Error>(())
         })?;
         let result = self.serve(stop, &tx, &busy, &worker);
+        stopping.store(true, Ordering::Release);
         drop(tx);
         worker.join().map_err(|_| Uncertain)??;
         result

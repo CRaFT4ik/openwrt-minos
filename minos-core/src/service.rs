@@ -150,6 +150,10 @@ impl Observation {
             .then_some(self.facts)
     }
 }
+/// A read-only recovery lease. Only the serialized timer can issue one.
+/// It cannot stage, commit, or approve an edit.
+pub struct Recovery<'a>(pub(crate) Authority<'a>);
+
 /// Trusted, private-to-controller code. All methods run on the single writer
 /// thread. Use bounded operations, no background mutations and no recursive
 /// calls. The transport never waits on clients while a transition is owned.
@@ -180,6 +184,12 @@ pub trait Runtime: Send + 'static {
     fn periodic_observation(&self) -> bool {
         false
     }
+    /// Only recover a previously published path. Never process an edit
+    /// through a timer, including one whose outcome is uncertain.
+    fn recovery_pending(&self) -> bool {
+        false
+    }
+    fn maintain(&mut self, _: Recovery<'_>) {}
     fn observe(&mut self, _confirmed: &Document) -> Option<Observation> {
         None
     }
@@ -276,6 +286,25 @@ impl Controller {
     fn prune(&mut self, at: Duration) {
         self.edits.retain(|_, r| at < r.expires);
     }
+    fn tick(&mut self, deadline: Duration) {
+        if !self.runtime.recovery_pending() {
+            let _ = self.handle(Method::Status, None, b"{}", deadline);
+            return;
+        }
+        self.edits.clear();
+        let result = Authority::with_budget(&self.store, self.runtime.activation_budget())
+            .and_then(|authority| {
+                self.runtime.maintain(Recovery(authority));
+                authority.check()?;
+                self.since = now()?;
+                Ok(())
+            });
+        if result.is_err() {
+            self.uncertain = true;
+            self.history.record(Code::Uncertain);
+            self.runtime.quarantine()
+        }
+    }
     fn staged(&self, expected: [u8; 32]) -> Result<Document, Error> {
         self.store.check_selection().map_err(|_| Uncertain)?;
         let staged = self.store.load().map_err(|_| Uncertain)?;
@@ -305,7 +334,13 @@ impl Controller {
         if self.uncertain {
             return Err(Uncertain);
         }
+        if self.runtime.recovery_pending() && matches!(method, Method::Review | Method::Submit) {
+            return Err(Error::Unavailable);
+        }
         let result = self.execute(method, scope, payload, end);
+        if self.runtime.recovery_pending() {
+            self.edits.clear();
+        }
         match &result {
             Ok(Reply::Submitted { .. }) => self.history.record(Code::Applied),
             Ok(Reply::Status { runtime, .. }) => self.history.observe(*runtime),

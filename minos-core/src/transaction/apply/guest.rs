@@ -233,6 +233,12 @@ fn supervisor() -> Result<Supervisor> {
     Ok(verified(Supervisor::new(ENGINE.into(), ASSETS.into(), None))?.parent_bound())
 }
 impl Environment for Guest {
+    fn allow_recovery(&self) -> bool {
+        true
+    }
+    fn peer_disconnected(&self, mark: u32) -> bool {
+        self.lease.peer.is_some() && self.lease.check().is_ok() && peer::disconnected(mark)
+    }
     fn custody(&self, state: &State, selected: &Document) -> Result<()> {
         self.lease.check()?;
         require(peer::admitted(selected, self.lease.peer.is_some()))?;

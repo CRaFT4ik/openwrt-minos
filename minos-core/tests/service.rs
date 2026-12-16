@@ -1380,3 +1380,94 @@ fn unsupported_policy_is_rejected_before_any_store_or_runtime_transition() {
     let mut store = t.store();
     assert_eq!(store.stage(Document::default(), 0).unwrap(), 1);
 }
+
+struct Outage {
+    lost: bool,
+    restored: Arc<AtomicBool>,
+}
+impl Runtime for Outage {
+    fn ready(&mut self, _: &Document) -> bool {
+        !self.lost
+    }
+    fn observe(&mut self, d: &Document) -> Option<Observation> {
+        if !self.restored.load(Ordering::Acquire) {
+            self.lost = true;
+            return None;
+        }
+        Observation::now(d.revision, Some(Route::Blocked), None, None).ok()
+    }
+    fn recovery_pending(&self) -> bool {
+        self.lost
+    }
+    fn maintain(&mut self, _: Recovery<'_>) {
+        self.lost = false;
+        self.restored.store(true, Ordering::Release);
+    }
+    fn prepare(&mut self, _: Preparation<'_>) -> Prepared {
+        panic!("no replay")
+    }
+}
+#[test]
+fn idle_recovery_invalidates_previews_and_stop_cancels_wait() {
+    for recover in [false, true] {
+        let t = Temp::new();
+        let restored = Arc::new(AtomicBool::new(false));
+        let handle = t.start(Outage {
+            lost: false,
+            restored: restored.clone(),
+        });
+        let edit = t.review(A);
+        assert!(t.status().unwrap()["runtime"].is_null());
+        assert_eq!(
+            t.invoke(
+                Method::Review,
+                A,
+                B,
+                json!({"version":1,"base_revision":"0","patch":{"kill_switch":false}})
+            ),
+            Err(Error::Unavailable)
+        );
+        if recover {
+            let until = std::time::Instant::now() + Duration::from_secs(8);
+            while !restored.load(Ordering::Acquire) {
+                assert!(std::time::Instant::now() < until);
+                thread::sleep(Duration::from_millis(50));
+            }
+            assert_eq!(
+                t.invoke(Method::Submit, A, A, submit(&edit)),
+                Err(Error::ExpiredEdit)
+            );
+            assert_eq!(t.status().unwrap()["runtime"]["client_vpn"], "blocked");
+        }
+        drop(handle);
+        assert_eq!(recover, restored.load(Ordering::Acquire));
+        assert_eq!(t.store().load().unwrap().revision, 0);
+    }
+}
+
+#[test]
+fn missing_authority_cancels_recovery_without_client_status() {
+    let t = Temp::new();
+    let mut store = t.store();
+    let rev = store.stage(Document::default(), 0).unwrap();
+    store.confirm(rev).unwrap();
+    drop(store);
+    let restored = Arc::new(AtomicBool::new(false));
+    let _handle = t.start(Outage {
+        lost: true,
+        restored: restored.clone(),
+    });
+    fs::remove_file(t.0.join("data/state")).unwrap();
+    let until = std::time::Instant::now() + Duration::from_secs(8);
+    loop {
+        assert!(!restored.load(Ordering::Acquire));
+        if let Ok(reply) = call(&t.0, Method::Events, None, None, "{}") {
+            if serde_json::to_value(reply).unwrap()["events"][0]["code"] == "uncertain" {
+                break;
+            }
+        }
+        assert!(std::time::Instant::now() < until);
+        thread::sleep(Duration::from_millis(100));
+    }
+    assert_eq!(t.status(), Err(Error::Uncertain));
+}

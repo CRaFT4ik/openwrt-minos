@@ -2,6 +2,7 @@
 //! Optional independent guard handoff is confined to this writer. Generic
 //! fixtures retain their own external fencing contract. A status sample,
 //! activation timeout or prior process receipt never authorizes release.
+mod retry;
 use super::*;
 use crate::service::{
     source, ActivationBudget, Observation, Outcome as Decision, Prepared, Protection, Route,
@@ -36,6 +37,12 @@ pub(super) struct Plan {
 /// Keep the plan stable during a transition. A guard-only plan can only
 /// authorize the guarded/fallback dataplane, never assert engine success.
 pub(super) trait Environment: Safety + Send + 'static {
+    fn allow_recovery(&self) -> bool {
+        false
+    }
+    fn peer_disconnected(&self, _: u32) -> bool {
+        false
+    }
     /// Independently attest continuous custody of surviving claims and
     /// reserved namespaces through the interruption. Byte-identical objects
     /// installed by another owner, or a gap in exclusion, must fail closed.
@@ -70,6 +77,7 @@ pub(super) struct Adapter<S> {
     safety: S,
     active: Option<Ticket>,
     pending: Option<Pending>,
+    retry: retry::Retry,
 }
 impl<S: Environment> Adapter<S> {
     /// Open the Store first (discarding any pending trial) and the existing
@@ -133,6 +141,7 @@ impl<S: Environment> Adapter<S> {
             safety,
             active: None,
             pending: None,
+            retry: Default::default(),
         };
         verified(authority.check())?;
         let doc = verified(authority.store().load())?;
@@ -211,6 +220,19 @@ impl<S: Environment> Adapter<S> {
                 Protection::Off
             }),
         ))?;
+        self.inventory(doc, withdrawing)?;
+        require(self.machine.engine_pids(&self.safety)? == pids)?;
+        self.current(doc, ticket)?;
+        require(observation.timely())?;
+        Ok(observation)
+    }
+    fn inventory(
+        &mut self,
+        doc: &Document,
+        withdrawing: Option<&crate::rescue::Held>,
+    ) -> Result<()> {
+        let m = &mut self.machine;
+        let s = &self.safety;
         let live = m.live.as_mut().ok_or_else(invalid)?;
         let inv = live.inventory(&m.log, Incumbent)?;
         let (receipt, scope) = live.receipt.as_ref().ok_or_else(invalid)?;
@@ -223,10 +245,7 @@ impl<S: Environment> Adapter<S> {
         let prepared = verified(live.e.prepare(&live.admission, doc, intent, inv, true))?;
         let g = m.log.state().get(Incumbent)?;
         require(serde_json::to_vec(prepared.policy())? == serde_json::to_vec(&g.policy)?)?;
-        require(m.engine_pids(s)? == pids)?;
-        self.current(doc, ticket)?;
-        require(observation.timely())?;
-        Ok(observation)
+        Ok(())
     }
     fn stage(&mut self, phase: Preparation<'_>) -> Result<Prepared> {
         let old = self.active.take().ok_or_else(invalid)?;
@@ -354,10 +373,21 @@ impl<S: Environment> Runtime for Adapter<S> {
     fn supports(&self, confirmed: &Document, candidate: &Document) -> bool {
         self.safety.plan(candidate).is_ok() && self.safety.preflight(confirmed, candidate).is_ok()
     }
+    fn recovery_pending(&self) -> bool {
+        self.retry.waiting.is_some()
+    }
+    fn maintain(&mut self, lease: crate::service::Recovery<'_>) {
+        if self.restore(lease.0).is_err() {
+            self.quarantine()
+        }
+    }
     fn periodic_observation(&self) -> bool {
         self.active.is_some()
     }
     fn ready(&mut self, doc: &Document) -> bool {
+        if self.recovery_pending() {
+            return false;
+        }
         if self.active.is_some_and(|t| self.current(doc, t).is_ok()) {
             return true;
         }
@@ -369,7 +399,9 @@ impl<S: Environment> Runtime for Adapter<S> {
         match self.verify(doc, ticket) {
             Ok(obs) => Some(obs),
             Err(_) => {
-                self.quarantine();
+                if self.suspend(doc, ticket).is_err() {
+                    self.quarantine()
+                }
                 None
             }
         }
@@ -377,6 +409,7 @@ impl<S: Environment> Runtime for Adapter<S> {
     fn quarantine(&mut self) {
         self.active = None;
         self.pending = None;
+        self.retry.waiting = None;
         self.machine.stop_owned();
         // A latched controller will not poll again. Return the independent
         // writer to the watcher without removing any kernel protection.

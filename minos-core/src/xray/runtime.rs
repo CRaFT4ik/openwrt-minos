@@ -8,6 +8,7 @@
 //! missed heartbeat. Drop cannot provide crash recovery or reap a task
 //! stuck in uninterruptible kernel sleep. Never share SIGCHLD reaping.
 pub use super::probe::HealthState;
+pub(crate) use super::probe::Transient;
 use super::{probe::Plan, PrivateConfig};
 use crate::{
     model::Health,
@@ -130,16 +131,20 @@ impl Process {
         Ok(proc)
     }
     pub fn finish(&mut self, end: Instant) -> Result<Vec<u8>, Fault> {
+        let (code, out) = self.outcome(end)?;
+        if code != Some(0) {
+            return Err(Fault::Engine);
+        }
+        Ok(out)
+    }
+    pub(super) fn outcome(&mut self, end: Instant) -> Result<(Option<i32>, Vec<u8>), Fault> {
         loop {
             remaining(end)?;
             if let Some(status) = self.child.try_wait()? {
-                if !status.success() {
-                    return Err(Fault::Engine);
-                }
                 let mut out = vec![];
                 (&self.channel).take(4).read_to_end(&mut out)?;
                 remaining(end)?;
-                return Ok(out);
+                return Ok((status.code(), out));
             }
             pause(end)?;
         }
@@ -521,6 +526,12 @@ fn isolated_child_dies_with_launching_thread() {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PathLoss {
+    Exit,
+    Peer(Transient),
+}
+
 pub struct Supervisor {
     assets: PathBuf,
     files: Vec<(PathBuf, Option<Stamp>)>,
@@ -533,6 +544,7 @@ pub struct Supervisor {
     ca: Option<PathBuf>,
     ca_dir: Option<PathBuf>,
     running: Option<Running>,
+    parked: Option<Candidate>,
 }
 impl Supervisor {
     /// Trusted installation paths only. Pin the executable across replacement
@@ -574,6 +586,7 @@ impl Supervisor {
             ca,
             ca_dir: None,
             running: None,
+            parked: None,
         };
         supervisor.unchanged()?;
         Ok(supervisor)
@@ -850,7 +863,52 @@ impl Supervisor {
         self.live(synced())?;
         result
     }
+    // Do not infer death from a missing PID, a foreign listener or a
+    // helper error. Only our unreaped child handle can witness its exit.
+    pub(crate) fn loss(&mut self, synced: bool) -> Result<Option<PathLoss>, Fault> {
+        self.clock(synced)?;
+        self.unchanged()?;
+        if self.parked.is_some() && self.running.is_none() {
+            return Ok(None);
+        }
+        let r = self.running.as_mut().ok_or(Fault::Engine)?;
+        if r.process.child.try_wait()?.is_some() {
+            return Ok(Some(PathLoss::Exit));
+        }
+        let active = self.live(synced)?;
+        let mut cause = None;
+        for probe in active.candidate.plan.probes.values() {
+            if let Some(reason) = probe.transient {
+                cause = Some(PathLoss::Peer(reason));
+            } else if probe.state(Instant::now()) != HealthState::Healthy {
+                return Err(Fault::Payload);
+            }
+        }
+        Ok(cause)
+    }
+    pub(crate) fn park(&mut self) -> Result<(), Fault> {
+        self.unchanged()?;
+        if let Some(mut r) = self.running.take() {
+            r.worker.take();
+            r.process.terminate()?;
+            self.parked = Some(r.candidate);
+        }
+        self.parked.as_ref().map(|_| ()).ok_or(Fault::Engine)
+    }
+    /// Reuse only the exact, previously validated configuration and pinned
+    /// binary. Recheck all credentials, sockets and application probes.
+    pub(crate) fn resume(&mut self, mut synced: impl FnMut() -> bool) -> Result<(), Fault> {
+        if self.running.is_some() {
+            return Err(Fault::Engine);
+        }
+        self.clock(synced())?;
+        let candidate = self.parked.take().ok_or(Fault::Config)?;
+        let end = Instant::now() + LIMIT;
+        self.start(candidate, end)?;
+        self.validate(end, &mut synced)
+    }
     pub fn stop(&mut self) -> Result<(), Fault> {
+        self.parked = None;
         if let Some(r) = &mut self.running {
             r.worker.take();
             r.process.terminate()?

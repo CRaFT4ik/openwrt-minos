@@ -19,7 +19,24 @@ pub enum HealthState {
     Unknown,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Transient {
+    Reply,
+    Disconnect,
+}
+
+fn retryable(code: Option<i32>, output: &[u8]) -> Option<Transient> {
+    match (code, output) {
+        (Some(0), b"404" | b"503") => Some(Transient::Reply),
+        // Never sufficient on its own. A separate direct check must prove
+        // transport loss. Certificate and local helper failures are terminal.
+        (Some(28 | 35 | 52 | 55 | 56), b"000") => Some(Transient::Disconnect),
+        _ => None,
+    }
+}
+
 pub(super) struct Probe {
+    pub(super) transient: Option<Transient>,
     pub(super) port: u16,
     timeout: Duration,
     interval: Duration,
@@ -40,6 +57,7 @@ impl Probe {
     }
     pub fn reset(&mut self) {
         self.last = None;
+        self.transient = None;
         self.failures = 0;
         self.outcome = HealthState::Unknown;
     }
@@ -85,6 +103,7 @@ impl Probe {
             ca,
             ca_dir,
             end,
+            &mut self.transient,
         );
         self.record(result);
         result
@@ -111,7 +130,9 @@ fn payload(
     ca: Option<&Path>,
     ca_dir: Option<&Path>,
     end: Instant,
+    cause: &mut Option<Transient>,
 ) -> Result<(), Fault> {
+    *cause = None;
     cmd.env_clear();
     cmd.args([
         "-q",
@@ -138,12 +159,23 @@ fn payload(
     }
     if let Some(dir) = ca_dir {
         cmd.arg("--capath").arg(dir);
+        // Keep a bounded, machine-readable exit before the hard supervisor deadline.
+        let seconds = end
+            .saturating_duration_since(Instant::now())
+            .as_secs()
+            .max(1);
+        cmd.arg("--max-time").arg(seconds.to_string());
     }
     let input = format!("url = \"{url}\"\n");
     // A nonzero exit may be local. Only a completed authenticated HTTP
     // exchange can provide negative evidence for native eligibility.
     let mut proc = Process::launch(cmd, input.as_bytes(), end, true).map_err(|_| Fault::Helper)?;
-    match proc.finish(end).map_err(|_| Fault::Helper)?.as_slice() {
+    let (code, output) = proc.outcome(end).map_err(|_| Fault::Helper)?;
+    *cause = retryable(code, &output);
+    if code != Some(0) {
+        return Err(Fault::Helper);
+    }
+    match output.as_slice() {
         b"204" => Ok(()),
         [b'2'..=b'5', b'0'..=b'9', b'0'..=b'9'] => Err(Fault::Payload),
         _ => Err(Fault::Helper),
@@ -201,6 +233,7 @@ impl Plan {
                     last: None,
                     failures: 0,
                     outcome: HealthState::Unknown,
+                    transient: None,
                 },
             );
         }
@@ -270,6 +303,7 @@ mod tests {
             last: None,
             failures: 0,
             outcome: HealthState::Unknown,
+            transient: None,
         };
         let check = |p: &mut Probe| p.renew("", Path::new(""), Path::new(""));
         assert_eq!(check(&mut p), Err(Fault::Payload));
@@ -287,6 +321,19 @@ mod tests {
         assert_eq!(p.state(Instant::now()), HealthState::Failed);
     }
     #[test]
+    fn only_a_confirmed_outage_may_be_retried() {
+        assert_eq!(retryable(Some(0), b"404"), Some(Transient::Reply));
+        assert_eq!(retryable(Some(0), b"503"), Some(Transient::Reply));
+        assert_eq!(retryable(Some(35), b"000"), Some(Transient::Disconnect));
+        for code in [2, 3, 7, 23, 26, 27, 51, 58, 60, 77, 90] {
+            assert_eq!(retryable(Some(code), b"000"), None);
+        }
+        for status in [b"204", b"302", b"401", b"403", b"000"] {
+            assert_eq!(retryable(Some(0), status), None);
+        }
+        assert_eq!(retryable(None, b""), None);
+    }
+    #[test]
     fn spawn_error_is_unknown_even_after_failure() {
         let interval = Duration::from_secs(5);
         let mut p = Probe {
@@ -296,6 +343,7 @@ mod tests {
             last: None,
             failures: 0,
             outcome: HealthState::Unknown,
+            transient: None,
         };
         p.record(Err(Fault::Payload));
         let t = p.last.unwrap();
@@ -308,6 +356,7 @@ mod tests {
             None,
             None,
             t + interval,
+            &mut None,
         );
         assert_eq!(result, Err(Fault::Helper));
         p.record(result);

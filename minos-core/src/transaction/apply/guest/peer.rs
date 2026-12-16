@@ -125,6 +125,22 @@ const GRANT: &str = "/etc/minos-isolated-peer";
 const CA: &str = "/etc/minos-ca.pem";
 const EMPTY: &str = "/etc/minos-peer-empty";
 const CURL: &str = "/usr/bin/curl";
+const SERVER: std::net::SocketAddrV4 =
+    std::net::SocketAddrV4::new(Ipv4Addr::new(198, 51, 100, 2), 8443);
+// Distinguish a stopped lab endpoint from an ambiguous local TLS failure.
+// No protocol bytes, credentials, DNS queries or alternate destinations.
+pub(super) fn disconnected(mark: u32) -> bool {
+    use socket2::{Domain, Socket, Type};
+    let Ok(s) = Socket::new(Domain::IPV4, Type::STREAM, None) else {
+        return false;
+    };
+    if mark == 0 || s.set_mark(mark).is_err() {
+        return false;
+    }
+    use std::io::ErrorKind::{ConnectionRefused, TimedOut};
+    let result = s.connect_timeout(&SERVER.into(), std::time::Duration::from_secs(1));
+    matches!(result, Err(e) if matches!(e.kind(), ConnectionRefused | TimedOut))
+}
 const HEALTH: Ipv4Addr = Ipv4Addr::new(209, 0, 0, 4);
 
 // A separate image grant permits fixed qualification traffic, including
@@ -194,8 +210,8 @@ pub(super) fn admitted(d: &Document, authorized: bool) -> bool {
         || !d.kill_switch
         || d.validate().is_err()
         || node.subscription.is_some()
-        || v.host.0 != "198.51.100.2"
-        || v.port != 8443
+        || v.host.0 != SERVER.ip().to_string()
+        || v.port != SERVER.port()
         || v.sni.0 != "lab.invalid"
         || v.fingerprint != Fingerprint::Chrome
         || v.fingerprint_override.is_some()
