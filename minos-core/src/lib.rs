@@ -1,3 +1,4 @@
+pub mod api;
 pub mod import;
 pub mod model;
 #[cfg(target_os = "linux")]

@@ -1,0 +1,8 @@
+[package]
+name = "minos-cli"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+minos-core = { path = "../minos-core" }
+serde_json = "1"

@@ -1,3 +1,3 @@
 [workspace]
-members = ["minos-core"]
+members = ["minos-core", "minos-cli"]
 resolver = "2"

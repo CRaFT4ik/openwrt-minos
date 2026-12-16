@@ -45,6 +45,9 @@ impl std::fmt::Debug for Preview {
     }
 }
 impl Preview {
+    pub(crate) fn take_public(&mut self) -> Option<PublicDocument> {
+        self.candidate.take().map(|d| d.public())
+    }
     /// Only for the private transaction path. Review differences before applying.
     pub fn into_candidate(self) -> Option<Document> {
         self.candidate
