@@ -79,3 +79,52 @@ pub struct Controls {
     pub disable_ipv6: bool,
 }
 pub mod policy;
+
+use crate::{dispatch, model::Document, transit};
+
+impl Evidence {
+    /// Production compiler entry. Hold writer exclusion and independently
+    /// attest every assignment and external fact for this exact observation.
+    /// A pin blocks different-index replacements and renames immediately.
+    /// Same-name, same-index reuse and address or membership changes still
+    /// require external hotplug fences, including during controller downtime.
+    pub fn prepare<'a>(
+        &mut self,
+        document: &'a Document,
+        intent: policy::Intent,
+        inventory: transit::Inventory,
+        dns_ready: bool,
+    ) -> Result<dispatch::Prepared<'a>> {
+        self.reobserve()?;
+        let approved = policy::resolve(self.inventory(), document, intent)?;
+        let mut indices = BTreeMap::new();
+        for (&index, link) in &self.inventory().links {
+            if index == 0
+                || link.name.bytes().all(|b| b.is_ascii_digit())
+                || indices.insert(link.name.clone(), index).is_some()
+            {
+                return Err(Error::Conflict);
+            }
+        }
+        let bindings = transit::Bindings::live(self.epoch.clone(), indices);
+        let prepared = dispatch::Prepared::compile(
+            document,
+            approved.policy,
+            inventory,
+            approved.l2,
+            dns_ready,
+            bindings,
+        )
+        .map_err(|_| Error::Conflict)?;
+        self.check()?;
+        Ok(prepared)
+    }
+
+    pub(crate) fn authorize(&mut self, epoch: &std::sync::Arc<()>) -> Result<()> {
+        if !std::sync::Arc::ptr_eq(epoch, &self.epoch) {
+            return Err(Error::Changed);
+        }
+        self.reobserve()?;
+        self.check()
+    }
+}

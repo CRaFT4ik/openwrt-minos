@@ -28,6 +28,7 @@ pub struct Prepared<'a> {
     ordered: Ordered,
     capture: Option<Capture>,
     guarded: Plan,
+    bindings: transit::Bindings,
 }
 
 /// Explicit allocations and approvals from the controller. The loopback
@@ -57,14 +58,25 @@ pub struct Bound {
 }
 
 impl<'a> Prepared<'a> {
+    /// Offline plans only. Production starts at topology::Evidence::prepare.
     /// Supply links and marks only. The document decides Kill Switch and both
     /// VPN switches. A failed resolver blocks forced DNS even without Xray.
     pub fn new(
+        doc: &'a Document,
+        policy: Policy,
+        inventory: Inventory,
+        l2: Vec<String>,
+        dns_ready: bool,
+    ) -> Result<Self, Error> {
+        Self::compile(doc, policy, inventory, l2, dns_ready, Default::default())
+    }
+    pub(crate) fn compile(
         doc: &'a Document,
         mut policy: Policy,
         inventory: Inventory,
         l2: Vec<String>,
         dns_ready: bool,
+        bindings: transit::Bindings,
     ) -> Result<Self, Error> {
         doc.validate().map_err(|_| Error::Document)?;
         if policy.transparent_port.is_some() || policy.router_vpn {
@@ -105,7 +117,8 @@ impl<'a> Prepared<'a> {
             rules: doc.acls.clone(),
             l2,
         };
-        let guarded = transit::compile_with_acl(&policy, &inventory, capture.as_ref(), &ordered)
+        let guarded = bindings
+            .compile_inner(&policy, &inventory, capture.as_ref(), Some(&ordered), None)
             .map_err(|_| Error::Transit)?;
         Ok(Self {
             doc,
@@ -114,6 +127,7 @@ impl<'a> Prepared<'a> {
             ordered,
             capture,
             guarded,
+            bindings,
         })
     }
     /// Cold guard only. No private sockets may exist or start under this plan.
@@ -145,16 +159,18 @@ impl<'a> Prepared<'a> {
         }
         let doc = self.doc;
         self.policy.router_vpn = doc.router_vpn;
-        let plan = transit::compile_with_dispatch(
-            &self.policy,
-            &self.inventory,
-            self.capture.as_ref(),
-            &self.ordered,
-            doc.client_vpn,
-            &s.transparent,
-            s.loopback_isolated,
-        )
-        .map_err(|_| Error::Transit)?;
+        let plan = self
+            .bindings
+            .compile_with_dispatch(
+                &self.policy,
+                &self.inventory,
+                self.capture.as_ref(),
+                &self.ordered,
+                doc.client_vpn,
+                &s.transparent,
+                s.loopback_isolated,
+            )
+            .map_err(|_| Error::Transit)?;
         // Both engine compilers validate the base policy. Only the exact
         // typed dispatch above may enable router diversion.
         self.policy.router_vpn = false;
@@ -239,18 +255,20 @@ impl<'a> Prepared<'a> {
         for port in &ports {
             reserved.remove(port);
         }
-        let preparation = transit::compile_reserved(
-            &self.policy,
-            &self.inventory,
-            self.capture.as_ref(),
-            &self.ordered,
-            &transit::Reservation {
-                previous: previous.to_vec(),
-                candidate: ports.clone(),
-                services: reserved.into_iter().collect(),
-            },
-        )
-        .map_err(|_| Error::Listener)?;
+        let preparation = self
+            .bindings
+            .compile_reserved(
+                &self.policy,
+                &self.inventory,
+                self.capture.as_ref(),
+                &self.ordered,
+                &transit::Reservation {
+                    previous: previous.to_vec(),
+                    candidate: ports.clone(),
+                    services: reserved.into_iter().collect(),
+                },
+            )
+            .map_err(|_| Error::Listener)?;
         Ok(Bound {
             preparation,
             ports,

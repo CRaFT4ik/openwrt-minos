@@ -104,9 +104,17 @@ impl Ordered {
         Ok(l2)
     }
 
-    pub(super) fn normalize<'a>(&'a self, p: &Policy) -> Result<Vec<Match<'a>>, Error> {
+    pub(super) fn normalize<'a>(
+        &'a self,
+        p: &Policy,
+        pins: &super::Bindings,
+    ) -> Result<Vec<Match<'a>>, Error> {
         let l2 = self.verify_links(p)?;
-        let mut resolved = Resolved::default();
+        let mut resolved = Resolved {
+            pins,
+            rules: vec![],
+            bytes: 0,
+        };
         for rule in self.rules.iter().filter(|a| a.enabled) {
             let s = &rule.selector;
             if s.sources.len() > 1024
@@ -130,13 +138,13 @@ impl Ordered {
     }
 }
 
-#[derive(Default)]
-struct Resolved<'a> {
+struct Resolved<'a, 'p> {
+    pins: &'p super::Bindings,
     rules: Vec<Match<'a>>,
     bytes: usize,
 }
 
-impl<'a> Resolved<'a> {
+impl<'a> Resolved<'a, '_> {
     fn add(
         &mut self,
         rule: &'a Acl,
@@ -178,7 +186,7 @@ impl<'a> Resolved<'a> {
             let net =
                 ip.unwrap_or(IpNet::new(link.network, link.prefix).map_err(|_| Error::Network)?);
             let family = if net.addr().is_ipv4() { "ip" } else { "ip6" };
-            let mut predicate = format!("iifname \"{}\" {family} saddr {net}", link.dev);
+            let mut predicate = format!("{} {family} saddr {net}", self.pins.input(&link.dev));
             if let Some(addr) = mac {
                 write!(predicate, " ether saddr {addr}").unwrap();
             }
@@ -217,7 +225,7 @@ pub(super) fn classify(batch: &mut String, p: &Policy, rules: &[Match]) {
 }
 
 #[derive(Default)]
-pub(super) struct Dispatch<'a> {
+pub(crate) struct Dispatch<'a> {
     pub private: BTreeSet<u16>,
     pub client: Option<u16>,
     pub router: Option<u16>,

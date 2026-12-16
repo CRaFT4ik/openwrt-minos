@@ -1,9 +1,11 @@
 use super::{decode, Error, Result};
+use crate::topology::Evidence;
 use crate::transit::{Nft, Plan, Policy};
 use serde::Serialize;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 use Error::Invalid;
 
 #[derive(Clone, Copy)]
@@ -26,14 +28,40 @@ pub trait Controller {
 #[derive(Debug)]
 pub(crate) struct Seal {
     batch: [u8; 32],
+    previous_guard: Option<bool>,
+    routing: Option<[u8; 32]>,
+    epoch: Option<Arc<()>>,
     clear_mask: u32,
     guard: Vec<Value>,
 }
+fn routing_digest(rpdb: &[Vec<String>], undo: &[Vec<String>]) -> [u8; 32] {
+    let mut hash = Sha256::new();
+    serde_json::to_writer(&mut hash, &(rpdb, undo)).expect("infallible fingerprint");
+    hash.finalize().into()
+}
 impl Seal {
-    pub(crate) fn new(p: &Policy, batch: &str) -> Self {
+    pub(crate) fn new(
+        p: &Policy,
+        batch: &str,
+        pins: &crate::transit::Bindings,
+        previous: &Nft,
+        rpdb: &[Vec<String>],
+        undo: &[Vec<String>],
+    ) -> Self {
         let mut guard = Vec::new();
         if p.kill_switch {
-            guard.push(json!([{"match":{"op":"!=","left":{"&":[{"meta":{"key":"mark"}},p.trusted]},"right":0}},{"accept":null}]));
+            let trusted = json!({"match":{"op":"!=","left":{"&":[{"meta":{"key":"mark"}},p.trusted]},"right":0}});
+            if pins.epoch.is_some() {
+                for name in pins.trusted_outputs(p) {
+                    guard.push(json!([
+                        {"match":{"op":"==","left":{"meta":{"key":"oifname"}},"right":name}},
+                        {"match":{"op":"==","left":{"meta":{"key":"oif"}},"right":name}},
+                        trusted,{"accept":null}
+                    ]));
+                }
+            } else {
+                guard.push(json!([trusted,{"accept":null}]));
+            }
             for l in &p.internal {
                 let protocol = if l.network.is_ipv4() { "ip" } else { "ip6" };
                 let dest = if matches!((protocol, l.prefix), ("ip", 32) | ("ip6", 128)) {
@@ -41,14 +69,28 @@ impl Seal {
                 } else {
                     json!({"prefix":{"addr":l.network,"len":l.prefix}})
                 };
-                guard.push(json!([
+                let mut rule = json!([
                     {"match":{"op":"==","left":{"meta":{"key":"oifname"}},"right":l.dev}},
                     {"match":{"op":"==","left":{"payload":{"protocol":protocol,"field":"daddr"}},"right":dest}},
                     {"accept":null}
-                ]));
+                ]);
+                if pins.epoch.is_some() {
+                    rule.as_array_mut().unwrap().insert(
+                        1,
+                        json!({"match":{"op":"==","left":{"meta":{"key":"oif"}},"right":l.dev}}),
+                    );
+                }
+                guard.push(rule);
             }
         }
         Self {
+            routing: pins.epoch.as_ref().map(|_| routing_digest(rpdb, undo)),
+            previous_guard: match previous {
+                Nft::OwnedGuarded => Some(true),
+                Nft::Owned => Some(false),
+                _ => None,
+            },
+            epoch: pins.epoch.clone(),
             clear_mask: p.clear_owned(u32::MAX),
             batch: Sha256::digest(batch).into(),
             guard,
@@ -58,7 +100,7 @@ impl Seal {
 
 /// A fingerprint, not a MAC. Save only in controller-private storage.
 /// Never reuse a generation ID or trust a receipt across namespace teardown.
-pub struct Receipt([u8; 32]);
+pub struct Receipt([u8; 32], Option<Arc<()>>);
 /// Trusted controller holding the exclusive lock in the pinned namespace.
 /// Check the independent forwarding barrier for both families. Maintain
 /// it continuously through retirement and subsequent reconciliation.
@@ -67,18 +109,23 @@ pub trait RetirementController: Controller {
 }
 
 impl Receipt {
-    /// Like install, with a second private fingerprint for retirement only.
+    /// Offline controller fixtures only. Like install, with a second private fingerprint for retirement only.
     /// Hold the controller lock across the entire installation and storage.
     pub fn install_with_retirement(
         plan: &Plan,
         scope: Scope,
         controller: &mut impl Controller,
     ) -> Result<(Self, [u8; 32])> {
-        let receipt = Self::commit(plan, scope, controller)?;
-        let before = super::wire::read(scope, &receipt.0)?;
+        require(plan.seal.epoch.is_none())?;
+        let receipt = Self::commit(plan, scope, controller, || Ok(()))?;
+        receipt.capture(scope, controller)
+    }
+    fn capture(self, scope: Scope, controller: &mut impl Controller) -> Result<(Self, [u8; 32])> {
+        let receipt = self;
+        let before = super::wire::read(scope, &receipt.bytes())?;
         let list = controller.readback()?;
         Self::reopen(&receipt.0, scope, &list)?;
-        let after = super::wire::read(scope, &receipt.0)?;
+        let after = super::wire::read(scope, &receipt.bytes())?;
         if before != after {
             return Err(Error::Changed);
         }
@@ -116,16 +163,95 @@ impl Receipt {
         controller.verify_independent_barrier()
     }
 
+    /// Offline controller fixtures only. Production requires install_pinned.
     pub fn install(plan: &Plan, scope: Scope, controller: &mut impl Controller) -> Result<Self> {
-        let receipt = Self::commit(plan, scope, controller)?;
+        require(plan.seal.epoch.is_none())?;
+        let receipt = Self::commit(plan, scope, controller, || Ok(()))?;
         Self::reopen(&receipt.0, scope, &controller.readback()?)?;
         Ok(receipt)
     }
-    fn commit(plan: &Plan, scope: Scope, controller: &mut impl Controller) -> Result<Self> {
+    /// Before changing routing under the RPDB journal gates, verify the
+    /// exact commands, old guard, current lifetime and nft dry run.
+    pub fn check_pinned(
+        plan: &Plan,
+        scope: Scope,
+        controller: &mut impl Controller,
+        evidence: &mut Evidence,
+        previous: Option<(&Receipt, Scope)>,
+    ) -> Result<()> {
+        Self::previous(plan, scope, controller, evidence, previous)?;
+        let (tagged, _) = Self::transaction(plan, scope)?;
+        controller.check(&tagged)?;
+        evidence
+            .authorize(plan.seal.epoch.as_ref().ok_or(Invalid)?)
+            .map_err(|_| Error::Changed)
+    }
+    fn previous(
+        plan: &Plan,
+        scope: Scope,
+        controller: &mut impl Controller,
+        evidence: &mut Evidence,
+        previous: Option<(&Receipt, Scope)>,
+    ) -> Result<()> {
+        let epoch = plan.seal.epoch.as_ref().ok_or(Invalid)?;
+        require(plan.seal.previous_guard.is_some() == previous.is_some())?;
+        evidence.authorize(epoch).map_err(|_| Error::Changed)?;
+        if let Some((old, old_scope)) = previous {
+            require(old_scope.generation != scope.generation && old_scope.boot == scope.boot)?;
+            let state = old.reopen_pinned(old_scope, &controller.readback()?, evidence)?;
+            require(plan.seal.previous_guard == Some(matches!(state, Nft::OwnedGuarded)))?;
+        }
+        Ok(())
+    }
+    /// Production only. Supply the previous receipt for replacement, or
+    /// establish absence under lock. Also verify both foreign inventories,
+    /// RPDB barriers and attestations independently under that lock.
+    pub fn install_pinned(
+        plan: &Plan,
+        scope: Scope,
+        controller: &mut impl Controller,
+        evidence: &mut Evidence,
+        previous: Option<(&Receipt, Scope)>,
+    ) -> Result<(Self, [u8; 32])> {
+        Self::previous(plan, scope, controller, evidence, previous)?;
+        let epoch = plan.seal.epoch.as_ref().ok_or(Invalid)?;
+        let receipt = Self::commit(plan, scope, controller, || {
+            evidence.authorize(epoch).map_err(|_| Error::Changed)
+        })?;
+        let installed = receipt.capture(scope, controller)?;
+        evidence.authorize(epoch).map_err(|_| Error::Changed)?;
+        Ok(installed)
+    }
+    /// Require the original live subscription even when JSON looks identical.
+    pub fn reopen_pinned(&self, scope: Scope, list: &[u8], evidence: &mut Evidence) -> Result<Nft> {
+        let state = Self::reopen(&self.0, scope, list)?;
+        evidence
+            .authorize(self.1.as_ref().ok_or(Invalid)?)
+            .map_err(|_| Error::Changed)?;
+        Ok(state)
+    }
+    /// Fresh foreign inventory with the in-memory active fingerprint.
+    pub fn observe_pinned(
+        &self,
+        scope: Scope,
+        policy: &Policy,
+        evidence: &mut Evidence,
+    ) -> Result<Nft> {
+        let state = super::observe(policy, Some((&self.0, scope)))?;
+        evidence
+            .authorize(self.1.as_ref().ok_or(Invalid)?)
+            .map_err(|_| Error::Changed)?;
+        Ok(state)
+    }
+    fn transaction(plan: &Plan, scope: Scope) -> Result<(String, String)> {
         let b = &plan.nft_batch;
         if scope.boot == [0; 16]
             || scope.generation == 0
             || b.len() > 1024 * 1024
+            || plan
+                .seal
+                .routing
+                .is_some_and(|expected| expected != routing_digest(&plan.rpdb, &plan.undo))
             || plan.seal.batch != <[u8; 32]>::from(Sha256::digest(b))
         {
             return Err(Invalid);
@@ -145,14 +271,33 @@ impl Receipt {
             1,
         );
         require(tagged != *b && tagged.len() <= 1024 * 1024)?;
+        Ok((tagged, marker))
+    }
+    fn commit(
+        plan: &Plan,
+        scope: Scope,
+        controller: &mut impl Controller,
+        authorize: impl FnOnce() -> Result<()>,
+    ) -> Result<Self> {
+        let (tagged, marker) = Self::transaction(plan, scope)?;
         controller.check(&tagged)?;
+        authorize()?;
         let echo = Snapshot::parse(&controller.commit(&tagged)?, true)?;
         require(echo.comment == marker)?;
         echo.check(plan)?;
-        let receipt = Self(echo.digest(scope));
+        let receipt = Self(echo.digest(scope), plan.seal.epoch.clone());
         Ok(receipt)
     }
+    /// For pinned installations export only the retirement identity.
+    /// The active fingerprint must never authorize a restarted controller.
     pub fn bytes(&self) -> [u8; 32] {
+        if self.1.is_some() {
+            return Sha256::new()
+                .chain_update(b"minos/retirement/v1")
+                .chain_update(self.0)
+                .finalize()
+                .into();
+        }
         self.0
     }
 
@@ -335,7 +480,18 @@ impl Snapshot {
             let chain = words.nth(2).ok_or(Invalid)?;
             match kind {
                 "chain" => require(counts.insert(chain, 0usize).is_none())?,
-                "rule" => *counts.get_mut(chain).ok_or(Invalid)? += 1,
+                "rule" => {
+                    let count = counts.get_mut(chain).ok_or(Invalid)?;
+                    if plan.seal.epoch.is_some() {
+                        let rule = self
+                            .chains
+                            .get(chain)
+                            .and_then(|c| c.rules.get(*count))
+                            .ok_or(Invalid)?;
+                        check_interfaces(words.collect(), &rule["expr"])?;
+                    }
+                    *count += 1;
+                }
                 _ => return Err(Invalid),
             }
         }
@@ -379,6 +535,37 @@ impl Snapshot {
         }
         Ok(())
     }
+}
+
+// Compare every interface comparison in order against the sealed compiler
+// line. For index operands nft must echo the resolved primary name. Numeric
+// fallbacks and alternative names never establish active authority.
+fn check_interfaces(words: Vec<&str>, expr: &Value) -> Result<()> {
+    let mut expected = Vec::new();
+    for (i, &key) in words.iter().enumerate() {
+        if !matches!(key, "iif" | "oif" | "iifname" | "oifname") {
+            continue;
+        }
+        let left = if i >= 2 && words[i - 2..i] == ["fib", "daddr"] {
+            json!({"fib":{"result":key,"flags":["daddr"]}})
+        } else {
+            json!({"meta":{"key":key}})
+        };
+        let neg = words.get(i + 1) == Some(&"!=");
+        let right = words
+            .get(i + 1 + usize::from(neg))
+            .ok_or(Invalid)?
+            .trim_matches('"');
+        let op = if neg { "!=" } else { "==" };
+        expected.push(json!({"match":{"left":left,"right":right,"op":op}}));
+    }
+    let actual = expr.as_array().ok_or(Invalid)?.iter().filter(|v| {
+        let l = &v["match"]["left"];
+        [&l["meta"]["key"], &l["fib"]["result"]]
+            .iter()
+            .any(|k| matches!(k.as_str(), Some("iif" | "oif" | "iifname" | "oifname")))
+    });
+    require(actual.eq(&expected))
 }
 
 fn statement(v: &Value) -> bool {
@@ -433,5 +620,39 @@ fn operand(v: &Value) -> bool {
             !a.is_empty() && (k == "set" || a.len() == 2) && a.iter().all(operand)
         }),
         _ => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::transit::{acl::Ordered, Bindings, Inventory};
+
+    #[test]
+    fn modified_routing_commands_cannot_pass_preflight() {
+        let bindings = Bindings::live(Arc::new(()), BTreeMap::from([("lo".to_owned(), 1)]));
+        let ordered = Ordered {
+            rules: vec![],
+            l2: vec![],
+        };
+        let mut plan = bindings
+            .compile_inner(
+                &Policy::default(),
+                &Inventory::default(),
+                None,
+                Some(&ordered),
+                None,
+            )
+            .unwrap();
+        let scope = Scope {
+            boot: [1; 16],
+            generation: 1,
+        };
+        Receipt::transaction(&plan, scope).unwrap();
+        let undo = plan.undo.pop().unwrap();
+        assert!(Receipt::transaction(&plan, scope).is_err());
+        plan.undo.push(undo);
+        plan.rpdb.reverse();
+        assert!(Receipt::transaction(&plan, scope).is_err());
     }
 }

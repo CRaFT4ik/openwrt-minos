@@ -113,6 +113,7 @@ impl Watch {
             return Err(Limit);
         }
         Ok(Evidence {
+            epoch: Default::default(),
             inventory,
             expires,
             watch: Some(self),
@@ -147,6 +148,7 @@ fn quiet(n: i32, events: i16) -> Result<()> {
 
 /// Live baseline. Every error permanently invalidates it.
 pub struct Evidence {
+    pub(super) epoch: std::sync::Arc<()>,
     inventory: Inventory,
     expires: Duration,
     watch: Option<Watch>,
@@ -180,13 +182,14 @@ impl Evidence {
     pub fn reobserve(&mut self) -> Result<()> {
         self.check()?;
         let watch = self.watch.take().ok_or(Changed)?;
-        let next = watch.acquire()?;
+        let mut next = watch.acquire()?;
         if self.inventory != next.inventory {
             return Err(Changed);
         }
         if boottime()? >= self.expires {
             return Err(Limit);
         }
+        next.epoch = self.epoch.clone();
         *self = next;
         Ok(())
     }

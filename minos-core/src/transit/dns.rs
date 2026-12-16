@@ -51,21 +51,34 @@ impl Capture {
         Ok(())
     }
 
-    pub(super) fn render(&self, s: &mut String, p: &Policy) {
+    pub(super) fn render(&self, s: &mut String, p: &Policy, pins: &super::Bindings) {
         if self.mode == Mode::Disabled && !self.block_853 {
             return;
         }
-        let names = self.ingress.join("\", \"");
+        if self.block_853 || self.mode == Mode::Forced {
+            writeln!(s, "add chain inet minos dns_check {{ type filter hook prerouting priority -90; policy accept; }}").unwrap();
+        }
+        if self.mode == Mode::Forced {
+            writeln!(s, "add chain inet minos dns_nat {{ type nat hook prerouting priority -110; policy accept; }}").unwrap();
+        }
+        if pins.pinned() {
+            for name in &self.ingress {
+                self.render_scope(s, p, &pins.input(name));
+            }
+        } else {
+            let names = self.ingress.join("\", \"");
+            self.render_scope(s, p, &format!("iifname {{ \"{names}\" }}"));
+        }
+    }
+
+    fn render_scope(&self, s: &mut String, p: &Policy, input: &str) {
         let scope = format!(
-            "iifname {{ \"{names}\" }} meta mark & {:#x} == 0 meta l4proto {{ tcp, udp }}",
+            "{input} meta mark & {:#x} == 0 meta l4proto {{ tcp, udp }}",
             p.trusted
         );
         let pre = format!("add rule inet minos pre {scope}");
         // NAT only evaluates the first packet. Verify the actual destination
         // after native DNAT even for established sessions with a stale binding.
-        if self.block_853 || self.mode == Mode::Forced {
-            writeln!(s, "add chain inet minos dns_check {{ type filter hook prerouting priority -90; policy accept; }}").unwrap();
-        }
         let post = format!("add rule inet minos dns_check {scope}");
         // No conntrack tuple exists for these packets. Test the wire port.
         let invalid = format!("{pre} ct state {{ invalid, untracked }} th dport");
@@ -89,7 +102,6 @@ impl Capture {
         // Never divert DNS to TPROXY, even when the resolver is down.
         writeln!(s, "{pre} {request} return").unwrap();
         // Preserve the address evaluated by INPUT for already local queries.
-        writeln!(s, "add chain inet minos dns_nat {{ type nat hook prerouting priority -110; policy accept; }}").unwrap();
         writeln!(
             s,
             "add rule inet minos dns_nat {scope} {request} fib daddr type != local redirect to :53"

@@ -73,14 +73,14 @@ pub struct Intent {
 pub struct Approved<'a> {
     snapshot: &'a Inventory,
     document: &'a Document,
-    policy: transit::Policy,
-    l2: Vec<String>,
+    pub(super) policy: transit::Policy,
+    pub(super) l2: Vec<String>,
 }
 impl<'a> Approved<'a> {
     pub fn policy(&self) -> &transit::Policy {
         &self.policy
     }
-    /// Reobserve under the same lock immediately before preparation.
+    /// Offline comparison only. Live authorization requires Evidence::prepare.
     pub fn prepare(
         self,
         current: &Inventory,

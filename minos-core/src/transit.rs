@@ -286,7 +286,7 @@ pub struct Plan {
 }
 
 pub fn compile(p: &Policy, observed: &Inventory) -> Result<Plan, Error> {
-    compile_inner(p, observed, None, None, None)
+    Bindings::default().compile_inner(p, observed, None, None, None)
 }
 
 pub fn compile_with_capture(
@@ -294,7 +294,7 @@ pub fn compile_with_capture(
     observed: &Inventory,
     capture: &dns::Capture,
 ) -> Result<Plan, Error> {
-    compile_inner(p, observed, Some(capture), None, None)
+    Bindings::default().compile_inner(p, observed, Some(capture), None, None)
 }
 
 /// Guard preparation or a single default listener with bypass-only ACLs.
@@ -305,7 +305,7 @@ pub fn compile_with_acl(
     capture: Option<&dns::Capture>,
     ordered: &acl::Ordered,
 ) -> Result<Plan, Error> {
-    compile_inner(p, observed, capture, Some(ordered), None)
+    Bindings::default().compile_inner(p, observed, capture, Some(ordered), None)
 }
 
 /// Private allocations per generation and all other service ports from
@@ -329,31 +329,7 @@ pub fn compile_reserved(
     ordered: &acl::Ordered,
     reservation: &Reservation,
 ) -> Result<Plan, Error> {
-    if p.transparent_port.is_some()
-        || p.router_vpn
-        || reservation.services.len() > u16::MAX as usize
-    {
-        return Err(Error::Listener);
-    }
-    let mut guard = acl::Dispatch::default();
-    for generation in [&reservation.previous, &reservation.candidate] {
-        if generation.len() > 1026 {
-            return Err(Error::Listener);
-        }
-        let unique: BTreeSet<_> = generation.iter().copied().collect();
-        if unique.len() != generation.len() || unique.contains(&0) || unique.contains(&53) {
-            return Err(Error::Listener);
-        }
-        guard.private.extend(unique);
-    }
-    if reservation
-        .services
-        .iter()
-        .any(|port| *port == 0 || guard.private.contains(port))
-    {
-        return Err(Error::Listener);
-    }
-    compile_inner(p, observed, capture, Some(ordered), Some(guard))
+    Bindings::default().compile_reserved(p, observed, capture, ordered, reservation)
 }
 
 /// Bind exactly the active origins to controller-approved listeners. Before
@@ -370,91 +346,205 @@ pub fn compile_with_dispatch(
     transparent: &[crate::xray::Transparent],
     loopback_isolated: bool,
 ) -> Result<Plan, Error> {
-    if !transparent.is_empty() && !loopback_isolated {
-        return Err(Error::Listener);
-    }
-    let dispatch = acl::Dispatch::bind(p, ordered, client_vpn, transparent)?;
-    compile_inner(p, observed, capture, Some(ordered), Some(dispatch))
+    Bindings::default().compile_with_dispatch(
+        p,
+        observed,
+        capture,
+        ordered,
+        client_vpn,
+        transparent,
+        loopback_isolated,
+    )
 }
 
-fn compile_inner(
-    p: &Policy,
-    observed: &Inventory,
-    capture: Option<&dns::Capture>,
-    ordered: Option<&acl::Ordered>,
-    dispatch: Option<acl::Dispatch>,
-) -> Result<Plan, Error> {
-    let dispatch = dispatch.unwrap_or(acl::Dispatch {
-        client: p.transparent_port,
-        router: p.transparent_port,
-        ..Default::default()
-    });
-    p.validate_policy()?;
-    if p.router_vpn && dispatch.router.is_none() {
-        return Err(Error::Listener);
-    }
-    let rules = match ordered {
-        Some(a) => a.normalize(p)?,
-        None => vec![],
-    };
-    if let Some(c) = capture {
-        c.validate(p)?;
-    }
-    if matches!(observed.nft, Nft::Foreign) {
-        return Err(Error::Ownership);
-    }
-    for foreign in [&observed.v4, &observed.v6] {
-        if foreign.reserved_bits & p.mask() != 0
-            || foreign
-                .tables
-                .iter()
-                .any(|t| matches!(*t, LOCAL | INTERNAL))
-            || foreign.rules.iter().any(|r| {
-                r.priority <= RESUME
-                    || matches!(r.table, Some(LOCAL | INTERNAL))
-                    || r.mask & p.mask() != 0
-            })
-        {
-            return Err(Error::Foreign);
+/// Offline plans have no epoch and cannot use the production installer.
+#[derive(Debug, Default, Clone)]
+pub(crate) struct Bindings {
+    pub(crate) epoch: Option<std::sync::Arc<()>>,
+    indices: std::collections::BTreeMap<String, u32>,
+}
+impl Bindings {
+    #[cfg(target_os = "linux")]
+    pub(crate) fn live(
+        epoch: std::sync::Arc<()>,
+        indices: std::collections::BTreeMap<String, u32>,
+    ) -> Self {
+        Self {
+            epoch: Some(epoch),
+            indices,
         }
     }
-    let mut existing: BTreeSet<_> = observed.owned.iter().collect();
-    if existing.len() != observed.owned.len() {
-        return Err(Error::Ownership);
+    pub(crate) fn trusted_outputs<'a>(&self, p: &'a Policy) -> BTreeSet<&'a str> {
+        if self.pinned() {
+            p.wan
+                .iter()
+                .chain(p.internal.iter().map(|l| &l.dev))
+                .map(String::as_str)
+                .collect()
+        } else {
+            BTreeSet::new()
+        }
     }
-    let mut rpdb = commands(p);
-    rpdb.retain(|cmd| !existing.remove(cmd));
-    // Keep the old nft guard until the final atomic commit. Only these
-    // two exact terminal rules may be retired by an explicit opt-out.
-    if !p.kill_switch {
-        for family in FAMILIES {
-            let barrier = argv(prohibit(family));
-            if existing.remove(&barrier) {
-                // After a flush first restore the guarded generation.
-                // Otherwise a failed commit could temporarily expose transit.
-                if !matches!(observed.nft, Nft::OwnedGuarded) {
-                    return Err(Error::MissingGuard);
-                }
-                rpdb.push(inverse(&barrier));
+    fn pinned(&self) -> bool {
+        self.epoch.is_some()
+    }
+
+    // nft resolves a quoted primary name to an index for iif/oif. A
+    // decimal token would instead select a same-named unrelated link.
+    fn selector(&self, key: &str, name: &str) -> String {
+        let mut out = format!(r#"{key}name "{name}""#);
+        if self.pinned() {
+            let prefix = if key.starts_with("fib ") { "" } else { "meta " };
+            out.push_str(&format!(r#" {prefix}{key} "{name}""#));
+        }
+        out
+    }
+    fn input(&self, name: &str) -> String {
+        self.selector("iif", name)
+    }
+    pub(crate) fn compile_reserved(
+        &self,
+        p: &Policy,
+        observed: &Inventory,
+        capture: Option<&dns::Capture>,
+        ordered: &acl::Ordered,
+        reservation: &Reservation,
+    ) -> Result<Plan, Error> {
+        if p.transparent_port.is_some()
+            || p.router_vpn
+            || reservation.services.len() > u16::MAX as usize
+        {
+            return Err(Error::Listener);
+        }
+        let mut guard = acl::Dispatch::default();
+        for generation in [&reservation.previous, &reservation.candidate] {
+            if generation.len() > 1026 {
+                return Err(Error::Listener);
+            }
+            let unique: BTreeSet<_> = generation.iter().copied().collect();
+            if unique.len() != generation.len() || unique.contains(&0) || unique.contains(&53) {
+                return Err(Error::Listener);
+            }
+            guard.private.extend(unique);
+        }
+        if reservation
+            .services
+            .iter()
+            .any(|port| *port == 0 || guard.private.contains(port))
+        {
+            return Err(Error::Listener);
+        }
+        self.compile_inner(p, observed, capture, Some(ordered), Some(guard))
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn compile_with_dispatch(
+        &self,
+        p: &Policy,
+        observed: &Inventory,
+        capture: Option<&dns::Capture>,
+        ordered: &acl::Ordered,
+        client_vpn: bool,
+        transparent: &[crate::xray::Transparent],
+        loopback_isolated: bool,
+    ) -> Result<Plan, Error> {
+        if !transparent.is_empty() && !loopback_isolated {
+            return Err(Error::Listener);
+        }
+        let dispatch = acl::Dispatch::bind(p, ordered, client_vpn, transparent)?;
+        self.compile_inner(p, observed, capture, Some(ordered), Some(dispatch))
+    }
+
+    pub(crate) fn compile_inner(
+        &self,
+        p: &Policy,
+        observed: &Inventory,
+        capture: Option<&dns::Capture>,
+        ordered: Option<&acl::Ordered>,
+        dispatch: Option<acl::Dispatch>,
+    ) -> Result<Plan, Error> {
+        let dispatch = dispatch.unwrap_or(acl::Dispatch {
+            client: p.transparent_port,
+            router: p.transparent_port,
+            ..Default::default()
+        });
+        p.validate_policy()?;
+        if self.pinned()
+            && (!self.indices.contains_key("lo")
+                || p.internal
+                    .iter()
+                    .map(|l| &l.dev)
+                    .chain(&p.wan)
+                    .any(|n| !self.indices.contains_key(n))
+                || ordered.is_none())
+        {
+            return Err(Error::Interface);
+        }
+        if p.router_vpn && dispatch.router.is_none() {
+            return Err(Error::Listener);
+        }
+        let rules = match ordered {
+            Some(a) => a.normalize(p, self)?,
+            None => vec![],
+        };
+        if let Some(c) = capture {
+            c.validate(p)?;
+        }
+        if matches!(observed.nft, Nft::Foreign) {
+            return Err(Error::Ownership);
+        }
+        for foreign in [&observed.v4, &observed.v6] {
+            if foreign.reserved_bits & p.mask() != 0
+                || foreign
+                    .tables
+                    .iter()
+                    .any(|t| matches!(*t, LOCAL | INTERNAL))
+                || foreign.rules.iter().any(|r| {
+                    r.priority <= RESUME
+                        || matches!(r.table, Some(LOCAL | INTERNAL))
+                        || r.mask & p.mask() != 0
+                })
+            {
+                return Err(Error::Foreign);
             }
         }
+        let mut existing: BTreeSet<_> = observed.owned.iter().collect();
+        if existing.len() != observed.owned.len() {
+            return Err(Error::Ownership);
+        }
+        let mut rpdb = commands(p);
+        rpdb.retain(|cmd| !existing.remove(cmd));
+        // Keep the old nft guard until the final atomic commit. Only these
+        // two exact terminal rules may be retired by an explicit opt-out.
+        if !p.kill_switch {
+            for family in FAMILIES {
+                let barrier = argv(prohibit(family));
+                if existing.remove(&barrier) {
+                    // After a flush first restore the guarded generation.
+                    // Otherwise a failed commit could temporarily expose transit.
+                    if !matches!(observed.nft, Nft::OwnedGuarded) {
+                        return Err(Error::MissingGuard);
+                    }
+                    rpdb.push(inverse(&barrier));
+                }
+            }
+        }
+        if !existing.is_empty() {
+            return Err(Error::Ownership);
+        }
+        let nft_batch = batch(p, &observed.nft, capture, &rules, &dispatch, self);
+        if ordered.is_some() && nft_batch.len() > 1024 * 1024 {
+            return Err(Error::Acl);
+        }
+        let undo: Vec<_> = rpdb.iter().map(|cmd| inverse(cmd)).collect();
+        Ok(Plan {
+            #[cfg(target_os = "linux")]
+            seal: crate::firewall::Seal::new(p, &nft_batch, self, &observed.nft, &rpdb, &undo),
+            nft_batch,
+            undo,
+            rpdb,
+        })
     }
-    if !existing.is_empty() {
-        return Err(Error::Ownership);
-    }
-    let nft_batch = batch(p, &observed.nft, capture, &rules, &dispatch);
-    if ordered.is_some() && nft_batch.len() > 1024 * 1024 {
-        return Err(Error::Acl);
-    }
-    Ok(Plan {
-        #[cfg(target_os = "linux")]
-        seal: crate::firewall::Seal::new(p, &nft_batch),
-        nft_batch,
-        undo: rpdb.iter().map(|cmd| inverse(cmd)).collect(),
-        rpdb,
-    })
 }
-
 const FAMILIES: [&str; 2] = ["-4", "-6"];
 
 fn inverse(command: &[String]) -> Vec<String> {
@@ -551,6 +641,7 @@ fn batch(
     capture: Option<&dns::Capture>,
     rules: &[acl::Match],
     dispatch: &acl::Dispatch,
+    pins: &Bindings,
 ) -> String {
     let mut s = String::new();
     if matches!(state, Nft::Owned | Nft::OwnedGuarded) {
@@ -564,6 +655,12 @@ fn batch(
         "add rule inet minos pre iifname != \"lo\" meta mark set meta mark & {:#x}\n",
         p.clear_owned(u32::MAX)
     ));
+    if pins.pinned() {
+        s.push_str(&format!(
+            "add rule inet minos pre meta iif != \"lo\" meta mark set meta mark & {:#x}\n",
+            p.clear_owned(u32::MAX)
+        ));
+    }
     for dev in &p.bypass {
         s.push_str(&format!(
             "add rule inet minos pre iifname \"{dev}\" meta mark set meta mark | {:#x}\n",
@@ -584,17 +681,33 @@ fn batch(
     // Record WAN provenance before native DNAT. Never restore this bit
     // wholesale: only a published service's actual reply may transit.
     for dev in &p.wan {
+        let input = pins.input(dev);
         s.push_str(&format!(
-            "add rule inet minos pre iifname \"{dev}\" ct direction original fib daddr type local ct mark set ct mark | {:#x}\n",
+            "add rule inet minos pre {input} ct direction original fib daddr type local ct mark set ct mark | {:#x}\n",
             p.trusted
         ));
     }
     if !p.wan.is_empty() {
+        // A stored conntrack bit predates a potential WAN replacement.
+        // Verify the live symmetric route before granting the reply mark.
+        let action = if pins.pinned() {
+            s.push_str("add chain inet minos reply_path\n");
+            for dev in &p.wan {
+                s.push_str(&format!(
+                    "add rule inet minos reply_path {} meta mark set meta mark | {:#x} return\n",
+                    pins.selector("fib daddr oif", dev),
+                    p.trusted
+                ));
+            }
+            "jump reply_path".to_string()
+        } else {
+            format!("meta mark set meta mark | {:#x}", p.trusted)
+        };
         for link in &p.internal {
             let family = if link.network.is_ipv4() { "ip" } else { "ip6" };
             s.push_str(&format!(
-                "add rule inet minos pre iifname \"{}\" {family} saddr {}/{} ct direction reply ct status dnat ct mark & {:#x} != 0 meta mark set meta mark | {:#x}\n",
-                link.dev, link.network, link.prefix, p.trusted, p.trusted
+                "add rule inet minos pre {} {family} saddr {}/{} ct direction reply ct status dnat ct mark & {:#x} != 0 {action}\n",
+                pins.input(&link.dev), link.network, link.prefix, p.trusted
             ));
         }
     }
@@ -608,11 +721,11 @@ fn batch(
             Transport::Udp => "udp",
         };
         s.push_str(&format!(
-            "add rule inet minos pre iifname \"{}\" {family} saddr {} {proto} sport {} \
+            "add rule inet minos pre {} {family} saddr {} {proto} sport {} \
              ct zone {} ct direction reply ct status dnat ct original {family} daddr {} \
              ct original proto-dst {} ct reply {family} saddr {} ct reply proto-src {} \
-             fib daddr oifname \"{}\" meta mark set meta mark | {:#x}\n",
-            m.dev,
+             {} meta mark set meta mark | {:#x}\n",
+            pins.input(&m.dev),
             m.server,
             m.server_port,
             m.zone,
@@ -620,13 +733,13 @@ fn batch(
             m.port,
             m.server,
             m.server_port,
-            m.wan,
+            pins.selector("fib daddr oif", &m.wan),
             p.trusted
         ));
     }
     acl::classify(&mut s, p, rules);
     if let Some(c) = capture {
-        c.render(&mut s, p);
+        c.render(&mut s, p, pins);
     }
     if !dispatch.private.is_empty() {
         use std::fmt::Write;
@@ -640,7 +753,7 @@ fn batch(
         writeln!(s, "add rule inet minos private meta mark & {:#x} == 0 meta l4proto {{ tcp, udp }} th dport {{ {ports} }} drop", p.intercept).unwrap();
     }
     if dispatch.client.is_some() || dispatch.router.is_some() {
-        transparent(&mut s, p, rules, dispatch);
+        transparent(&mut s, p, rules, dispatch, pins);
     }
     if !p.kill_switch {
         return s;
@@ -648,22 +761,42 @@ fn batch(
     s.push_str(
         "add chain inet minos guard { type filter hook forward priority -150; policy drop; }\n",
     );
-    s.push_str(&format!(
-        "add rule inet minos guard meta mark & {:#x} != 0 accept\n",
-        p.trusted
-    ));
+    if pins.pinned() {
+        for dev in pins.trusted_outputs(p) {
+            s.push_str(&format!(
+                "add rule inet minos guard {} meta mark & {:#x} != 0 accept\n",
+                pins.selector("oif", dev),
+                p.trusted
+            ));
+        }
+    } else {
+        s.push_str(&format!(
+            "add rule inet minos guard meta mark & {:#x} != 0 accept\n",
+            p.trusted
+        ));
+    }
     for link in &p.internal {
         let family = if link.network.is_ipv4() { "ip" } else { "ip6" };
         s.push_str(&format!(
-            "add rule inet minos guard oifname \"{}\" {family} daddr {}/{} accept\n",
-            link.dev, link.network, link.prefix
+            "add rule inet minos guard {} {family} daddr {}/{} accept\n",
+            pins.selector("oif", &link.dev),
+            link.network,
+            link.prefix
         ));
     }
     s
 }
 
-fn transparent(s: &mut String, p: &Policy, rules: &[acl::Match], dispatch: &acl::Dispatch) {
+fn transparent(
+    s: &mut String,
+    p: &Policy,
+    rules: &[acl::Match],
+    dispatch: &acl::Dispatch,
+    pins: &Bindings,
+) {
     use std::fmt::Write;
+    let lo = pins.input("lo");
+    let out_lo = pins.selector("oif", "lo");
     let mark = p.intercept;
     for port in dispatch
         .client
@@ -692,11 +825,11 @@ fn transparent(s: &mut String, p: &Policy, rules: &[acl::Match], dispatch: &acl:
     if let Some(port) = dispatch.router {
         writeln!(
             s,
-            "add rule inet minos pre iifname \"lo\" meta mark & {mark:#x} != 0 jump deliver_{port}"
+            "add rule inet minos pre {lo} meta mark & {mark:#x} != 0 jump deliver_{port}"
         )
         .unwrap();
     }
-    writeln!(s, "add rule inet minos pre iifname \"lo\" return").unwrap();
+    writeln!(s, "add rule inet minos pre {lo} return").unwrap();
     writeln!(
         s,
         "add rule inet minos pre meta mark & {:#x} != 0 return",
@@ -704,7 +837,7 @@ fn transparent(s: &mut String, p: &Policy, rules: &[acl::Match], dispatch: &acl:
     )
     .unwrap();
     for dev in &p.wan {
-        writeln!(s, "add rule inet minos pre iifname \"{dev}\" return").unwrap();
+        writeln!(s, "add rule inet minos pre {} return", pins.input(dev)).unwrap();
     }
     // A reply lacking trusted provenance must not become a fresh Xray
     // request. Leave only ordinary local/internal delivery via the guard.
@@ -726,7 +859,7 @@ fn transparent(s: &mut String, p: &Policy, rules: &[acl::Match], dispatch: &acl:
         )
         .unwrap();
         writeln!(s, "add rule inet minos out ct direction reply return").unwrap();
-        writeln!(s, "add rule inet minos out oifname \"lo\" return").unwrap();
+        writeln!(s, "add rule inet minos out {out_lo} return").unwrap();
     }
     for chain in ["pre", "out"] {
         if chain == "out" && !p.router_vpn {
@@ -767,7 +900,13 @@ fn transparent(s: &mut String, p: &Policy, rules: &[acl::Match], dispatch: &acl:
                     writeln!(s, "{rule} {} goto deliver_{selected}", entry.predicate).unwrap();
                 }
             }
-            writeln!(s, "{tcp_udp} jump deliver_{port}").unwrap();
+            if pins.pinned() {
+                for name in p.internal.iter().map(|l| &l.dev).collect::<BTreeSet<_>>() {
+                    writeln!(s, "{tcp_udp} {} jump deliver_{port}", pins.input(name)).unwrap();
+                }
+            } else {
+                writeln!(s, "{tcp_udp} jump deliver_{port}").unwrap();
+            }
         }
     }
 }
