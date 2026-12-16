@@ -191,7 +191,7 @@ impl<'a> Request<'a> {
             Job::Update(u),
             Endpoint::parse(url)?,
             allowed,
-            String::new(),
+            concat!("User-Agent: Minos/", env!("CARGO_PKG_VERSION"), "\r\n").into(),
         )
     }
     fn new(
@@ -241,13 +241,20 @@ impl<'a> Request<'a> {
         }
         let mut history = vec![self.initial.clone()];
         for location in locations {
-            let next = history.last().unwrap().resolve(location)?;
-            if history.contains(&next) {
-                return Err(Error::Redirect);
-            }
-            self.head(&next)?;
-            history.push(next);
+            self.follow(&mut history, location)?;
         }
+        Ok(())
+    }
+    pub(super) fn follow(&self, history: &mut Vec<Endpoint>, location: &str) -> Result<(), Error> {
+        if history.len() > 5 {
+            return Err(Error::Redirect);
+        }
+        let next = history.last().ok_or(Error::Redirect)?.resolve(location)?;
+        if history.contains(&next) {
+            return Err(Error::Redirect);
+        }
+        self.head(&next)?;
+        history.push(next);
         Ok(())
     }
     /// Dry run for a complete answer set. Pass no answers for literal IPs.
@@ -260,6 +267,10 @@ impl<'a> Request<'a> {
         evidence: Evidence<'_>,
         answers: &[IpAddr],
     ) -> Result<SocketAddr, Error> {
+        self.check_lease(&evidence)?;
+        self.address(endpoint, evidence, answers)
+    }
+    pub(super) fn check_lease(&self, evidence: &Evidence<'_>) -> Result<(), Error> {
         if !std::ptr::eq(self.source, evidence.source) {
             return Err(Error::Source);
         }
@@ -272,8 +283,18 @@ impl<'a> Request<'a> {
             || evidence.local.len() > 4096
             || evidence.excluded.is_empty()
             || evidence.excluded.len() > 4096
-            || answers.len() > 64
         {
+            return Err(Error::Address);
+        }
+        Ok(())
+    }
+    fn address(
+        &self,
+        endpoint: &Endpoint,
+        evidence: Evidence<'_>,
+        answers: &[IpAddr],
+    ) -> Result<SocketAddr, Error> {
+        if answers.len() > 64 {
             return Err(Error::Address);
         }
         let literal = endpoint.origin.host.parse::<IpAddr>().ok();
@@ -324,6 +345,35 @@ mod tests {
             exclude: vec![],
         });
         source
+    }
+    #[test]
+    fn database_redirects_keep_only_public_product_agent() {
+        let mut d = fixture();
+        d.updates.push(Update {
+            component: Component::Geoip,
+            source: UpdateSource::Runetfreedom,
+            schedule: d.subscriptions[0].schedule.clone(),
+        });
+        let r = Request::update(
+            &d,
+            Component::Geoip,
+            "https://metadata.invalid/db",
+            &["https://objects.invalid"],
+        )
+        .unwrap();
+        let other = r
+            .initial
+            .resolve("https://objects.invalid/signed?key=%2F")
+            .unwrap();
+        for endpoint in [&r.initial, &other] {
+            let head = r.head(endpoint).unwrap();
+            assert!(head.contains(concat!(
+                "User-Agent: Minos/",
+                env!("CARGO_PKG_VERSION"),
+                "\r\n"
+            )));
+            assert!(!head.contains("passwall2") && !head.contains("X-HWID"));
+        }
     }
     #[test]
     fn exact_private_wire_material() {

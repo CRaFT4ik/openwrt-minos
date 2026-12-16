@@ -310,3 +310,161 @@ fn site_inventory_must_cover_equivalent_addresses() {
         assert_eq!(r.check_answers(evidence, &allowed), Err(Error::Address));
     }
 }
+
+#[cfg(all(target_os = "linux", debug_assertions))]
+mod exchange {
+    use super::*;
+    use minos_core::download::Transport;
+    use std::{net::SocketAddr, time::Duration};
+    use tokio::{net::TcpStream, time::Instant};
+
+    struct Lab<'a> {
+        source: &'a Document,
+        mode: &'a str,
+        resolutions: usize,
+        dials: usize,
+    }
+    impl Transport for Lab<'_> {
+        fn evidence(&self) -> Evidence<'_> {
+            static NETWORK: std::sync::LazyLock<ipnet::IpNet> =
+                std::sync::LazyLock::new(|| "192.168.0.0/16".parse().unwrap());
+            Evidence {
+                source: self.source,
+                route: if self.mode == "stale" && self.dials > 0 {
+                    &Route::Block
+                } else {
+                    &self.source.subscriptions[0].schedule.route
+                },
+                local: if self.mode == "no-inventory" {
+                    &[]
+                } else {
+                    &[IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)]
+                },
+                excluded: std::slice::from_ref(&NETWORK),
+            }
+        }
+        fn time_verified(&self) -> bool {
+            self.mode != "clock"
+        }
+        async fn resolve(&mut self, host: &str, _deadline: Instant) -> Result<Vec<IpAddr>, Error> {
+            assert!(matches!(host, "lab.invalid" | "wrong.invalid"));
+            self.resolutions += 1;
+            if self.mode == "dns-stall" {
+                std::future::pending::<()>().await;
+            }
+            Ok(vec![ip("8.8.8.8")])
+        }
+        async fn dial(
+            &mut self,
+            target: SocketAddr,
+            _deadline: Instant,
+        ) -> Result<TcpStream, Error> {
+            assert!(target.ip() == ip("8.8.8.8"));
+            self.dials += 1;
+            if self.mode == "dial-stall" {
+                std::future::pending::<()>().await;
+            }
+            if self.mode == "fail" {
+                return Err(Error::Transport);
+            }
+            TcpStream::connect((std::net::Ipv4Addr::LOCALHOST, target.port()))
+                .await
+                .map_err(|_| Error::Transport)
+        }
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    fn trust_and_absolute_callback_budget() {
+        assert!(Client::test_roots(b"").is_err());
+        assert!(Client::test_roots(b"not PEM").is_err());
+        let client = Client::system().unwrap();
+        let d = doc("https://lab.invalid");
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        for (mode, err, counts) in [
+            ("clock", Error::Time, (0, 0)),
+            ("no-inventory", Error::Address, (0, 0)),
+            ("dns-stall", Error::Timeout, (1, 0)),
+            ("dial-stall", Error::Timeout, (1, 1)),
+            ("fail", Error::Transport, (1, 1)),
+        ] {
+            let mut lab = Lab {
+                source: &d,
+                mode,
+                resolutions: 0,
+                dials: 0,
+            };
+            let result = runtime.block_on(client.fetch(
+                request(&d).unwrap(),
+                &mut lab,
+                Duration::from_millis(100),
+            ));
+            assert_eq!(result.unwrap_err(), err);
+            assert_eq!((lab.resolutions, lab.dials), counts);
+        }
+    }
+
+    #[test]
+    #[ignore = "lab/test_download.py inside unshare -n"]
+    #[cfg(debug_assertions)]
+    fn isolated_download() {
+        use std::io::Read;
+        use std::os::unix::fs::MetadataExt;
+        assert_ne!(std::fs::metadata("/proc/self").unwrap().uid(), 0);
+        let mut input = String::new();
+        std::io::stdin().read_to_string(&mut input).unwrap();
+        let (control, roots) = input.split_once('\n').unwrap();
+        let args = control.split_whitespace().collect::<Vec<_>>();
+        let [mode, port, want] = args.as_slice() else {
+            panic!()
+        };
+        let port = port.parse::<u16>().unwrap();
+        let name = if *mode == "wrong" {
+            "wrong.invalid"
+        } else {
+            "lab.invalid"
+        };
+        let url = format!("https://{name}:{port}/{mode}%2F?x=%2b+%20");
+        let d = doc(&url);
+        let job = if *mode == "database" {
+            Request::update(&d, Component::Geoip, &url, &[]).unwrap()
+        } else {
+            request(&d).unwrap()
+        };
+        let mut lab = Lab {
+            source: &d,
+            mode,
+            resolutions: 0,
+            dials: 0,
+        };
+        let client = Client::test_roots(roots.as_bytes()).unwrap();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let t = std::time::Instant::now();
+        let result = rt.block_on(client.fetch(job, &mut lab, Duration::from_millis(900)));
+        if *want == "ok" {
+            let body = result.unwrap();
+            assert_eq!(body.revision(), d.revision);
+            assert_eq!(body.len(), if *mode == "database" { 4 << 20 } else { 9 });
+            assert!(!body.is_empty());
+            assert_eq!(format!("{body:?}"), "Artifact([redacted])");
+        } else {
+            let error = result.unwrap_err();
+            if *want != "error" {
+                assert_eq!(format!("{error:?}"), *want);
+            }
+        }
+        assert!(t.elapsed() < Duration::from_millis(1800));
+        let hops = match *mode {
+            "redirect" | "slowchain" => 2,
+            "wire" => 4,
+            _ => 1,
+        };
+        assert_eq!((lab.resolutions, lab.dials), (hops, hops));
+    }
+}

@@ -1,7 +1,13 @@
-//! Pure HTTPS download policy. No I/O, implicit resolution or ambient
-//! proxy configuration. Only the trusted controller supplies evidence.
+//! HTTPS download policy and authenticated exchange. No implicit DNS or
+//! ambient proxies. Only the trusted controller supplies route evidence.
+#[cfg(target_os = "linux")]
+mod http;
 mod origin;
 mod request;
+#[cfg(target_os = "linux")]
+mod tls;
+#[cfg(target_os = "linux")]
+pub use tls::{Artifact, Client, Transport};
 
 pub use request::{Evidence, Hardware, Headers, Request};
 
@@ -17,4 +23,13 @@ pub enum Error {
     Header,
     Version,
     Hardware,
+    Trust,
+    Time,
+    Timeout,
+    Busy,
+    Transport,
+    Tls,
+    Framing,
+    Status,
+    Limit,
 }
