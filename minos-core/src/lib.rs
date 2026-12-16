@@ -1,4 +1,6 @@
 pub mod api;
+#[cfg(target_os = "linux")]
+pub mod dispatch;
 pub mod dns;
 pub mod draft;
 pub mod import;

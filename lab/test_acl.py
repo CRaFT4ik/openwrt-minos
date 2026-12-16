@@ -170,3 +170,20 @@ class OrderedAcl(unittest.TestCase):
         for host, udp in dns.CASES:
             self.query(host, udp, dns.DIRECT, "router", port=5353)
             self.guarded(host, udp, "docker")
+
+    def test_overlapping_protected_origins(self):
+        self.s.tmp = Path(self.s.stack.enter_context(tempfile.TemporaryDirectory()))
+        client = dict(origin="client", port=17991)
+        a = dict(origin=dict(acl="a"), port=17992)
+        b = dict(origin=dict(acl="b"), port=17993)
+        self.start_origins([client, a, b])
+        udp_only = rule("a", "lan", transport="udp", action=PROTECT)
+        both = rule("b", "lan", action=PROTECT)
+        for rules, port, answer in [([udp_only, both], 17992, 32),
+                                    ([both, udp_only], 17992, 33),
+                                    ([udp_only, both], 17994, None)]:
+            configure(self.s, self.policy, rules + [rule("later", "lan")],
+                      dispatch=dict(client_vpn=True, transparent=[b, client, dict(a, port=port)]))
+            for host, udp in dns.CASES:
+                self.query(host, udp, answer if udp else 33, port=5353)
+                self.query(host, udp, 31, "docker", port=5353)

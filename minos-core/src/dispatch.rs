@@ -1,0 +1,281 @@
+//! Controller boundary for one immutable document and inventory snapshot.
+//! Plans are alternatives against that snapshot. Reobserve after every commit.
+//! Fence private ports and user access and retire old TPROXY sockets before
+//! launching a generation. Verify readiness and ownership under the same lock.
+use crate::{
+    model::{Access, Document, Resolver},
+    transit::{
+        self,
+        acl::Ordered,
+        dns::{Capture, Mode},
+        Inventory, Plan, Policy,
+    },
+    xray::{
+        self,
+        runtime::{Candidate, Fault, Local, Supervisor},
+        Error, FakePool, Inputs, Transparent,
+    },
+};
+use std::{
+    collections::{BTreeSet, HashMap},
+    net::{IpAddr, SocketAddr},
+};
+
+pub struct Prepared<'a> {
+    doc: &'a Document,
+    policy: Policy,
+    inventory: Inventory,
+    ordered: Ordered,
+    capture: Option<Capture>,
+    guarded: Plan,
+}
+
+/// Explicit allocations and approvals from the controller. The loopback
+/// resolver is the verified endpoint for the document's shared DNS profile.
+pub struct Settings<'a> {
+    pub resolver: SocketAddr,
+    pub transparent: Vec<Transparent>,
+    pub transit_fake: Option<FakePool>,
+    pub local_fake: Option<FakePool>,
+    pub first_private: u16,
+    pub probe_ip: IpAddr,
+    pub transit_probe: u16,
+    pub local_probe: u16,
+    pub dual_stack: &'a [u16],
+}
+
+pub struct Bound {
+    ports: Vec<u16>,
+    plan: Plan,
+    transit: Option<Candidate>,
+    local: Option<Candidate>,
+}
+
+impl<'a> Prepared<'a> {
+    /// Supply links and marks only. The document decides Kill Switch and both
+    /// VPN switches. A failed resolver blocks forced DNS even without Xray.
+    pub fn new(
+        doc: &'a Document,
+        mut policy: Policy,
+        inventory: Inventory,
+        l2: Vec<String>,
+        dns_ready: bool,
+    ) -> Result<Self, Error> {
+        doc.validate().map_err(|_| Error::Document)?;
+        if policy.transparent_port.is_some() || policy.router_vpn {
+            return Err(Error::Transit);
+        }
+        policy.kill_switch = doc.kill_switch;
+        let dns = doc
+            .dns
+            .iter()
+            .find(|d| d.id == doc.default_dns)
+            .ok_or(Error::Dns)?;
+        if !matches!(dns.resolver, Resolver::System | Resolver::Dnsmasq { .. })
+            || doc.acls.iter().any(|a| {
+                a.enabled
+                    && matches!(&a.action, Access::Protect { dns, .. } if dns != &doc.default_dns)
+            })
+        {
+            return Err(Error::Dns);
+        }
+        let ingress = policy
+            .internal
+            .iter()
+            .map(|l| l.dev.clone())
+            .collect::<BTreeSet<_>>();
+        let capture = (!ingress.is_empty()).then(|| Capture {
+            ingress: ingress.into_iter().collect(),
+            mode: match (dns.intercept_53, dns_ready) {
+                (false, _) => Mode::Disabled,
+                (true, true) => Mode::Forced,
+                (true, false) => Mode::Blocked,
+            },
+            block_853: dns.block_853,
+        });
+        let ordered = Ordered {
+            rules: doc.acls.clone(),
+            l2,
+        };
+        let guarded = transit::compile_with_acl(&policy, &inventory, capture.as_ref(), &ordered)
+            .map_err(|_| Error::Transit)?;
+        Ok(Self {
+            doc,
+            policy,
+            inventory,
+            ordered,
+            capture,
+            guarded,
+        })
+    }
+    pub fn guarded(&self) -> &Plan {
+        &self.guarded
+    }
+
+    pub fn bind(
+        mut self,
+        s: Settings,
+        mut resolve: impl FnMut(&str) -> Option<IpAddr>,
+        accepted_insecure: &[&str],
+    ) -> Result<Bound, Error> {
+        let doc = self.doc;
+        self.policy.router_vpn = doc.router_vpn;
+        let plan = transit::compile_with_dispatch(
+            &self.policy,
+            &self.inventory,
+            self.capture.as_ref(),
+            &self.ordered,
+            doc.client_vpn,
+            &s.transparent,
+        )
+        .map_err(|_| Error::Transit)?;
+        // Both engine compilers validate the base policy. Only the exact
+        // typed dispatch above may enable router diversion.
+        self.policy.router_vpn = false;
+        let mut cache = HashMap::new();
+        let mut pinned = |name: &str| {
+            *cache
+                .entry(name.to_owned())
+                .or_insert_with(|| resolve(name))
+        };
+        let transit_peer = s.local_fake.as_ref().map(|p| p.network);
+        let local_peer = s.transit_fake.as_ref().map(|p| p.network);
+        let ports = s.transparent.iter().map(|b| b.port).collect();
+        let transit = if s.transparent.is_empty() {
+            if s.transit_fake.is_some() {
+                return Err(Error::Dns);
+            }
+            None
+        } else {
+            let inputs = Inputs {
+                resolver: s.resolver,
+                transparent: s.transparent,
+                fake: s.transit_fake,
+                peer_fake: transit_peer,
+            };
+            let mut transparent = doc.clone();
+            transparent.listeners.clear();
+            let config = xray::compile(
+                &transparent,
+                &self.policy,
+                &self.inventory,
+                &mut pinned,
+                accepted_insecure,
+                &inputs,
+            )?;
+            Some(
+                Candidate::new(config, &doc.health, s.probe_ip, s.transit_probe, &[])
+                    .map_err(|_| Error::Listener)?,
+            )
+        };
+        // Xray expands an IPv4 wildcard to dual stack, even if the
+        // document also names a specific IPv6 address on the same port.
+        for listener in doc
+            .listeners
+            .iter()
+            .filter(|l| l.enabled && l.bind.is_unspecified())
+        {
+            if doc.listeners.iter().any(|other| {
+                other.enabled && other.port == listener.port && other.id != listener.id
+            }) {
+                return Err(Error::Listener);
+            }
+        }
+        let local = if doc.listeners.iter().any(|l| l.enabled) {
+            let inputs = Inputs {
+                resolver: s.resolver,
+                transparent: vec![],
+                fake: s.local_fake,
+                peer_fake: local_peer,
+            };
+            let engine = Local {
+                inputs: &inputs,
+                health: &doc.health,
+                first_private: s.first_private,
+                probe_ip: s.probe_ip,
+                first_probe: s.local_probe,
+                dual_stack: s.dual_stack,
+            };
+            Some(engine.candidate(
+                doc,
+                &self.policy,
+                &self.inventory,
+                pinned,
+                accepted_insecure,
+            )?)
+        } else {
+            if s.local_fake.is_some() {
+                return Err(Error::Dns);
+            }
+            None
+        };
+        // Include generated probe sockets, relay backends and public fronts.
+        let mut reserved = BTreeSet::from([53, s.resolver.port()]);
+        for dns in doc.dns.iter().filter(|d| d.id == doc.default_dns) {
+            if let Resolver::Dnsmasq { local_doh } = &dns.resolver {
+                reserved.extend(local_doh.iter().map(SocketAddr::port));
+            }
+        }
+        for engine in transit.iter().chain(local.iter()) {
+            if engine.ports().any(|port| reserved.contains(&port)) {
+                return Err(Error::Listener);
+            }
+            reserved.extend(engine.ports());
+        }
+        Ok(Bound {
+            ports,
+            plan,
+            transit,
+            local,
+        })
+    }
+}
+
+impl Bound {
+    pub fn transparent_ports(&self) -> impl Iterator<Item = u16> + '_ {
+        self.ports.iter().copied()
+    }
+    /// Preview only. Apply only the plan returned by a successful launch.
+    pub fn plan(&self) -> &Plan {
+        &self.plan
+    }
+    pub fn transit(&self) -> Option<&Candidate> {
+        self.transit.as_ref()
+    }
+    pub fn local(&self) -> Option<&Candidate> {
+        self.local.as_ref()
+    }
+
+    /// Takes ownership of separate supervisors. On error both are dropped
+    /// and the controller must keep the external guard in place.
+    pub fn launch(
+        self,
+        mut transit: Supervisor,
+        mut local: Supervisor,
+        mut guarded: impl FnMut() -> bool,
+        mut synced: impl FnMut() -> bool,
+    ) -> Result<(Plan, Supervisor, Supervisor), Fault> {
+        if !guarded() {
+            return Err(Fault::Guard);
+        }
+        let has_transit = self.transit.is_some();
+        let has_local = self.local.is_some();
+        for (engine, candidate) in [(&mut transit, self.transit), (&mut local, self.local)] {
+            if let Some(c) = candidate {
+                engine.replace(c, &mut guarded, &mut synced)?;
+            } else {
+                engine.stop()?;
+            }
+        }
+        if !guarded() {
+            return Err(Fault::Guard);
+        }
+        if has_transit {
+            transit.ready(synced())?;
+        }
+        if has_local {
+            local.ready(synced())?;
+        }
+        Ok((self.plan, transit, local))
+    }
+}

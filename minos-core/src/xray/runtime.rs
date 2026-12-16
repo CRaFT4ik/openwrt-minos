@@ -240,6 +240,13 @@ pub struct Candidate {
     plan: Plan,
 }
 impl Candidate {
+    pub(crate) fn ports(&self) -> impl Iterator<Item = u16> + '_ {
+        self.sockets
+            .iter()
+            .map(|s| s.addr.port())
+            .chain(self.fronts.iter().map(|f| f.addr.port()))
+    }
+
     /// Supply the approved bootstrap IP for the HTTPS 204 probe and reserve
     /// contiguous loopback ports for the selected nodes in stable ID order.
     /// Xray expands IPv4 wildcards to dual stack. Require explicit firewall4
@@ -580,6 +587,13 @@ impl Supervisor {
         self.running = Some(running);
         Ok(())
     }
+    /// Validate a borrowed candidate with Xray -test. Does not prove readiness.
+    pub fn preflight(&self, c: &Candidate) -> Result<(), Fault> {
+        let end = Instant::now() + LOAD;
+        self.launch(c, true, end)?.finish(end)?;
+        self.unchanged()
+    }
+
     /// Calls must be serialized. Hold the external guard until the controller
     /// independently confirms readiness. A restored policy starts with unknown
     /// health and may still need intervention if its old node has gone down.
@@ -593,8 +607,7 @@ impl Supervisor {
             return Err(Fault::Guard);
         }
         self.clock(synced())?;
-        let test_end = Instant::now() + LOAD;
-        self.launch(&c, true, test_end)?.finish(test_end)?;
+        self.preflight(&c)?;
         if !guarded() {
             return Err(Fault::Guard);
         }
