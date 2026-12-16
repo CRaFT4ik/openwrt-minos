@@ -107,7 +107,7 @@ class Services:
                                           outbounds=outbounds, routing=dict(rules=rules))))
         return self.launch(role, TOOLS / "xray-dist/xray", "run", "-c", config, stdout=subprocess.DEVNULL)
 
-    def start(self):
+    def start(self, *, direct_dns=False):
         self.tmp = Path(self.stack.enter_context(tempfile.TemporaryDirectory()))
         self.net.run("router", ["sysctl", "-qw", "net.ipv4.conf.wan.rp_filter=0",
                                 "net.ipv4.conf.tunnel.rp_filter=0"])
@@ -124,10 +124,10 @@ class Services:
         ], [dict(protocol="freedom", settings=dict(
             finalRules=[dict(action="allow")], redirect=f"203.0.113.2:{PORT}"))], [])
         self.ready(self.upstream, "tunnel", 17400, "10.9.9.2")
-        self.start_core(key, allow_direct=True)
+        self.start_core(key, allow_direct=True, direct_dns=direct_dns)
         self.configure()
 
-    def start_core(self, key, allow_direct):
+    def start_core(self, key, allow_direct, *, direct_dns=False):
         self.key = key
         inbound = [dict(protocol="dokodemo-door", listen="::", port=ACTIVE["transparent_port"],
                         settings=dict(network="tcp,udp", followRedirect=True),
@@ -139,7 +139,8 @@ class Services:
         rules = [dict(type="field", inboundTag=["10801", "10802", "17808", "17809"],
                       outboundTag="direct")]
         if allow_direct:
-            rules.append(dict(type="field", port="18211", outboundTag="direct"))
+            ports = "18211,53,853" if direct_dns else "18211"
+            rules.append(dict(type="field", port=ports, outboundTag="direct"))
         self.core = self.xray("router", inbound, [
             dict(protocol="vless", tag="vpn", streamSettings=stream, settings=dict(
                 vnext=[dict(address="10.9.9.2", port=17400,

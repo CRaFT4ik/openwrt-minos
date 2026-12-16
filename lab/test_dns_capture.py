@@ -30,6 +30,9 @@ def serve(s):
             s.sendto(answer(query),peer)
 for kind in (socket.SOCK_DGRAM, socket.SOCK_STREAM):
     s = socket.socket(socket.AF_INET6,kind)
+    # Permit Xray transparent UDP replies from the original resolver port
+    # while the local wildcard listener is active, and TCP restart.
+    s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
     s.bind(('::',int(sys.argv[1])))
     if kind == socket.SOCK_STREAM:
         s.listen()
@@ -210,3 +213,41 @@ class DnsCapture(unittest.TestCase):
             self.query(addr, udp, None, port=853, existing=sock)
             self.query(addr, udp, None, port=853)
         self.assertFalse(any(syn[3] == 5353 for syn in self.tap.syns[before:]))
+
+    def test_live_transit(self):
+        # A misclassified DNS request can reach the WAN via Xray direct.
+        self.s.start(direct_dns=True)
+        for host, udp in CASES:
+            self.query(host, udp, DIRECT, port=853)
+            self.query(host, udp, DIRECT)
+        ssh = self.s.ssh()
+        self.s.check_ssh(ssh)
+
+        def check_paths(policy, expected):
+            for host, udp in CASES:
+                self.query(host, udp, DIRECT, "router")
+                if expected == LOCAL:
+                    self.query("::1" if ":" in host else "127.0.0.1", udp, LOCAL, "router")
+                for role in ("lan", "docker"):
+                    self.query(host, udp, expected, role)
+                    with self.s.connect(role, host, udp=udp) as sock:
+                        token = secrets.token_hex(16).encode()
+                        sock.sendall(token)
+                        self.assertEqual(sock.recv(128), token)
+                        self.assertEqual(self.tap.count(token) > 0,
+                                         policy["transparent_port"] is None)
+                self.query(host, udp, None, port=853)
+            self.s.check_ssh(ssh)
+            self.s.check_ssh(self.s.ssh())
+
+        for policy in (ACTIVE, dict(ACTIVE, router_vpn=False), self.policy):
+            configure(self.s, policy)
+            check_paths(policy, LOCAL)
+            stop(self.local)
+            check_paths(policy, None)
+            configure(self.s, policy, mode="blocked")
+            self.local = self.responder("router", 53)
+            check_paths(policy, None)
+            configure(self.s, policy)
+            check_paths(policy, LOCAL)
+        self.tap.verify_controls("bypass")
