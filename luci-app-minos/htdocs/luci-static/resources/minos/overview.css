@@ -150,6 +150,20 @@ html[data-darkmode="true"] #minos-overview {
 	max-width: 76ch;
 }
 
+#minos-recovery {
+	max-width: 72rem;
+	margin: 1rem auto;
+	padding: .9rem 1rem;
+	border-inline-start: .25rem solid #be7916;
+	overflow-wrap: anywhere;
+}
+#minos-recovery p {
+	margin: .4rem 0;
+}
+#minos-recovery [hidden], #minos-recovery[hidden] {
+	display: none;
+}
+
 #minos-resolver, #minos-site, #minos-jobs {
 	max-width: 72rem;
 	margin: 1.5rem auto;

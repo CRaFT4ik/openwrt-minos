@@ -1522,3 +1522,111 @@ fn missing_authority_cancels_recovery_without_client_status() {
     }
     assert_eq!(t.status(), Err(Error::Uncertain));
 }
+
+struct Exhausted(Arc<AtomicBool>);
+impl Runtime for Exhausted {
+    fn prepare(&mut self, _: Preparation<'_>) -> Prepared {
+        panic!("no edits during recovery")
+    }
+    fn recovery_pending(&self) -> bool {
+        true
+    }
+    fn recovery(&mut self, d: &Document) -> RecoveryStatus {
+        let queued = self.0.load(Ordering::Acquire);
+        serde_json::from_value(json!({"revision":d.revision.to_string(),"state":if queued{"queued"}else{"exhausted"},"attempt":5,
+        "direct":false,"cause":"peer","seconds":0,"ticket":(!queued).then_some(A)})).unwrap()
+    }
+    fn request_retry(&mut self, _: &Document, ticket: &str, _: Duration) -> Result<(), Error> {
+        assert_eq!(ticket, A);
+        assert!(!self.0.swap(true, Ordering::AcqRel));
+        Ok(())
+    }
+}
+#[test]
+fn retry_rpc_has_one_winner_and_does_not_change_selection() {
+    let t = Temp::new();
+    let queued = Arc::new(AtomicBool::new(false));
+    let g = t.start(Exhausted(queued.clone()));
+    let read =
+        || serde_json::to_value(call(&t.0, Method::Recovery, None, None, "{}").unwrap()).unwrap();
+    let original = read();
+    assert_eq!(original["ticket"], A);
+    assert_eq!(read(), original);
+    let send = |ticket: &str| json!({"revision":"0","ticket":ticket});
+    assert_eq!(
+        call(&t.0, Method::Reconnect, None, None, "{}").unwrap_err(),
+        Error::Denied
+    );
+    assert_eq!(
+        t.invoke(Method::Reconnect, A, B, json!({"revision":0,"ticket":A})),
+        Err(Error::Malformed)
+    );
+    assert_eq!(
+        t.invoke(
+            Method::Reconnect,
+            A,
+            B,
+            json!({"revision":"0","ticket":A,"payload":"private"})
+        ),
+        Err(Error::Malformed)
+    );
+    assert_eq!(
+        t.invoke(Method::Reconnect, A, B, json!({"revision":"1","ticket":A})),
+        Err(Error::Conflict)
+    );
+    assert_eq!(
+        t.invoke(Method::Reconnect, A, B, send(B)),
+        Err(Error::ExpiredEdit)
+    );
+    assert!(!queued.load(Ordering::Acquire));
+    let results = thread::scope(|s| {
+        let first = s.spawn(|| t.invoke(Method::Reconnect, A, A, send(A)));
+        let second = t.invoke(Method::Reconnect, B, B, send(A));
+        [first.join().unwrap(), second]
+    });
+    assert_eq!(
+        results
+            .iter()
+            .filter(|r| **r == Ok(json!({"queued":true})))
+            .count(),
+        1
+    );
+    assert!(t.invoke(Method::Reconnect, A, A, send(A)).is_err());
+    let latest = read();
+    assert_eq!(latest["state"], "queued");
+    assert_eq!(latest["ticket"], Value::Null);
+    assert_eq!(
+        t.invoke(Method::Review, A, B, json!({})),
+        Err(Error::Unavailable)
+    );
+    drop(g);
+    assert_eq!(t.store().load().unwrap().revision, 0);
+    let _g = t.start(Unavailable);
+    assert_eq!(read()["state"], "unavailable");
+    assert!(t.invoke(Method::Reconnect, A, A, send(A)).is_err());
+}
+
+#[test]
+fn retry_consent_cannot_outlive_authority() {
+    let t = Temp::new();
+    let mut store = t.store();
+    let rev = store.stage(Document::default(), 0).unwrap();
+    store.confirm(rev).unwrap();
+    drop(store);
+    let queued = Arc::new(AtomicBool::new(false));
+    let _g = t.start(Exhausted(queued.clone()));
+    let response = call(&t.0, Method::Recovery, None, None, "{}").unwrap();
+    let state = serde_json::to_value(response).unwrap();
+    assert_eq!(state["ticket"], A);
+    fs::remove_file(t.0.join("data/state")).unwrap();
+    assert_eq!(
+        t.invoke(
+            Method::Reconnect,
+            A,
+            B,
+            json!({"revision":rev.to_string(),"ticket":A})
+        ),
+        Err(Error::Uncertain)
+    );
+    assert!(!queued.load(Ordering::Acquire));
+}

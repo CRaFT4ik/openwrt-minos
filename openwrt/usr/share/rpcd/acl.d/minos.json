@@ -1,6 +1,6 @@
 {
 	"minos-read": {
-		"description": "Read Minos overview, events, site, resolver, jobs and access catalog",
+		"description": "Read Minos overview, events, site, resolver, recovery, jobs and access catalog",
 		"read": {
 			"ubus": {
 				"minos": [
@@ -8,6 +8,7 @@
 					"events",
 					"site",
 					"resolver",
+					"recovery",
 					"jobs",
 					"catalog"
 				]
@@ -26,11 +27,12 @@
 		}
 	},
 	"minos-apply": {
-		"description": "Submit an approved Minos policy edit",
+		"description": "Submit an approved Minos policy edit or request a connection retry",
 		"write": {
 			"ubus": {
 				"minos": [
-					"submit"
+					"submit",
+					"reconnect"
 				]
 			}
 		}
