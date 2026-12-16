@@ -64,6 +64,18 @@
 - [ ] Run cargo test --workspace and python3 -m unittest discover -s lab -v with both healthy and failed upstreams. Check captured traffic, response payloads, authenticated sessions, cleanup and positive controls.
 - [ ] Commit and gate. Port this matrix to bootable OpenWrt before release.
 
+### Task 4. Optional Kill Switch
+
+**Files:** minos-core/src/transit.rs, minos-core/tests/transit.rs, lab/test_transit.py, lab/test_guard.py.
+
+**Interfaces:** Policy.kill_switch: bool defaults true on first protected setup. Produce explicit owned transition actions from validated actual inventory, preserving VPN when protection is disabled. User choice must propagate to the model, CLI and LuCI as an independent checkbox.
+
+- [ ] Write test_switch_round_trip and test_disabled_does_not_override_fw4. Assert true to false to true with an active VPN, then Xray death in each state. Verify authenticated WAN SSH and explicit proxies. Absence of protection must not create allow rules. Simulate failed apply and retain previous policy.
+- [ ] Run cargo test --workspace and python3 -m unittest lab.test_transit -v. Confirm missing transitions fail.
+- [ ] Implement ordered reconciliation of verified owned rules. Enable barriers before interception, remove only owned prohibitions after explicit disable, keep required TPROXY paths. An unknown inventory cannot authorize removing anything. For failure with protection disabled allow controller to restore native routing, keeping independent explicit denies. Later controller, routing model and UI tasks must persist, display, and fault-test both states, including dead upstream and upgrades.
+- [ ] Run both suites and repeat transition under packet probes with marked and unmarked traffic. Confirm no unintended direct window after re-enabling, no bypass of system firewall and no disruption of unrelated routes.
+- [ ] Commit, independent QA and architecture/quality review before use.
+
 ## Remaining subsystem sequence
 
 1. Versioned model, on-device PassWall2 importer, secret state and CLI.
