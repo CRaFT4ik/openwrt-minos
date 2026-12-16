@@ -196,6 +196,21 @@ test('site preflight does not recommend disabling an unknown offload setting',as
 	assert.doesNotMatch(await section.innerText(),/IPv4|Docker · мостов/);
 });
 
+test('site preflight applies backend limits before accepting a complete report',async t=>{
+	const [p,section]=await sitePanel(t);
+	await p.evaluate(()=>Object.assign(report,{state:'observed',offload:'clear',blockers:[]}));
+	await section.locator('summary').click();
+	await section.getByText(/Наблюдение завершено/).waitFor();
+	for(const patch of [{lan:{kind:'unknown'}},{wan:{ports:1025}},{docker:{bridges:1025}},{docker:{selectors:65537}}]){
+		await p.evaluate(patch=>{
+			const [key]=Object.keys(patch);
+			window.siteReply=()=>({result:{...report,[key]:{...report[key],...patch[key]}}});
+		},patch);
+		await poll(p);
+		assert.match(await section.innerText(),/Нет актуальных данных/);
+	}
+});
+
 test('site preflight ignores a pending result after closing the panel',async t=>{
 	const [p,section]=await sitePanel(t);
 	await p.evaluate(()=>{window.siteReply=()=>new Promise(resolve=>{window.siteDone=resolve;});});

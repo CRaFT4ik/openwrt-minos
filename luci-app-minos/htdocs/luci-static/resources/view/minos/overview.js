@@ -121,10 +121,10 @@ function sitePanel() {
 		E('p',{},'После замены роутера или изменения сетей Docker сверьте подключения и исключения. Проверка не меняет маршруты.'),
 		message,list
 	]);
-	const count = n=>Number.isSafeInteger(n) && n>=0 && n<=65536;
+	const count = (n,max)=>Number.isSafeInteger(n) && n>=0 && n<=max;
 	const line = text=>E('li',{},document.createTextNode(text));
 	function link(name,d) {
-		if (!kinds.has(d.kind) || !count(d.ports) || [d.ipv4,d.ipv6,d.dynamic].some(b=>typeof b!=='boolean'))
+		if (!kinds.has(d.kind) || !count(d.ports,1024) || [d.ipv4,d.ipv6,d.dynamic].some(b=>typeof b!=='boolean'))
 			throw 'malformed';
 		const parts = [name,kinds.get(d.kind)];
 		if (d.ports) parts.push('портов '+d.ports);
@@ -150,8 +150,11 @@ function sitePanel() {
 			const d = r.docker;
 			if (!['unsupported','observed','unavailable'].includes(r.state) || !Array.isArray(r.blockers) ||
 				r.blockers.length>issues.size || r.blockers.some(key=>!issues.has(key)) ||
-				!acceleration.has(r.offload) || ![d.bridges,d.selectors,d.matched].every(count) ||
-				d.matched>d.selectors || (r.state==='observed' && (r.blockers.length || r.offload!=='clear')))
+				!acceleration.has(r.offload) || !count(d.bridges,1024) ||
+				!count(d.selectors,65536) || !count(d.matched,d.selectors) ||
+				(r.state==='unsupported' && !r.blockers.length) ||
+				(r.state==='observed' && (r.blockers.length || r.offload!=='clear' ||
+					r.lan.kind==='unknown' || r.wan.kind==='unknown')))
 				throw 'malformed';
 			const reason = key=>key==='offload' && r.offload!=='enabled' ?
 				'Сверьте ускорение потоков с настройками межсетевого экрана. Minos не подтвердил его состояние.' : issues.get(key);
