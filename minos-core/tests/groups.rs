@@ -188,5 +188,42 @@ fn kernel() {
         .is_err());
     run("ip", &["-6", "rule", "del", "priority", "121"]);
     run("ip", &["link", "set", "dev", "b0", "group", "0"]);
+    let mut e = sample();
+    let mut pool = Pool::new(22, 23).unwrap();
+    let pending = pool.reserve(&mut e, &[b], checks(&policy)).unwrap();
+    assert!(pending
+        .assign(e, |_| {
+            run("ip", &["link", "add", "temp0", "type", "bridge"]);
+            run("ip", &["link", "del", "temp0"]);
+            run("ip", &["link", "set", "dev", "b0", "group", "22"]);
+            Ok(())
+        })
+        .is_err());
+    run("ip", &["link", "set", "dev", "b0", "group", "0"]);
+    run("ip", &["link", "set", "dev", "b0", "up"]);
+    // MTU is intentionally outside inventory equality. These extra
+    // NEWLINK events match the new group but are not the approved write.
+    let mut e = sample();
+    let pending = pool.reserve(&mut e, &[b], checks(&policy)).unwrap();
+    assert!(pending
+        .assign(e, |_| {
+            run("ip", &["link", "set", "dev", "b0", "group", "23"]);
+            run("ip", &["link", "set", "dev", "b0", "mtu", "1399"]);
+            run("ip", &["link", "set", "dev", "b0", "mtu", "1500"]);
+            Ok(())
+        })
+        .is_err());
+    run("ip", &["link", "set", "dev", "b0", "group", "0"]);
     assign("b0");
+    let mut e = sample();
+    let pending = Pool::new(24, 24)
+        .unwrap()
+        .reserve(&mut e, &[a], checks(&policy))
+        .unwrap();
+    pending
+        .assign(e, |_| {
+            run("ip", &["link", "set", "dev", "a0", "group", "24"]);
+            Ok(())
+        })
+        .unwrap();
 }

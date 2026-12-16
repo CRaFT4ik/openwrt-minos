@@ -135,7 +135,7 @@ fn link_info(data: &[u8], link: &mut Link) -> Result<()> {
     Ok(())
 }
 
-fn link(data: &[u8]) -> Result<(u32, Link)> {
+pub(super) fn link(data: &[u8]) -> Result<(u32, Link)> {
     let attrs = data.get(16..).ok_or(Invalid)?;
     if data[0] != 0 {
         return Err(Invalid);

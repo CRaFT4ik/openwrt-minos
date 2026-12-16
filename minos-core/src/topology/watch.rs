@@ -4,6 +4,7 @@
 //! Never transfer approvals to a new subscription.
 use super::{observe, Error, Inventory, Link, Result};
 use std::{
+    collections::BTreeSet,
     fs::File,
     os::{
         fd::{AsRawFd, FromRawFd, OwnedFd},
@@ -135,7 +136,7 @@ impl Watch {
     }
 }
 
-// Nothing on this dedicated socket is ignorable. Never consume a datagram
+// During ordinary monitoring nothing is ignorable. Never consume a datagram
 // (even from another sender), clear ENOBUFS or enable NETLINK_NO_ENOBUFS.
 // poll reports pending errors even without any readable packets.
 fn quiet(n: i32, events: i16) -> Result<()> {
@@ -154,18 +155,21 @@ pub struct Evidence {
     watch: Option<Watch>,
 }
 impl Evidence {
-    // The expected RTM_NEWLINK invalidates our queue. Only the trusted
-    // writer's exclusion can bridge this transition. Preserve the original
-    // process, namespace and deadline checks through postflight.
+    // The new watch already covers the postflight. Validate the original
+    // queue before transferring authority, even under writer exclusion.
     pub(super) fn finish_change(
         mut self,
         current: &Inventory,
         changes: impl Iterator<Item = (u32, u32)>,
     ) -> Result<()> {
-        self.watch.take().ok_or(Changed)?.scope.check()?;
+        let watch = self.watch.take().ok_or(Changed)?;
+        watch.scope.check()?;
+        let mut pending = BTreeSet::new();
         for (index, group) in changes {
+            pending.insert(index);
             self.inventory.links.get_mut(&index).ok_or(Changed)?.group = group;
         }
+        watch.validate_changes(&mut pending, current)?;
         if self.inventory != *current || boottime()? >= self.expires {
             return Err(Changed);
         }
@@ -210,6 +214,60 @@ impl Evidence {
         next.epoch = self.epoch.clone();
         *self = next;
         Ok(())
+    }
+}
+
+impl Watch {
+    // One datagram per change at most. A down link may produce none.
+    // Reject extra messages, non-kernel traffic, truncation and queue loss.
+    fn validate_changes(&self, pending: &mut BTreeSet<u32>, current: &Inventory) -> Result<()> {
+        let mut buf = vec![0u8; 65536];
+        loop {
+            let size = std::mem::size_of::<libc::sockaddr_nl>() as libc::socklen_t;
+            let mut length = size;
+            // SAFETY: zero initializes sockaddr_nl including padding. Both
+            // buffers are writable for the supplied lengths. MSG_TRUNC's
+            // full datagram length is checked before slicing.
+            let (n, from) = unsafe {
+                let mut from: libc::sockaddr_nl = std::mem::zeroed();
+                let n = libc::recvfrom(
+                    self.socket.as_raw_fd(),
+                    buf.as_mut_ptr().cast(),
+                    buf.len(),
+                    libc::MSG_TRUNC | libc::MSG_DONTWAIT,
+                    (&raw mut from).cast(),
+                    &mut length,
+                );
+                (n, from)
+            };
+            if n < 0 {
+                return if std::io::Error::last_os_error().kind() == std::io::ErrorKind::WouldBlock {
+                    self.wait(Duration::ZERO)
+                } else {
+                    Err(Io)
+                };
+            }
+            if length != size
+                || from.nl_family != libc::AF_NETLINK as libc::sa_family_t
+                || from.nl_pid != 0
+                || from.nl_groups != libc::RTMGRP_LINK as u32
+            {
+                return Err(Changed);
+            }
+            let packet = buf.get(..n as usize).ok_or(Limit)?;
+            if packet.len() < 32
+                || packet[..4] != (n as u32).to_ne_bytes()
+                || packet[4..6] != libc::RTM_NEWLINK.to_ne_bytes()
+                || packet[6..16] != [0; 10]
+                || packet[28..32] != [0; 4]
+            {
+                return Err(Changed);
+            }
+            let (index, link) = super::linux::link(&packet[16..])?;
+            if !pending.remove(&index) || current.links.get(&index) != Some(&link) {
+                return Err(Changed);
+            }
+        }
     }
 }
 
