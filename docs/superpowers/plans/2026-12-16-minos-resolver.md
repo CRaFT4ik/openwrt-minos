@@ -27,19 +27,19 @@
 
 **Files:** minos-core/src/dns/{mod,syntax}.rs, minos-core/tests/dns_syntax.rs
 
-- [ ] Red tests using real generated OpenWrt VM shape with primary, conf-file and conf-dir entries, local, server, no-resolv, resolv-file, IPv4/IPv6 ports, special local domains, underscore exceptions, invalid and ambiguous forms and unknown forwarding directives.
-- [ ] Implement bounded typed parsing with explicit includes and no filesystem access. Preserve meaningful order and reject unaccounted external upstreams. Ensure local-only exceptions handled with no accidental expansion. Verify and commit.
+- [x] Red tests using real generated OpenWrt VM shape with primary, conf-file and conf-dir entries, local, server, no-resolv, resolv-file, IPv4/IPv6 ports, special local domains, underscore exceptions, invalid and ambiguous forms and unknown forwarding directives.
+- [x] Implement bounded typed parsing with explicit includes and no filesystem access. Preserve meaningful order and reject unaccounted external upstreams. Ensure local-only exceptions handled with no accidental expansion. Verify and commit.
 
 ### Task 2. Linux service evidence
 
 **Files:** minos-core/src/dns/{mod,observe}.rs, minos-core/tests/dns_observe.rs, lab/test_dns_observe.py
 
-- [ ] Red tests using process and directory fixtures, symlink/pipe/escape/race, multiple instances, conflicting listeners, missing proxy, changed generations. Test active sockets in isolated namespaces.
-- [ ] Implement bounded safe reads of the actual daemon process and supported includes, /proc identity and TCP/UDP ownership. Detect stale or ambiguous evidence. Preserve redacted diagnostics. Verify and commit.
+- [x] Red tests using process and directory fixtures, symlink/pipe/escape/race, multiple instances, conflicting listeners, missing proxy, changed generations. Test active sockets in isolated namespaces.
+- [x] Implement bounded safe reads of the actual daemon process and supported includes, /proc identity and TCP/UDP ownership. Detect stale or ambiguous evidence. Preserve redacted diagnostics. Verify and commit.
 
 ### Task 3. Connect UCI and live DNS observation
 
 **Files:** minos-core/src/dns/{mod,observe,openwrt}.rs, minos-core/tests/dns_openwrt.rs, minos-core/examples/dns_lab.rs
 
-- [ ] Red tests for UCI and effective configuration with package absent, stopped, automatic, manual, backup servers, endpoint discrepancies, force_dns, bootstrap, ECS, and includes. Confirm unknown ownership fails closed.
-- [ ] Assemble inventory from auditable inputs including explicit external firewall and restart evidence. Use fixed command argument vectors or a narrowly typed adapter. Exercise isolated OpenWrt with a redacted lab driver. Verify and commit.
+- [x] Red tests for UCI and effective configuration with package absent, stopped, automatic, manual, backup servers, endpoint discrepancies, force_dns, bootstrap, ECS, and includes. Confirm unknown ownership fails closed.
+- [x] Assemble inventory from auditable inputs including explicit external firewall and restart evidence. Use fixed command argument vectors or a narrowly typed adapter. Exercise isolated OpenWrt with a redacted lab driver. Verify and commit.
