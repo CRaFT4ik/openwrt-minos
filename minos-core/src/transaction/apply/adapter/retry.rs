@@ -45,7 +45,7 @@ mod tests {
             let mut expires = start + Duration::from_secs(10);
             for seconds in (4..=delay).step_by(4) {
                 let at = start + Duration::from_secs(seconds);
-                let ready = retry_due(at, due, || {
+                let ready = retry_due(at, Some(due), || {
                     require(at < expires)?;
                     expires = at + Duration::from_secs(10);
                     Ok(())
@@ -56,9 +56,21 @@ mod tests {
             // In the guest guard acquisition alone took three seconds.
             assert!(due + Duration::from_secs(3) < expires);
             for at in [start, due] {
-                assert!(retry_due(at, due, || Err(invalid())).is_err());
+                assert!(retry_due(at, Some(due), || Err(invalid())).is_err());
             }
         }
+    }
+    #[test]
+    fn exhaustion_only_retains_verified_direct_and_never_resumes() {
+        let mut b = Backoff::default();
+        let now = Instant::now();
+        for _ in 0..5 {
+            assert!(b.next(now, true).unwrap().is_some());
+        }
+        assert!(b.next(now, true).unwrap().is_none());
+        assert!(b.next(now, false).is_err());
+        assert!(!retry_due(now, None, || Ok(())).unwrap());
+        assert!(retry_due(now, None, || Err(invalid())).is_err());
     }
     #[test]
     fn long_outage_does_not_restart_the_budget() {
@@ -77,7 +89,7 @@ use std::time::{Duration, Instant};
 
 #[derive(Default)]
 pub(super) struct Retry {
-    pub(super) waiting: Option<(Ticket, Instant, PathLoss)>,
+    pub(super) waiting: Option<(Ticket, Option<Instant>, PathLoss)>,
     backoff: Backoff,
 }
 #[derive(Default)]
@@ -88,6 +100,11 @@ struct Backoff {
 impl Backoff {
     fn success(&mut self, now: Instant) {
         self.healthy = Some(now)
+    }
+    fn next(&mut self, now: Instant, direct: bool) -> Result<Option<Instant>> {
+        let at = self.schedule(now);
+        require(at.is_some() || direct)?;
+        Ok(at)
     }
     fn schedule(&mut self, now: Instant) -> Option<Instant> {
         if self
@@ -105,9 +122,13 @@ impl Backoff {
 
 // The wait is longer than the topology lease. Sample on every timer
 // tick, including the due tick before entering a slow guard acquisition.
-fn retry_due(now: Instant, due: Instant, reobserve: impl FnOnce() -> Result<()>) -> Result<bool> {
+fn retry_due(
+    now: Instant,
+    due: Option<Instant>,
+    reobserve: impl FnOnce() -> Result<()>,
+) -> Result<bool> {
     reobserve()?;
-    Ok(now >= due)
+    Ok(due.is_some_and(|at| now >= at))
 }
 
 fn still_down(loss: PathLoss, check: impl FnOnce() -> Result<bool>) -> Result<bool> {
@@ -127,6 +148,17 @@ impl<S: Environment> Adapter<S> {
         verified(live.e.reobserve())?;
         self.current(doc, ticket)
     }
+    fn parked(&mut self, doc: &Document) -> Result<bool> {
+        let before = self.machine.direct_pid(&self.safety)?;
+        if before.is_some() {
+            self.safety.parked_direct(doc)?;
+            require(self.machine.direct_pid(&self.safety)? == before)?;
+            Ok(true)
+        } else {
+            self.safety.quiesce()?;
+            Ok(false)
+        }
+    }
     fn intact(&mut self, doc: &Document, ticket: Ticket) -> Result<()> {
         require(
             self.safety.allow_recovery()
@@ -136,7 +168,8 @@ impl<S: Environment> Adapter<S> {
         )?;
         self.current(doc, ticket)?;
         self.safety.custody(self.machine.log.state(), doc)?;
-        self.safety.services(doc, false)?;
+        let direct = self.machine.direct_pid(&self.safety)?;
+        self.safety.services(doc, direct.is_some())?;
         self.inventory(doc, None)?;
         self.current(doc, ticket)
     }
@@ -173,22 +206,20 @@ impl<S: Environment> Adapter<S> {
             verified(engine.park())?;
         }
         self.active = None;
-        self.safety.quiesce()?;
-        self.wait(ticket, loss)
+        let direct = self.parked(doc)?;
+        self.wait(ticket, loss, direct)
     }
-    fn wait(&mut self, ticket: Ticket, loss: PathLoss) -> Result<()> {
+    fn wait(&mut self, ticket: Ticket, loss: PathLoss, direct: bool) -> Result<()> {
         // Return the independent guard to the watcher between attempts. It
         // remains installed if the last attempt reached the relaunch boundary.
         let live = self.machine.live.as_mut().ok_or_else(invalid)?;
         verified(live.e.reobserve())?;
         self.machine.log.writer.shield = None;
-        let due = self
-            .retry
-            .backoff
-            .schedule(Instant::now())
-            .ok_or_else(invalid)?;
+        let due = self.retry.backoff.next(Instant::now(), direct)?;
         self.retry.waiting = Some((ticket, due, loss));
-        if loss == PathLoss::Exit {
+        if due.is_none() {
+            eprintln!("minos: peer retries exhausted, supervising Direct only");
+        } else if loss == PathLoss::Exit {
             eprintln!("minos: owned engine exited, waiting for recovery")
         } else {
             eprintln!("minos: peer unavailable, waiting for recovery")
@@ -200,14 +231,17 @@ impl<S: Environment> Adapter<S> {
         require(self.active.is_none())?;
         verified(authority.check())?;
         let doc = verified(authority.store().load())?;
-        if !stage(
+        let ready = stage(
             "backoff continuity",
             retry_due(Instant::now(), due, || self.continuity(&doc, ticket)),
-        )? {
+        )?;
+        let retained = self.machine.direct_pid(&self.safety)?.is_some();
+        if !ready && !retained {
             return Ok(());
         }
-        self.retry.waiting = None;
-        eprintln!("minos: checking guard for recovery");
+        if ready {
+            eprintln!("minos: checking guard for recovery");
+        }
         stage(
             "guard acquisition",
             attach(&mut self.machine.log, &self.safety),
@@ -217,7 +251,17 @@ impl<S: Environment> Adapter<S> {
         require(self.machine.log.writer.shield.is_some())?;
         stage("guard check", self.rescue())?;
         stage("policy verification", self.intact(&doc, ticket))?;
-        stage("listener check", self.safety.quiesce())?;
+        let direct = stage("listener check", self.parked(&doc))?;
+        require(direct == retained)?;
+        if !ready {
+            // The independently owned Direct service needs fresh kernel
+            // evidence on every tick, even after the last peer retry.
+            self.continuity(&doc, ticket)?;
+            verified(authority.check())?;
+            self.machine.log.writer.shield = None;
+            return Ok(());
+        }
+        self.retry.waiting = None;
         verified(authority.check())?;
         let mark = self.machine.log.state().get(Incumbent)?.policy.socket;
         // A peer that returns during a failed TLS attempt can no longer be
@@ -229,7 +273,7 @@ impl<S: Environment> Adapter<S> {
         )? {
             self.rescue()?;
             verified(authority.check())?;
-            return stage("retry scheduling", self.wait(ticket, loss));
+            return stage("retry scheduling", self.wait(ticket, loss, direct));
         }
         for index in 0..2 {
             stage("engine continuity", self.continuity(&doc, ticket))?;

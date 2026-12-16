@@ -41,6 +41,57 @@ mod tests {
         assert!(!admitted(&d, true));
     }
     #[test]
+    fn only_enabled_explicit_direct_listeners_are_independent() {
+        let mut d = doc();
+        d.profiles[0].fallback = Path::Node("peer".into());
+        let build = |d: &Document| {
+            dispatch::Prepared::new(
+                d,
+                transit::Policy {
+                    internal: vec![transit::Link {
+                        dev: "br-test".into(),
+                        network: "192.0.2.0".parse().unwrap(),
+                        prefix: 24,
+                    }],
+                    ..Default::default()
+                },
+                transit::Inventory::default(),
+                vec![],
+                true,
+            )
+            .unwrap()
+            .bind_controller(settings(d), &[], |_| None, &[], Some(&health()))
+            .unwrap()
+        };
+        let mut extra = d.listeners[0].clone();
+        extra.id = "independent".into();
+        extra.port = 10802;
+        extra.route = Path::Direct;
+        d.listeners.push(extra);
+        for kind in [ListenerKind::Mixed, ListenerKind::Http] {
+            d.listeners[1].kind = kind;
+            assert!(admitted(&d, true));
+            let bound = build(&d);
+            assert!(!bound.local().unwrap().ports().any(|p| p == 10802));
+            assert!(bound.local().unwrap().ports().any(|p| p == 10800));
+            assert!(bound.local().unwrap().ports().any(|p| p == 25000));
+            assert!(bound.transit().unwrap().ports().any(|p| p == 24000));
+            assert_eq!(bound.direct().unwrap().ports().collect::<Vec<_>>(), [10802]);
+        }
+        d.listeners[1].enabled = false;
+        assert!(build(&d).direct().is_none());
+        d.listeners[1].enabled = true;
+        d.listeners[1].route = Path::Node("peer".into());
+        assert!(!admitted(&d, true));
+        assert!(build(&d).direct().is_none());
+        d.listeners[1].route = Path::Direct;
+        d.listeners[1].kind = ListenerKind::MixedUdp;
+        assert!(!admitted(&d, true));
+        d.listeners[1].kind = ListenerKind::Http;
+        d.listeners[1].bind = Ipv4Addr::UNSPECIFIED.into();
+        assert!(!admitted(&d, true));
+    }
+    #[test]
     fn require_both_qualified_paths_even_during_block() {
         let mut d = doc();
         for fallback in [Path::Block, Path::Node("peer".into())] {

@@ -51,7 +51,8 @@ fn supported(d: &Document) -> bool {
             || extra.bind != Ipv4Addr::LOCALHOST
             || !matches!(extra.port, 10801 | 10802)
             || extra.auth.is_some()
-            || extra.kind != ListenerKind::Mixed
+            || !(extra.kind == ListenerKind::Mixed
+                || (extra.kind == ListenerKind::Http && extra.port == 10802))
             || !matches!(extra.route, Path::Direct)
         {
             return false;
@@ -202,10 +203,19 @@ fn dns() -> Result<()> {
     let n = s.recv(&mut buf)?;
     require(localhost(&buf[..n], &q))
 }
-fn proxy(port: u16) -> Result<()> {
+fn proxy(l: &crate::model::Listener) -> Result<()> {
+    let port = l.port;
     let mut s = TcpStream::connect_timeout(&(Ipv4Addr::LOCALHOST, port).into(), TIMEOUT)?;
     s.set_read_timeout(Some(TIMEOUT))?;
     s.set_write_timeout(Some(TIMEOUT))?;
+    if l.kind == ListenerKind::Http {
+        // Hostless origin-form request has no forwarding destination.
+        let expected = b"HTTP/1.1 400 Bad Request\r\n";
+        s.write_all(b"GET / HTTP/1.1\r\n\r\n")?;
+        let mut reply = [0; 26];
+        s.read_exact(&mut reply)?;
+        return require(reply == *expected);
+    }
     s.write_all(&[5, 1, 0])?;
     let mut buf = [0; 2];
     s.read_exact(&mut buf)?;
@@ -213,6 +223,9 @@ fn proxy(port: u16) -> Result<()> {
 }
 
 fn vacant(ports: &[u16]) -> Result<()> {
+    vacant_except(ports, &[])
+}
+fn vacant_except(ports: &[u16], retained: &[u16]) -> Result<()> {
     for table in ["tcp", "tcp6", "udp", "udp6"] {
         let mut bytes = String::new();
         fs::File::open(format!("/proc/net/{table}"))?
@@ -222,13 +235,17 @@ fn vacant(ports: &[u16]) -> Result<()> {
         require(bytes.len() < 4 << 20)?;
         for line in bytes.lines().skip(1) {
             let mut fields = line.split_ascii_whitespace();
-            let (_, port) = fields
+            let (ip, port) = fields
                 .nth(1)
                 .and_then(|s| s.split_once(':'))
                 .ok_or_else(invalid)?;
             let state = fields.nth(1).ok_or_else(invalid)?;
             if table.starts_with("udp") || state == "0A" {
-                require(!ports.contains(&verified(u16::from_str_radix(port, 16))?))?;
+                let port = verified(u16::from_str_radix(port, 16))?;
+                require(
+                    !ports.contains(&port)
+                        || (table == "tcp" && ip == "0100007F" && retained.contains(&port)),
+                )?;
             }
         }
     }
@@ -244,6 +261,22 @@ impl Environment for Guest {
         generation: u64,
     ) -> Option<crate::service::runner::Checks> {
         self.checks(policy, generation).ok()
+    }
+    fn parked_direct(&self, doc: &Document) -> Result<()> {
+        self.lease.check()?;
+        require(self.lease.peer.is_some() && !doc.nodes.is_empty() && peer::admitted(doc, true))?;
+        let mut retained = Vec::new();
+        for l in &doc.listeners[1..] {
+            require(l.enabled && matches!(l.route, Path::Direct))?;
+            proxy(l)?;
+            retained.push(l.port);
+        }
+        require(!retained.is_empty())?;
+        vacant_except(
+            &[10800, 10801, 10802, 17991, 17992, 24000, 25000],
+            &retained,
+        )?;
+        self.lease.check()
     }
     fn allow_recovery(&self) -> bool {
         true
@@ -295,7 +328,7 @@ impl Environment for Guest {
         // Both supervisors attest the pinned binaries, live process handles and
         // exact listeners before and after this check. Verify the protocol too.
         for l in &d.listeners {
-            proxy(l.port)?;
+            proxy(l)?;
         }
         // With both probes current, the only possible profile is exact
         // main with no rules and one terminal path. Both process handles
@@ -432,6 +465,10 @@ impl Safety for Guest {
     fn accepted_insecure(&self) -> &[&str] {
         &[]
     }
+    fn direct_engine(&self) -> Result<Supervisor> {
+        self.lease.check()?;
+        verified(supervisor()?.with_transparent_udp(HASH))
+    }
     fn engines(&self) -> Result<(Supervisor, Supervisor)> {
         let engine = || {
             let sup = match self.lease.peer {
@@ -488,6 +525,59 @@ pub(crate) fn open() -> Result<(Store, impl Runtime)> {
 mod tests {
     use super::*;
     use crate::model::{ListenerKind, Route};
+    #[test]
+    #[ignore = "isolated loopback namespace with MINOS_TOOLS/xray-dist"]
+    fn independent_http_during_park() {
+        let assets =
+            std::path::PathBuf::from(std::env::var("MINOS_TOOLS").unwrap()).join("xray-dist");
+        let engine = || {
+            Supervisor::new(assets.join("xray"), assets.clone(), None)
+                .unwrap()
+                .parent_bound()
+        };
+        let mut d = Document {
+            client_vpn: false,
+            ..Document::default()
+        };
+        let mut l = d.listeners[0].clone();
+        l.kind = ListenerKind::Http;
+        l.id = "ddns".into();
+        l.route = Route::Direct;
+        l.port = 10802;
+        d.listeners.push(l);
+        let mut settings = peer::settings(&d);
+        settings.transparent.clear();
+        let bound = dispatch::Prepared::new(
+            &d,
+            transit::Policy::default(),
+            Default::default(),
+            vec![],
+            true,
+        )
+        .unwrap()
+        .bind_controller(settings, &[], |_| None, &[], Some(&peer::health()))
+        .unwrap();
+        let (_, _, mut local, direct) = bound
+            .launch_all(engine(), engine(), Some(engine()), || true, || true)
+            .unwrap();
+        let mut direct = direct.unwrap();
+        let pid = direct.ready(true).unwrap();
+        proxy(&d.listeners[0]).unwrap();
+        proxy(&d.listeners[1]).unwrap();
+        local.park().unwrap();
+        vacant_except(&[10800, 10802], &[10802]).unwrap();
+        assert!(proxy(&d.listeners[0]).is_err());
+        assert!(vacant_except(&[10800, 10802], &[10800]).is_err());
+        proxy(&d.listeners[1]).unwrap();
+        assert_eq!(direct.ready(true).unwrap(), pid);
+        local.resume(|| true).unwrap();
+        proxy(&d.listeners[0]).unwrap();
+        assert_eq!(direct.ready(true).unwrap(), pid);
+        local.stop().unwrap();
+        assert!(direct.ready(false).is_err());
+        direct.stop().unwrap();
+        vacant(&[10800, 10802]).unwrap();
+    }
     #[test]
     fn explicit_policy_subset() {
         let mut d = Document::default();

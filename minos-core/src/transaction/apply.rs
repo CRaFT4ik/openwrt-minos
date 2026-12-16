@@ -86,6 +86,10 @@ trait Safety {
     fn resolve(&self, name: &str) -> Option<std::net::IpAddr>;
     fn accepted_insecure(&self) -> &[&str];
     fn engines(&self) -> Result<(Supervisor, Supervisor)>;
+    /// Opt in only with independently authorized Direct listener ownership.
+    fn direct_engine(&self) -> Result<Supervisor> {
+        Err(invalid())
+    }
     fn qualification(&self, _: &Document) -> Option<crate::model::Health> {
         None
     }
@@ -114,6 +118,7 @@ struct Live {
 struct Running {
     engines: [Supervisor; 2],
     needed: [bool; 2],
+    direct: Option<Supervisor>,
 }
 #[derive(Clone, Copy)]
 struct Transition<'a> {
@@ -141,7 +146,7 @@ impl Machine {
         self.log.writer.check()?;
         fenced(&self.log, s)?;
         if let Some(r) = &mut self.running {
-            for engine in &mut r.engines {
+            for engine in r.engines.iter_mut().chain(&mut r.direct) {
                 verified(engine.stop())?;
             }
             self.running = None;
@@ -379,9 +384,11 @@ impl Machine {
                 ))?;
                 let needed = [bound.transit().is_some(), bound.local().is_some()];
                 let (a, b) = s.engines()?;
-                let (plan, a, b) = verified(bound.launch(
+                let direct = bound.direct().map(|_| s.direct_engine()).transpose()?;
+                let (plan, a, b, direct) = verified(bound.launch_all(
                     a,
                     b,
+                    direct,
                     || {
                         request.authority.check().is_ok()
                             && fenced(&self.log, s).is_ok()
@@ -391,6 +398,7 @@ impl Machine {
                 ))?;
                 self.running = Some(Running {
                     engines: [a, b],
+                    direct,
                     needed,
                 });
                 active = plan;
@@ -481,7 +489,7 @@ impl Machine {
     }
     fn stop_owned(&mut self) {
         if let Some(mut r) = self.running.take() {
-            for engine in &mut r.engines {
+            for engine in r.engines.iter_mut().chain(&mut r.direct) {
                 let _ = engine.stop();
             }
         }
@@ -498,7 +506,17 @@ impl Machine {
                 }
             }
         }
+        if let Some(pid) = self.direct_pid(s)? {
+            require(!ids.contains(&Some(pid)))?;
+        }
         Ok(ids)
+    }
+    fn direct_pid(&mut self, s: &impl Safety) -> Result<Option<u32>> {
+        self.running
+            .as_mut()
+            .and_then(|r| r.direct.as_mut())
+            .map(|engine| verified(engine.ready(s.synced())))
+            .transpose()
     }
     fn route(&mut self, e: &mut Evidence, t: Target, index: usize, add: bool) -> Result<()> {
         let g = self.log.state().get(t)?;

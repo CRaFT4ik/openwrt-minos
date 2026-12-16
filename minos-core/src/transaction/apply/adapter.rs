@@ -40,6 +40,11 @@ pub(super) trait Environment: Safety + Send + 'static {
     fn feed_checks(&self, _: &transit::Policy, _: u64) -> Option<crate::service::runner::Checks> {
         None
     }
+    /// With a separately verified Direct supervisor, prove every other
+    /// endpoint vacant and verify each retained service, including DNS.
+    fn parked_direct(&self, _: &Document) -> Result<()> {
+        Err(invalid())
+    }
     fn allow_recovery(&self) -> bool {
         false
     }

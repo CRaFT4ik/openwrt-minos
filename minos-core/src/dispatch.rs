@@ -56,6 +56,7 @@ pub struct Bound {
     plan: Plan,
     transit: Option<Candidate>,
     local: Option<Candidate>,
+    direct: Option<Candidate>,
 }
 
 impl<'a> Prepared<'a> {
@@ -236,7 +237,68 @@ impl<'a> Prepared<'a> {
                 .map_err(|_| Error::Listener)?,
             )
         };
-        let local = if doc.listeners.iter().any(|l| l.enabled) {
+        // Only a controller qualifying a peer may request independent
+        // continuity. Keep every other listener on its original engine.
+        let mut protected;
+        let mut direct = None;
+        let separate = |l: &crate::model::Listener| {
+            l.enabled
+                && matches!(l.route, crate::model::Route::Direct)
+                && l.bind.is_loopback()
+                && matches!(
+                    l.kind,
+                    crate::model::ListenerKind::Http | crate::model::ListenerKind::Mixed
+                )
+        };
+        let local_doc =
+            if qualification.is_some() && doc.kill_switch && doc.listeners.iter().any(separate) {
+                if !s.loopback_isolated || s.local_fake.is_some() || local_peer.is_some() {
+                    return Err(Error::Unsupported);
+                }
+                protected = doc.clone();
+                protected.listeners.retain(|l| !separate(l));
+                // No peer credentials, probes, profile rules or fallback routes.
+                // Copy complete approved listener records (including auth).
+                let isolated = Document {
+                    revision: doc.revision,
+                    listeners: doc
+                        .listeners
+                        .iter()
+                        .filter(|l| separate(l))
+                        .cloned()
+                        .collect(),
+                    default_dns: doc.default_dns.clone(),
+                    dns: doc.dns.clone(),
+                    ..Document::default()
+                };
+                let inputs = Inputs {
+                    resolver: s.resolver,
+                    transparent: vec![],
+                    fake: None,
+                    peer_fake: None,
+                };
+                direct = Some(
+                    Local {
+                        inputs: &inputs,
+                        health: &isolated.health,
+                        first_private: s.first_private,
+                        probe_ip: s.probe_ip,
+                        first_probe: s.local_probe,
+                        dual_stack: s.dual_stack,
+                    }
+                    .candidate(
+                        &isolated,
+                        &self.policy,
+                        &self.inventory,
+                        |_| None,
+                        &[],
+                    )?,
+                );
+                &protected
+            } else {
+                doc
+            };
+        let local = if local_doc.listeners.iter().any(|l| l.enabled) {
             let inputs = Inputs {
                 resolver: s.resolver,
                 transparent: vec![],
@@ -252,7 +314,7 @@ impl<'a> Prepared<'a> {
                 dual_stack: s.dual_stack,
             };
             Some(engine.candidate_for(
-                doc,
+                local_doc,
                 &self.policy,
                 &self.inventory,
                 pinned,
@@ -272,7 +334,7 @@ impl<'a> Prepared<'a> {
                 reserved.extend(local_doh.iter().map(SocketAddr::port));
             }
         }
-        for engine in transit.iter().chain(local.iter()) {
+        for engine in transit.iter().chain(local.iter()).chain(direct.iter()) {
             if engine.ports().any(|port| reserved.contains(&port)) {
                 return Err(Error::Listener);
             }
@@ -310,6 +372,7 @@ impl<'a> Prepared<'a> {
             plan,
             transit,
             local,
+            direct,
         })
     }
 }
@@ -335,16 +398,31 @@ impl Bound {
         self.local.as_ref()
     }
 
+    pub(crate) fn direct(&self) -> Option<&Candidate> {
+        self.direct.as_ref()
+    }
+
     /// Takes ownership of separate supervisors. On error both are dropped
     /// and the controller must keep the external guard in place.
     pub fn launch(
         self,
+        transit: Supervisor,
+        local: Supervisor,
+        guarded: impl FnMut() -> bool,
+        synced: impl FnMut() -> bool,
+    ) -> Result<(Plan, Supervisor, Supervisor), Fault> {
+        self.launch_all(transit, local, None, guarded, synced)
+            .map(|(plan, a, b, _)| (plan, a, b))
+    }
+    pub(crate) fn launch_all(
+        self,
         mut transit: Supervisor,
         mut local: Supervisor,
+        mut direct: Option<Supervisor>,
         mut guarded: impl FnMut() -> bool,
         mut synced: impl FnMut() -> bool,
-    ) -> Result<(Plan, Supervisor, Supervisor), Fault> {
-        if !guarded() {
+    ) -> Result<(Plan, Supervisor, Supervisor, Option<Supervisor>), Fault> {
+        if self.direct.is_some() != direct.is_some() || !guarded() {
             return Err(Fault::Guard);
         }
         let has_transit = self.transit.is_some();
@@ -356,6 +434,9 @@ impl Bound {
                 engine.stop()?;
             }
         }
+        if let (Some(engine), Some(c)) = (&mut direct, self.direct) {
+            engine.replace(c, &mut guarded, &mut synced)?;
+        }
         if !guarded() {
             return Err(Fault::Guard);
         }
@@ -365,6 +446,9 @@ impl Bound {
         if has_local {
             local.ready(synced())?;
         }
-        Ok((self.plan, transit, local))
+        if let Some(engine) = &mut direct {
+            engine.ready(synced())?;
+        }
+        Ok((self.plan, transit, local, direct))
     }
 }
