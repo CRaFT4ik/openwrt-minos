@@ -423,3 +423,118 @@ fn routing_graph_and_priority_survive_review_with_all_conditions() {
     assert_eq!(d.rules[0].id, "work");
     assert_eq!(d.profiles.len(), 1);
 }
+
+fn reject_row(d: &Document, row: Value) {
+    assert!(
+        matches!(
+            Draft::default().review(d, &request(json!({"row":row}))),
+            Err(Malformed)
+        ),
+        "{row}"
+    );
+}
+#[test]
+fn resolver_edits_validate_hosts_upstreams_and_referenced_profiles() {
+    use minos_core::model::{Node, NodeSettings};
+    let mut d = Document::default();
+    d.nodes.push(Node {
+        id: "exit".into(),
+        subscription: None,
+        settings: NodeSettings::Socks {
+            host: "hidden.example".into(),
+            port: 443,
+            auth: None,
+        },
+    });
+    let mut v = json!({"id":"office","intercept_53":true,"block_853":true,"fake_dns":true,"edns_subnet":"198.51.100.0/24","bootstrap":["192.0.2.1","2001:db8::1"],"hosts":[{"domain":"example.test","addresses":["192.0.2.4","2001:db8::2"]}],"resolver":{"dnsmasq":{"local_doh":["127.0.0.1:5053","[::1]:5054"]}}});
+    let replace =
+        |v: &Value| json!({"section":"dns_profiles","op":"replace","id":"office","value":v});
+    d = approved(
+        &d,
+        json!({"section":"dns_profiles","op":"insert","id":"office","index":1,"value":v}),
+    );
+    assert_eq!(json!(d.public().dns[1]), v);
+    for resolver in [
+        json!({"dnsmasq":{"local_doh":["198.51.100.1:53"]}}),
+        json!({"tunnel_tcp":{"upstream":"192.0.2.1:53","node":"missing"}}),
+        json!({"doh":{"route":"direct"}}),
+    ] {
+        v["resolver"] = resolver;
+        reject_row(&d, replace(&v));
+    }
+    v["resolver"] = json!({"tunnel_tcp":{"upstream":"[2001:db8::a]:53","node":"exit"}});
+    d = approved(&d, replace(&v));
+    assert_eq!(json!(d.public().dns[1]), v);
+    v["resolver"] = json!("system");
+    d = approved(&d, replace(&v));
+    v["hosts"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"domain":"EXAMPLE.test","addresses":["192.0.2.5"]}));
+    reject_row(&d, replace(&v));
+    reject_row(
+        &d,
+        json!({"section":"dns_profiles","op":"remove","id":"local"}),
+    );
+    d = approved(
+        &d,
+        json!({"section":"dns_profiles","op":"remove","id":"office"}),
+    );
+    assert_eq!(d.dns.len(), 1);
+}
+
+#[test]
+fn component_sources_and_enabled_routes_are_explicit() {
+    use minos_core::model::{Node, NodeSettings, UpdateSource::*};
+    let mut d = Document::default();
+    d.nodes.push(Node {
+        id: "shunt".into(),
+        subscription: None,
+        settings: NodeSettings::Shunt {
+            profile: "main".into(),
+        },
+    });
+    let schedule = json!({"check":true,"automatic":false,"weekday":"daily","hour":23,"minute":59,"route":"direct"});
+    let insert = |id: &str| json!({"section":"updates","op":"insert","id":id,"index":0,"value":{"id":id,"schedule":schedule}});
+    reject_row(&d, insert("unknown"));
+    for (id, source) in [
+        ("geoip", Runetfreedom),
+        ("geosite", Runetfreedom),
+        ("minos", SignedPackage),
+        ("xray", SignedPackage),
+        ("geoview", SignedPackage),
+    ] {
+        let row = insert(id);
+        d = approved(&d, row.clone());
+        assert_eq!(json!(d.updates[0].component), id);
+        assert_eq!(d.updates[0].source, source);
+        assert_eq!(json!(d.updates[0].schedule), schedule);
+        reject_row(&d, row);
+    }
+    let mut replace = json!({"section":"updates","op":"replace","id":"minos","value":{"id":"minos","schedule":schedule}});
+    for (key, value) in [
+        ("route", json!("block")),
+        ("route", json!({"node":"shunt"})),
+        ("route", json!({"profile":"main"})),
+        ("hour", json!(24)),
+        ("minute", json!(60)),
+        ("weekday", json!("holiday")),
+    ] {
+        let mut bad = replace.clone();
+        bad["value"]["schedule"][key] = value;
+        reject_row(&d, bad);
+    }
+    replace["value"]["schedule"]["check"] = json!(false);
+    replace["value"]["schedule"]["route"] = json!("block");
+    d = approved(&d, replace.clone());
+    replace["value"]["schedule"]["route"] = json!("direct");
+    replace["value"]["schedule"]["automatic"] = json!(true);
+    reject_row(&d, replace.clone());
+    replace["value"]["schedule"]["check"] = json!(true);
+    replace["value"]["source"] = json!("signed_package");
+    reject_row(&d, replace);
+    assert_eq!(json!(d.updates[2].schedule.route), "block");
+    assert_eq!(json!(d.updates[3].schedule), schedule);
+    d = approved(&d, json!({"section":"updates","op":"remove","id":"minos"}));
+    assert_eq!(d.updates.len(), 4);
+}

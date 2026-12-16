@@ -1135,3 +1135,101 @@ fn oversized_rule_is_never_a_partial_catalog_entry() {
         json!([{"id":"large"}])
     );
 }
+
+#[test]
+fn private_resolvers_and_subscription_sources_survive_same_identity_only() {
+    use minos_core::model::{Node, NodeSettings, Resolver, Subscription};
+    let t = Temp::new();
+    let mut d = Document::default();
+    let mut dns = d.dns[0].clone();
+    dns.id = "secure".into();
+    dns.resolver = Resolver::Doh {
+        endpoint: "https://hidden.example/dns-marker".into(),
+        route: minos_core::model::Route::Direct,
+    };
+    d.dns.push(dns);
+    d.nodes.push(Node {
+        id: "exit".into(),
+        subscription: None,
+        settings: NodeSettings::Socks {
+            host: "hidden.example".into(),
+            port: 443,
+            auth: None,
+        },
+    });
+    let mut schedule = json!({"check":false,"automatic":false,"weekday":"sunday","hour":3,"minute":45,"route":"block"});
+    d.subscriptions.push(Subscription {
+        id: "feed".into(),
+        url: "https://hidden.example/feed-marker".into(),
+        user_agent: Some("agent-marker".into()),
+        hwid: Some("device-marker".into()),
+        schedule: serde_json::from_value(schedule.clone()).unwrap(),
+        filter_mode: 3,
+        include: vec!["include-marker".into()],
+        exclude: vec!["exclude-marker".into()],
+    });
+    let mut store = t.store();
+    store.stage(d, 0).unwrap();
+    store.confirm(1).unwrap();
+    drop(store);
+    let server = t.start(Lab(Prepared::Guarded));
+    let catalog = page(&t, "dns_profiles", 0).unwrap();
+    let mut dns = catalog["items"][1].clone();
+    assert!(!catalog.to_string().contains("hidden"));
+    assert_eq!(dns["resolver"], json!({"doh":{"route":"direct"}}));
+    let subs = page(&t, "subscription_schedules", 0).unwrap();
+    assert_eq!(subs["items"], json!([{"id":"feed","schedule":schedule}]));
+    let review = |base: &str, row: Value| {
+        t.invoke(
+            Method::Review,
+            A,
+            A,
+            json!({"version":1,"base_revision":base,"patch":{"row":row}}),
+        )
+    };
+    let apply = |r: Value| {
+        assert_eq!(r["warnings"], json!(["access_change"]));
+        assert!(!r.to_string().contains("marker"));
+        t.invoke(Method::Submit,A,A,json!({"version":1,"base_revision":r["base_revision"],"edit_id":r["edit_id"],"acknowledge_access":true})).unwrap()["revision"].clone()
+    };
+    let replace =
+        |v: &Value| json!({"section":"dns_profiles","op":"replace","id":"secure","value":v});
+    let mut copy = dns.clone();
+    copy["id"] = json!("copy");
+    for row in [
+        json!({"section":"dns_profiles","op":"remove","id":"secure"}),
+        json!({"section":"dns_profiles","op":"insert","id":"copy","index":1,"value":copy}),
+        json!({"section":"subscription_schedules","op":"remove","id":"feed"}),
+        json!({"section":"subscription_schedules","op":"insert","id":"other","index":0,"value":{"id":"other","schedule":schedule}}),
+    ] {
+        assert_eq!(review("1", row), Err(Error::Malformed));
+    }
+    dns["resolver"] = json!("system");
+    assert_eq!(review("1", replace(&dns)), Err(Error::Malformed));
+    dns["resolver"] =
+        json!({"doh":{"route":{"node":"exit"},"endpoint":"https://hidden.example/foreign"}});
+    assert_eq!(review("1", replace(&dns)), Err(Error::Malformed));
+    dns["resolver"] = json!({"doh":{"route":{"node":"exit"}}});
+    assert_eq!(apply(review("1", replace(&dns)).unwrap()), "2");
+    schedule["weekday"] = json!("friday");
+    schedule["check"] = json!(true);
+    schedule["automatic"] = json!(true);
+    let job = |s: &Value| json!({"section":"subscription_schedules","op":"replace","id":"feed","value":{"id":"feed","schedule":s}});
+    assert_eq!(review("2", job(&schedule)), Err(Error::Malformed));
+    schedule["route"] = json!({"node":"exit"});
+    let mut forged = job(&schedule);
+    forged["value"]["url"] = json!("https://hidden.example/foreign");
+    assert_eq!(review("2", forged), Err(Error::Malformed));
+    assert_eq!(apply(review("2", job(&schedule)).unwrap()), "3");
+    assert_eq!(page(&t, "dns_profiles", 0).unwrap()["items"][1], dns);
+    assert_eq!(
+        page(&t, "subscription_schedules", 0).unwrap()["items"][0]["schedule"],
+        schedule
+    );
+    drop(server);
+    let bytes = fs::read_to_string(t.0.join("data/generation-b")).unwrap();
+    for key in ["agent", "device", "include", "exclude", "dns", "feed"] {
+        assert!(bytes.contains(&format!("{key}-marker")));
+    }
+    assert_eq!(t.store().load().unwrap().subscriptions[0].filter_mode, 3);
+}

@@ -1,5 +1,5 @@
 use super::*;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Serialize)]
 pub struct PublicDocument {
@@ -101,32 +101,7 @@ impl Document {
                     exposure: l.exposure(),
                 })
                 .collect(),
-            dns: self
-                .dns
-                .iter()
-                .map(|d| PublicDns {
-                    id: d.id.clone(),
-                    intercept_53: d.intercept_53,
-                    block_853: d.block_853,
-                    fake_dns: d.fake_dns,
-                    edns_subnet: d.edns_subnet.clone(),
-                    bootstrap: d.bootstrap.clone(),
-                    hosts: d.hosts.clone(),
-                    resolver: match &d.resolver {
-                        Resolver::System => PublicResolver::System,
-                        Resolver::Dnsmasq { local_doh } => PublicResolver::Dnsmasq {
-                            local_doh: local_doh.clone(),
-                        },
-                        Resolver::Doh { route, .. } => PublicResolver::Doh {
-                            route: route.clone(),
-                        },
-                        Resolver::TunnelTcp { upstream, node } => PublicResolver::TunnelTcp {
-                            upstream: *upstream,
-                            node: node.clone(),
-                        },
-                    },
-                })
-                .collect(),
+            dns: self.dns.iter().map(PublicDns::from).collect(),
             subscriptions: self
                 .subscriptions
                 .iter()
@@ -144,7 +119,8 @@ impl Document {
     }
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct PublicDns {
     pub id: String,
     pub intercept_53: bool,
@@ -155,8 +131,8 @@ pub struct PublicDns {
     pub hosts: Vec<Mapping>,
     pub resolver: PublicResolver,
 }
-#[derive(Debug, Serialize)]
-#[serde(rename_all = "snake_case")]
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "snake_case")]
 pub enum PublicResolver {
     System,
     Dnsmasq {
@@ -169,4 +145,31 @@ pub enum PublicResolver {
         upstream: std::net::SocketAddr,
         node: String,
     },
+}
+
+impl From<&DnsProfile> for PublicDns {
+    fn from(d: &DnsProfile) -> Self {
+        Self {
+            id: d.id.clone(),
+            intercept_53: d.intercept_53,
+            block_853: d.block_853,
+            fake_dns: d.fake_dns,
+            edns_subnet: d.edns_subnet.clone(),
+            bootstrap: d.bootstrap.clone(),
+            hosts: d.hosts.clone(),
+            resolver: match &d.resolver {
+                Resolver::System => PublicResolver::System,
+                Resolver::Dnsmasq { local_doh } => PublicResolver::Dnsmasq {
+                    local_doh: local_doh.clone(),
+                },
+                Resolver::Doh { route, .. } => PublicResolver::Doh {
+                    route: route.clone(),
+                },
+                Resolver::TunnelTcp { upstream, node } => PublicResolver::TunnelTcp {
+                    upstream: *upstream,
+                    node: node.clone(),
+                },
+            },
+        }
+    }
 }

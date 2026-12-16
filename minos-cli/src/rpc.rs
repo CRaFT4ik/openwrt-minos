@@ -192,6 +192,10 @@ mod tests {
             .unwrap();
             json!(reply)["items"].clone()
         };
+        assert_eq!(catalog("dns_profiles")[0]["resolver"], "system");
+        assert_eq!(catalog("dns"), json!([{"id":"local"}]));
+        assert_eq!(catalog("subscription_schedules"), json!([]));
+        assert_eq!(catalog("updates"), json!([]));
         assert_eq!(catalog("rules"), json!([]));
         assert_eq!(catalog("rule_ids"), json!([]));
         let mut profile = catalog("route_profiles")[0].clone();

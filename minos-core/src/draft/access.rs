@@ -1,6 +1,9 @@
 //! The access wire format has no field capable of carrying listener credentials.
 use super::{object, present, DraftError, DraftError::*};
-use crate::model::{Acl, Document, Listener, ListenerKind, Profile, Route, Rule};
+use crate::model::{
+    Acl, Component, DnsProfile, Document, Listener, ListenerKind, NodeSettings, Profile, PublicDns,
+    PublicResolver, Resolver, Route, Rule, Schedule, Update, UpdateSource,
+};
 use serde::{Deserialize, Deserializer, Serialize};
 use std::net::IpAddr;
 
@@ -15,6 +18,9 @@ enum Section {
     RuleIds,
     Nodes,
     Dns,
+    DnsProfiles,
+    SubscriptionSchedules,
+    Updates,
 }
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -44,6 +50,8 @@ impl From<&Listener> for Proxy {
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(untagged, deny_unknown_fields)]
 enum Item {
+    Dns(PublicDns),
+    Job { id: String, schedule: Schedule },
     Rule(Rule),
     Profile(Profile),
     Acl(Acl),
@@ -54,7 +62,12 @@ impl Item {
     fn matches(&self, section: Section) -> bool {
         matches!(
             (self, section),
-            (Self::Rule(_), Section::Rules)
+            (Self::Dns(_), Section::DnsProfiles)
+                | (
+                    Self::Job { .. },
+                    Section::SubscriptionSchedules | Section::Updates
+                )
+                | (Self::Rule(_), Section::Rules)
                 | (Self::Profile(_), Section::RouteProfiles)
                 | (Self::Acl(_), Section::Acls)
                 | (Self::Proxy(_), Section::Listeners)
@@ -99,6 +112,68 @@ pub(super) struct Row {
     )]
     value: Option<Item>,
 }
+fn component_id(component: Component) -> &'static str {
+    match component {
+        Component::Geosite => "geosite",
+        Component::Geoip => "geoip",
+        Component::Xray => "xray",
+        Component::Geoview => "geoview",
+        Component::Minos => "minos",
+    }
+}
+
+fn schedule(value: &Item, active: &Document) -> Result<Schedule, DraftError> {
+    let Item::Job { schedule, .. } = value else {
+        return Err(Malformed);
+    };
+    // Mirror the scheduler's concrete transport choices. Keep disabled
+    // jobs representable even when their saved path is currently blocked.
+    if schedule.check {
+        match &schedule.route {
+            Route::Direct => {}
+            Route::Node(id)
+                if active
+                    .nodes
+                    .iter()
+                    .any(|n| n.id == *id && !matches!(n.settings, NodeSettings::Shunt { .. })) => {}
+            _ => return Err(Malformed),
+        }
+    } else if schedule.automatic {
+        return Err(Malformed);
+    }
+    Ok(schedule.clone())
+}
+
+fn dns_profile(value: &Item, old: Option<&DnsProfile>) -> Result<DnsProfile, DraftError> {
+    let Item::Dns(p) = value else {
+        return Err(Malformed);
+    };
+    let resolver = match (&p.resolver, old.map(|d| &d.resolver)) {
+        (PublicResolver::Doh { route }, Some(Resolver::Doh { endpoint, .. })) => Resolver::Doh {
+            endpoint: endpoint.clone(),
+            route: route.clone(),
+        },
+        (PublicResolver::Doh { .. }, _) | (_, Some(Resolver::Doh { .. })) => return Err(Malformed),
+        (PublicResolver::System, _) => Resolver::System,
+        (PublicResolver::TunnelTcp { upstream, node }, _) => Resolver::TunnelTcp {
+            upstream: *upstream,
+            node: node.clone(),
+        },
+        (PublicResolver::Dnsmasq { local_doh }, _) => Resolver::Dnsmasq {
+            local_doh: local_doh.clone(),
+        },
+    };
+    Ok(DnsProfile {
+        id: p.id.clone(),
+        resolver,
+        intercept_53: p.intercept_53,
+        block_853: p.block_853,
+        bootstrap: p.bootstrap.clone(),
+        edns_subnet: p.edns_subnet.clone(),
+        hosts: p.hosts.clone(),
+        fake_dns: p.fake_dns,
+    })
+}
 impl Row {
     // After duplicate-sensitive typed decoding, check the public JSON shape.
     // Serde also accepts positional arrays for structs and objects for unit
@@ -121,14 +196,24 @@ impl Row {
     }
 
     pub(super) fn valid(&self) -> bool {
-        matches!(
-            self.section,
-            Section::Acls | Section::Listeners | Section::Rules | Section::RouteProfiles
-        ) && self.index.is_some() == matches!(self.op, Op::Insert | Op::Move)
+        let editable = match self.section {
+            Section::SubscriptionSchedules => matches!(self.op, Op::Replace),
+            Section::Acls
+            | Section::Listeners
+            | Section::Rules
+            | Section::RouteProfiles
+            | Section::DnsProfiles
+            | Section::Updates => true,
+            _ => false,
+        };
+        editable
+            && self.index.is_some() == matches!(self.op, Op::Insert | Op::Move)
             && self.value.is_some() == matches!(self.op, Op::Insert | Op::Replace)
             && self.value.as_ref().is_none_or(|v| {
                 v.matches(self.section)
                     && match v {
+                        Item::Dns(d) => d.id == self.id,
+                        Item::Job { id, .. } => *id == self.id,
                         Item::Rule(r) => r.id == self.id,
                         Item::Profile(p) => p.id == self.id,
                         Item::Acl(a) => a.id == self.id,
@@ -146,6 +231,47 @@ impl Row {
         }
         let mut d = active.clone();
         match self.section {
+            Section::DnsProfiles => {
+                if matches!(self.op, Op::Remove)
+                    && active
+                        .dns
+                        .iter()
+                        .any(|p| p.id == self.id && matches!(p.resolver, Resolver::Doh { .. }))
+                {
+                    return Err(Malformed);
+                }
+                self.edit(&mut d.dns, |p| &p.id, dns_profile)?;
+            }
+            Section::SubscriptionSchedules => self.edit(
+                &mut d.subscriptions,
+                |s| &s.id,
+                |value, old| {
+                    let mut job = old.ok_or(Malformed)?.clone();
+                    job.schedule = schedule(value, active)?;
+                    Ok(job)
+                },
+            )?,
+            Section::Updates => self.edit(
+                &mut d.updates,
+                |u| component_id(u.component),
+                |value, _| {
+                    let component = Component::deserialize(serde::de::value::StrDeserializer::<
+                        serde::de::value::Error,
+                    >::new(&self.id))
+                    .map_err(|_| Malformed)?;
+                    let source = match component {
+                        Component::Geosite | Component::Geoip => UpdateSource::Runetfreedom,
+                        Component::Xray | Component::Geoview | Component::Minos => {
+                            UpdateSource::SignedPackage
+                        }
+                    };
+                    Ok(Update {
+                        component,
+                        source,
+                        schedule: schedule(value, active)?,
+                    })
+                },
+            )?,
             Section::Rules => self.edit(
                 &mut d.rules,
                 |r| &r.id,
@@ -274,7 +400,9 @@ mod pages {
                 Section::Profiles | Section::RouteProfiles => d.profiles.len(),
                 Section::Rules | Section::RuleIds => d.rules.len(),
                 Section::Nodes => d.nodes.len(),
-                Section::Dns => d.dns.len(),
+                Section::Dns | Section::DnsProfiles => d.dns.len(),
+                Section::Updates => d.updates.len(),
+                Section::SubscriptionSchedules => d.subscriptions.len(),
             };
             if offset > total {
                 return Err(Malformed);
@@ -284,6 +412,15 @@ mod pages {
             let mut remaining = crate::draft::MAX_REPLY - 256;
             for i in offset..total.min(offset + PAGE) {
                 let item = match section {
+                    Section::DnsProfiles => Item::Dns(PublicDns::from(&d.dns[i])),
+                    Section::SubscriptionSchedules => Item::Job {
+                        id: d.subscriptions[i].id.clone(),
+                        schedule: d.subscriptions[i].schedule.clone(),
+                    },
+                    Section::Updates => Item::Job {
+                        id: component_id(d.updates[i].component).into(),
+                        schedule: d.updates[i].schedule.clone(),
+                    },
                     Section::Rules => Item::Rule(d.rules[i].clone()),
                     Section::RouteProfiles => Item::Profile(d.profiles[i].clone()),
                     Section::RuleIds => Item::Reference {
@@ -326,6 +463,7 @@ mod pages {
                 && self.total
                     <= match self.section {
                         Section::Nodes | Section::Acls | Section::Rules | Section::RuleIds => 1024,
+                        Section::Updates => 5,
                         _ => 128,
                     }
                 && self.offset <= self.total
