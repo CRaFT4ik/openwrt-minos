@@ -206,6 +206,8 @@ impl Receipt {
     /// Production only. Supply the previous receipt for replacement, or
     /// establish absence under lock. Also verify both foreign inventories,
     /// RPDB barriers and attestations independently under that lock.
+    /// An error can follow a successful kernel commit. Retain the independent
+    /// barrier and re-inventory before recovery. Never assume rollback.
     pub fn install_pinned(
         plan: &Plan,
         scope: Scope,

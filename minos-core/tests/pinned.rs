@@ -3,6 +3,7 @@ use minos_core::{
     dispatch::Settings,
     firewall::{Controller, Error, Receipt, Scope},
     model::*,
+    rpdb,
     topology::{policy::*, Inventory, Watch},
     transit,
     xray::{Origin, Transparent},
@@ -221,15 +222,8 @@ fn run(roles: &[(&str, Role)], stage: &str) {
     assert!(Receipt::check_pinned(&offline, SCOPE, &mut Lab, &mut e, None).is_err());
     assert!(Receipt::check_pinned(plan, SCOPE, &mut Lab, &mut acquire(), None).is_err());
     Receipt::check_pinned(plan, SCOPE, &mut Lab, &mut e, None).unwrap();
-    if matches!(stage, "live" | "rpdb" | "stale") {
-        for argv in &plan.rpdb {
-            assert_eq!(argv[0], "ip");
-            assert!(Command::new("ip")
-                .args(&argv[1..])
-                .status()
-                .unwrap()
-                .success());
-        }
+    if matches!(stage, "live" | "rpdb" | "stale" | "replace") {
+        apply_rpdb(plan);
     }
     assert!(Receipt::install_with_retirement(plan, SCOPE, &mut Lab).is_err());
     assert!(Receipt::install_pinned(plan, SCOPE, &mut Lab, &mut acquire(), None).is_err());
@@ -255,15 +249,25 @@ fn run(roles: &[(&str, Role)], stage: &str) {
         Receipt::verify_retirement(&proof, &receipt.bytes(), SCOPE, &mut Lab).unwrap();
     }
     if stage == "replace" {
+        checkpoint("guarded");
         let next = Scope {
             generation: 2,
             ..SCOPE
         };
+        let approved = resolve(e.inventory(), &doc, intent(e.inventory(), roles)).unwrap();
+        let journal =
+            rpdb::Journal::full(approved.policy(), &rpdb::observe().unwrap().links).unwrap();
+        let inv = journal
+            .reinspect_under_lock(rpdb::Evidence {
+                nft: receipt
+                    .reopen_pinned(SCOPE, &Lab.readback().unwrap(), &mut e)
+                    .unwrap(),
+                lifetime_verified: true,
+                reserved_bits: 0,
+            })
+            .unwrap();
+        assert_eq!(inv.owned, plan.rpdb);
         doc.kill_switch = false;
-        let inv = transit::Inventory {
-            nft: transit::Nft::OwnedGuarded,
-            ..Default::default()
-        };
         let wrong = transit::Inventory {
             nft: transit::Nft::Owned,
             ..Default::default()
@@ -283,6 +287,29 @@ fn run(roles: &[(&str, Role)], stage: &str) {
             .prepare(&doc, intent(e.inventory(), roles), inv, true)
             .unwrap();
         assert!(Receipt::install_pinned(prep.guarded(), next, &mut Lab, &mut e, None).is_err());
+        Receipt::check_pinned(
+            prep.guarded(),
+            next,
+            &mut Lab,
+            &mut e,
+            Some((&receipt, SCOPE)),
+        )
+        .unwrap();
+        let removals: Vec<_> = prep
+            .guarded()
+            .rpdb
+            .iter()
+            .map(|args| args.join(" "))
+            .collect();
+        assert_eq!(
+            removals,
+            [
+                "ip -4 rule del priority 15 prohibit protocol 242",
+                "ip -6 rule del priority 15 prohibit protocol 242"
+            ]
+        );
+        apply_rpdb(prep.guarded());
+        checkpoint("nft-only");
         let (second, _) = Receipt::install_pinned(
             prep.guarded(),
             next,
@@ -291,6 +318,7 @@ fn run(roles: &[(&str, Role)], stage: &str) {
             Some((&receipt, SCOPE)),
         )
         .unwrap();
+        checkpoint("opted-out");
         let current = Lab.readback().unwrap();
         assert!(receipt.reopen_pinned(SCOPE, &current, &mut e).is_err());
         assert!(matches!(
@@ -312,5 +340,23 @@ impl minos_core::firewall::RetirementController for Lab {
             );
         }
         Ok(())
+    }
+}
+
+fn checkpoint(phase: &str) {
+    eprintln!("{phase}");
+    let mut line = String::new();
+    std::io::stdin().read_line(&mut line).unwrap();
+    assert_eq!(line, "continue\n");
+}
+
+fn apply_rpdb(plan: &transit::Plan) {
+    for argv in &plan.rpdb {
+        assert_eq!(argv[0], "ip");
+        assert!(Command::new("ip")
+            .args(&argv[1..])
+            .status()
+            .unwrap()
+            .success());
     }
 }

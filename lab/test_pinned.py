@@ -1,6 +1,7 @@
 """Run only in an outer disposable network namespace."""
 import json
 import os
+import select
 import subprocess
 import time
 import unittest
@@ -110,9 +111,12 @@ for source,target in [('192.0.2.6','198.51.100.1'),('2001:db8:2::2','2001:db8:4:
         self.send("wan", 11005, 8443)
         self.send("wan", 11006, 8444)
         self.install("rpdb")
+        before = self.counts()[3]
         self.send("docker", 8000, 11005)
+        accepted = self.counts()[3]
+        self.assertEqual(accepted - before, 2)
         self.send("docker", 8000, 11006)
-        self.assertEqual(self.counts()[3], 2)
+        self.assertEqual(self.counts()[3] - accepted, 0)
 
     def test_live(self):
         self.install("live")
@@ -144,7 +148,47 @@ for source,target in [('192.0.2.6','198.51.100.1'),('2001:db8:2::2','2001:db8:4:
         self.install("stale")
 
     def test_opt_out(self):
-        self.install("replace")
+        # Count actual WAN peer delivery for protected and bypass traffic.
+        self.net.run("wan", ["nft", """
+table inet delivery {
+ chain input {
+ type filter hook input priority filter;
+ ip saddr 192.0.2.6 udp dport 444 counter
+ ip6 saddr 2001:db8:2::2 udp dport 444 counter
+ ip saddr 192.0.2.6 udp dport 443 counter
+ ip6 saddr 2001:db8:2::2 udp dport 443 counter
+ }
+}
+"""])
+        args = ["ip", "netns", "exec", self.net.names["router"], "env",
+                "PIN_STAGE=replace", os.environ["MINOS_PIN_LAB"],
+                "--ignored", "--exact", "kernel", "--nocapture"]
+        with subprocess.Popen(args, stdin=subprocess.PIPE, stderr=subprocess.PIPE,
+                              stdout=subprocess.PIPE, text=True) as proc:
+            try:
+                for step, phase in enumerate(["guarded", "nft-only", "opted-out"], 1):
+                    self.assertTrue(select.select([proc.stderr], [], [], 5)[0])
+                    self.assertEqual(proc.stderr.readline().strip(), phase)
+                    for family in ["-4", "-6"]:
+                        rule = self.net.run("router", ["ip", family, "rule", "show",
+                                                       "priority", "15"])
+                        self.assertEqual("prohibit" in rule.stdout, step == 1)
+                    self.send("docker", 11300 + step, 444)
+                    self.send("docker", 11400 + step, 443)
+                    time.sleep(.15)
+                    listing = self.net.run("wan", "nft -nj list table inet delivery".split())
+                    packets = [v["counter"]["packets"]
+                               for entry in json.loads(listing.stdout)["nftables"]
+                               for v in entry.get("rule", {}).get("expr", []) if "counter" in v]
+                    self.assertEqual(packets, [int(step == 3)] * 2 + [step] * 2)
+                    proc.stdin.write("continue\n")
+                    proc.stdin.flush()
+                stdout, stderr = proc.communicate(timeout=5)
+                self.assertEqual(proc.returncode, 0, stdout + stderr)
+                self.assertIn("1 passed", stdout)
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
 
     def test_router(self):
         self.install("live")
