@@ -32,19 +32,19 @@
 
 **Files:** minos-core/src/{lib,transaction}.rs, minos-core/src/transaction/{run,linux,lock}.rs, minos-core/src/rpdb/classify.rs, minos-core/src/firewall/receipt.rs, minos-core/tests/transaction.rs, lab/test_transaction.py
 
-- [ ] Negative tests for forged plan, command mutation, namespace mismatch, failed or blocked pipes, late stderr, truncated outputs, process timeout and uncertain commit. Test real nft, ip and kernel verification inside disposable namespaces.
-- [ ] Add controller-private adapters for fixed bounded tool execution, nft check, echo+readback, bounded single-writer lifetime lock and individual typed group, route and rule operations and inverses. No validated type may be constructed out of arbitrary command lines. Preserve external evidence and restrict deletion. Verify ARM. Commit.
+- [x] Negative tests for forged plan, command mutation, namespace mismatch, failed or blocked pipes, late stderr, truncated outputs, process timeout and uncertain commit. Test real nft, ip and kernel verification inside disposable namespaces.
+- [x] Add controller-private adapters for fixed bounded tool execution, nft check, echo+readback, bounded single-writer lifetime lock and individual typed group, route and rule operations and inverses. No validated type may be constructed out of arbitrary command lines. Preserve external evidence and restrict deletion. Verify ARM. Commit.
 
 ### Task 2. Crash-consistent journal and ownership
 
 **Files:** minos-core/src/transaction{.rs,/journal.rs,/recover.rs}, minos-core/tests/journal.rs
 
-- [ ] Red tests for pending, active and degraded states, malformed files, lock competition, old receipts, partial operation and replay under rollback. Avoid relying on an echo that might not have reached persistent storage before a crash.
-- [ ] Implement a bounded journal with repair and controller-private transitions. Test kill between write, sync, rename and directory sync and attempts to take lifetime lock from competing controllers. Never open on indeterminate evidence. Reject previous boot and different namespace. Keep running evidence and retired identity separate. Support pending commit uncertainty. Verify ARM. Commit.
+- [x] Red tests for pending, active and degraded states, malformed files, lock competition, old receipts, partial operation and replay under rollback. Avoid relying on an echo that might not have reached persistent storage before a crash.
+- [x] Implement a bounded journal with repair and controller-private transitions. Test kill between write, sync, rename and directory sync and attempts to take lifetime lock from competing controllers. Never open on indeterminate evidence. Reject previous boot and different namespace. Keep running evidence and retired identity separate. Support pending commit uncertainty. Verify ARM. Commit.
 
 ### Task 3. Staged transition and reconciliation
 
 **Files:** minos-core/src/transaction{.rs,/journal.rs,/apply.rs}, minos-core/tests/transaction.rs, lab/test_transaction.py
 
-- [ ] TDD partial kernel operations and service failure during protected reconciliation. Exercise Kill Switch toggles with packet capture throughout, lost netifd RPDB, fw4 reload and global flush in disposable tests.
-- [ ] Implement protected sequence and integrate the journal with recovery and controller-private apply APIs. Handle session/engine cleanup under barrier before tightening ACL. Never open on indeterminate evidence. Verify kernel + ARM with test-only fixtures, request branch review.
+- [x] TDD partial kernel operations and service failure during protected reconciliation. Exercise Kill Switch toggles with packet capture throughout, lost netifd RPDB, fw4 reload and global flush in disposable tests.
+- [x] Implement protected sequence and integrate the journal with recovery and controller-private apply APIs. Handle session/engine cleanup under barrier before tightening ACL. Never open on indeterminate evidence. Verify kernel + ARM with test-only fixtures, request branch review.
