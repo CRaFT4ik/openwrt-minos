@@ -98,6 +98,11 @@ impl Writer {
         let entry = if add { &post } else { &pre };
         let req = Request::routing(entry, index, add)?;
         let mut before = exact(&pre)?;
+        // The pre-state may not refer to this device yet. Validate the
+        // new bindings against the same live inventory before sending.
+        if add && post.inspect(&before)?.missing() != [index] {
+            return Err(Conflict);
+        }
         e.check()?;
         self.send(req)?;
         let mut after = exact(&post)?;

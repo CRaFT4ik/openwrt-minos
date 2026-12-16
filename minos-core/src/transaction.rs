@@ -47,6 +47,9 @@ mod tests {
             ],
             ..Default::default()
         };
+        ip(&["link", "add", "b1", "type", "bridge"]);
+        ip(&["link", "set", "b1", "addrgenmode", "none"]);
+        ip(&["link", "set", "b1", "up"]);
         let mut e = Watch::subscribe().unwrap().acquire().unwrap();
         let id = *e
             .inventory()
@@ -73,6 +76,21 @@ mod tests {
         admission.verify(&mut e).unwrap();
         assert!(ip(&["link", "show", "dev", "b0"]).contains("456789"));
         let links = rpdb::observe().unwrap().links;
+        let mut stale = links.clone();
+        let other = *links.iter().find(|(_, n)| n.as_str() == "b1").unwrap().0;
+        stale.insert(id, "b1".into());
+        stale.insert(other, "b0".into());
+        // Each internal route is the first owned entry referring to b0.
+        for index in [15, 9] {
+            let before = rpdb::observe().unwrap();
+            assert!(writer
+                .routing(&mut e, &p, &stale, &[], index, true)
+                .is_err());
+            assert!(
+                before == rpdb::observe().unwrap(),
+                "stale route {index} changed inventory"
+            );
+        }
         let mut owned = vec![];
         for i in 0..18 {
             writer
