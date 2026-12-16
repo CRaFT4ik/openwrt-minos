@@ -26,12 +26,12 @@
 
 **Files:** minos-core/src/xray/runtime.rs, lab/services.py, lab/test_transit.py, minos-core/tests/runtime.rs
 
-- [ ] Red tests demonstrating first-route reuse on Xray 26.11.9 with cone enabled. Reproduce both directions. Assert the real supervisor uses the same safe setting.
-- [ ] Configure sanitized launch for per-destination decisions. Ensure regressions actually exercise the process option. Recheck local mixed UDP and private config. Commit.
+- [x] Red tests demonstrating first-route reuse on Xray 26.11.9 with cone enabled. Reproduce both directions. Assert the real supervisor uses the same safe setting.
+- [x] Configure sanitized launch for per-destination decisions. Ensure regressions actually exercise the process option. Recheck local mixed UDP and private config. Commit.
 
 ### Task 2. Capability admission
 
 **Files:** minos-core/src/xray/{runtime,capability}.rs, minos-core/tests/runtime.rs, lab/test_xray_runtime.py
 
-- [ ] Require an operator-trusted digest for a behaviorally certified engine before accepting transparent UDP, use the same verified executable through launch. Test missing and mismatched digest, pathname swap, replacement at update and rollback. Ensure version strings alone confer no trust.
-- [ ] Check fresh installation, failure and recovery with a lab binary. Store no user-supplied digest in configuration. A later update controller will issue proof from isolated tests or a signed compatibility manifest. Keep proofs out of the web API. Ensure no path-based execution gap. Commit and request whole-branch review.
+- [x] Require an operator-trusted digest for a behaviorally certified engine before accepting transparent UDP, use the same verified executable through launch. Test missing and mismatched digest, pathname swap, replacement at update and rollback. Ensure version strings alone confer no trust.
+- [x] Check fresh installation, failure and recovery with a lab binary. Store no user-supplied digest in configuration. A later update controller will issue proof from isolated tests or a signed compatibility manifest. Keep proofs out of the web API. Ensure no path-based execution gap. Commit and request whole-branch review.
