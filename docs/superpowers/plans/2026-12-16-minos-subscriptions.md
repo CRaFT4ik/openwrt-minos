@@ -29,12 +29,12 @@
 
 **Files:** minos-core/src/{lib,subscription}.rs, minos-core/src/subscription/{parse,filter}.rs, minos-core/src/import/passwall.rs, minos-core/tests/subscription.rs, related model and import fixtures
 
-- [ ] TDD hostile and valid inputs, reference filter truth table, inherited settings including backwards compatibility, secrets, realistic escaped VLESS, oversized and truncated raw and base64 feeds. Verify native and ARM tests.
-- [ ] Implement strict supported feed decoding, import of effective filter settings and typed validation without side effects. Keep remote data private. Commit.
+- [x] TDD hostile and valid inputs, reference filter truth table, inherited settings including backwards compatibility, secrets, realistic escaped VLESS, oversized and truncated raw and base64 feeds. Verify native and ARM tests.
+- [x] Implement strict supported feed decoding, import of effective filter settings and typed validation without side effects. Keep remote data private. Commit.
 
 ### Task 2. Reconcile and stage refreshes
 
 **Files:** minos-core/src/subscription{.rs,/refresh.rs}, minos-core/src/store.rs, minos-core/tests/{subscription,refresh}.rs, lab/test_refresh.py as needed
 
-- [ ] TDD graph preservation with synthetic imported documents, duplicate identity, insecure settings, endpoint loss, manual overrides, secret rotation, stale store and interrupted stage. Test check-only and idempotent refresh. Exercise isolated Xray and ARM64.
-- [ ] Implement pure typed reconciliation, bounded secret-free preview and conditional stage with exact revision, explicit source provenance and downstream validation gates. Preserve the prior graph until separately confirmed. Commit and request branch review.
+- [x] TDD graph preservation with synthetic imported documents, duplicate identity, insecure settings, endpoint loss, manual overrides, secret rotation, stale store and interrupted stage. Test check-only and idempotent refresh. Exercise isolated Xray and ARM64.
+- [x] Implement pure typed reconciliation, bounded secret-free preview and conditional stage with exact revision, explicit source provenance and downstream validation gates. Preserve the prior graph until separately confirmed. Commit and request branch review.
