@@ -167,7 +167,7 @@ test('DNS inventory separates local configuration from transport and lists excep
 	assert.match(await section.innerText(),/резервная копия/);
 	assert.doesNotMatch(await section.innerText(),/Назначения совпадают/);
 	assert.ok(await section.evaluate(s=>s.scrollWidth<=s.clientWidth+1));
-	await p.evaluate(()=>Object.assign(dnsState,{state:'mismatch',proxy:'absent',path:'system',listeners:0,automatic:false,ecs:0,backup:false,force_dns:false}));
+	await p.evaluate(()=>Object.assign(dnsState,{state:'mismatch',proxy:'absent',path:'system',listeners:0,bootstrap:0,automatic:false,ecs:0,backup:false,force_dns:false}));
 	await poll(p);
 	assert.match(await section.innerText(),/не установлен/);
 	assert.doesNotMatch(await section.innerText(),/Назначения совпадают|ECS · 1/);
@@ -181,7 +181,8 @@ test('DNS inventory suppresses placeholder and stale or malformed counts',async 
 	assert.doesNotMatch(await section.innerText(),/ECS|Запущен|Прямые исключения/);
 	for(const patch of [{revision:'99'},{proxy:'private.example'},{exceptions:-1},{ecs:1.5},{reason:'https://private.example'},
 		{listeners:17},{servers:129},{exceptions:4097},{ecs:17},{bootstrap:513},{proxy:'absent'},{automatic:true},
-		{force_dns:true},{backup:true},{no_resolv:false},{servers:2},{intent:'tunnel'}]){
+		{force_dns:true},{backup:true},{no_resolv:false},{servers:2},{intent:'tunnel'},
+		{state:'unconfirmed',proxy:'absent',listeners:0},{bootstrap:0},{ecs:4},{state:'mismatch',backup:true}]){
 		await p.evaluate(patch=>window.resolverReply=()=>({result:{...dnsState,state:'aligned',reason:'none',...patch}}),patch);
 		await poll(p);
 		assert.match(await section.innerText(),/Нет актуальных данных/);

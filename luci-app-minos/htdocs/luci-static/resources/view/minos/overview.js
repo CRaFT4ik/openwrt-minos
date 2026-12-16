@@ -224,6 +224,10 @@ function resolverPanel() {
 			!count(r.servers,128) || !count(r.listeners,16) || !count(r.exceptions,4096) ||
 			!count(r.bootstrap,512) || !count(r.ecs,16) ||
 			(r.listeners>0)!==(r.proxy==='running') || (r.servers===0)!==(r.path==='unknown') ||
+			r.backup!==(r.automatic && r.proxy==='running') ||
+			(r.proxy==='running' && (r.ecs>r.listeners || r.bootstrap<r.listeners || r.bootstrap>32*r.listeners)) ||
+			(r.proxy==='stopped' && !r.bootstrap) ||
+			(r.proxy==='absent' && (r.bootstrap || r.ecs || r.automatic || r.force_dns)) ||
 			![r.no_resolv,r.automatic,r.backup,r.force_dns].every(b=>typeof b==='boolean')) throw 'malformed';
 		const aligned = r.intent==='system' && r.path==='system' ||
 			r.intent==='local' && r.path==='local' && r.no_resolv && r.servers===r.listeners;
