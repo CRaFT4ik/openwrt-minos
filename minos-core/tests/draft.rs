@@ -574,6 +574,9 @@ fn single_manual_link_is_private_and_strict() {
         Some(json!({"link":VISION_SOURCE.replace("security=reality","security=tls")})),
         Some(json!({"link":VISION_SOURCE.replace("&sid","&allowInsecure=true&sid")})),
         Some(json!({"link":format!("{VISION_SOURCE}\n{VISION_SOURCE}")})),
+        Some(
+            json!({"link":format!("{VISION_SOURCE} {}", VISION_SOURCE.split('#').next().unwrap())}),
+        ),
         Some(json!({"link":format!("{VISION_SOURCE}\n")})),
     ] {
         assert!(matches!(insert(private), Err(Malformed)));

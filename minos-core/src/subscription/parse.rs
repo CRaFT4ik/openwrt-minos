@@ -145,6 +145,15 @@ pub(crate) fn manual_link(line: &str) -> Option<Vision> {
     if line.len() > MAX_LINE || line.chars().any(char::is_control) {
         return None;
     }
+    // Password inputs fold pasted newlines, even inside a fragment.
+    if line
+        .strip_prefix("vless://")?
+        .as_bytes()
+        .windows(8)
+        .any(|w| w.eq_ignore_ascii_case(b"vless://"))
+    {
+        return None;
+    }
     parse_link(line).map(|(v, _)| v)
 }
 

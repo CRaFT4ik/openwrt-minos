@@ -57,7 +57,8 @@ return baseclass.extend({
 				const raw = secret.value.trim();
 				secret.value = '';
 				if (!raw) throw 'invalid';
-				if (k==='vless' && raw.startsWith('vless://')) return {private:{link:raw}};
+				if (k==='vless' && raw.startsWith('vless://') && !/vless:\/\//i.test(raw.slice(8)))
+					return {private:{link:raw}};
 				if (k==='feed' && raw.startsWith('https://')) return {private:{url:raw}};
 				if (k==='socks' && /^\d{1,5}$/.test(port.value) && +port.value>0 && +port.value<=65535)
 					return {private:{host:raw,port:Number(port.value)}};
