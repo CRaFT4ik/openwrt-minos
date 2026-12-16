@@ -1,0 +1,15 @@
+{
+	"admin/services/minos": {
+		"title": "Minos",
+		"order": 60,
+		"action": {
+			"type": "view",
+			"path": "minos/overview"
+		},
+		"depends": {
+			"acl": [
+				"minos-read"
+			]
+		}
+	}
+}

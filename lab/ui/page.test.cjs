@@ -1,0 +1,243 @@
+// Offline Chromium, cached LuCI loader, synthetic RPC only.
+const { test, before, after } = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
+const { chromium } = require('playwright-core');
+const app = 'luci-app-minos/htdocs/luci-static/resources/';
+const revision = '9007199254740993';
+const asset = file => path.join(process.env.MINOS_LUCI_CSS, file);
+let browser;
+before(async () => {
+	browser = await chromium.launch({ executablePath: process.env.CHROMIUM_PATH,
+		args: ['--disable-background-networking', '--host-resolver-rules=MAP * ~NOTFOUND'] });
+});
+after(() => browser?.close());
+
+test('menu entry needs read permission', () => {
+	const menu = JSON.parse(fs.readFileSync('luci-app-minos/root/usr/share/luci/menu.d/luci-app-minos.json'));
+	const entry = menu['admin/services/minos'];
+	assert.deepEqual(entry.action, { type: 'view', path: 'minos/overview' });
+	assert.deepEqual(entry.depends, { acl: ['minos-read'] });
+});
+
+async function open(t, { width = 1100, missing = '', mode = '' } = {}) {
+	const p = await browser.newPage({ viewport: { width, height: 800 }, locale: 'ru' });
+	t.after(() => p.close());
+	p.setDefaultTimeout(2500);
+	await p.route('**/*', route => route.abort());
+	await p.setContent('<!doctype html><html lang="ru"><body><div class="container" id="maincontent"><div id="view"></div></div></body></html>');
+	for (const sheet of width < 768 ? ['cascade', 'mobile'] : ['cascade'])
+		await p.addStyleTag({ path: asset('bootstrap-light-' + sheet + '.css') });
+	await p.addStyleTag({ path: app + 'minos/overview.css' });
+	await p.addScriptTag({ path: asset('luci.js') });
+	const sources = {
+		'view/minos/overview.js': fs.readFileSync(app + 'view/minos/overview.js', 'utf8'),
+		'minos/overview.js': fs.readFileSync(app + 'minos/overview.js', 'utf8'),
+		'rpc.js': "'use strict';'require baseclass';return baseclass.extend({declare(options){return (...args)=>window.rpcCall(options,args)}});"
+	};
+	await p.evaluate(async ({ sources, revision, missing, mode }) => {
+		window._ = s => s;
+		String.prototype.format = function(...a) { return this.replace(/%[sd]/g, () => a.shift()); };
+		window.L = LuCI.prototype;
+		L.loaded = true;
+		L.resource = p => '/cached/' + p;
+		L.hasViewPermission = () => true;
+		window.E = (...a) => L.dom.create(...a);
+		L.Request.get = async url => ({ ok: true, url, text: () => sources[url.substring(url.indexOf('/')+1)] });
+		L.Poll.add = (fn, interval) => { window.refresh = fn; window.interval = interval; };
+		window.statusMode = mode;
+		window.snapshot = { revision, policy: { client_vpn:true, router_vpn:false, kill_switch:true },
+			runtime: { client_vpn:'vpn', router_vpn:'direct', kill_switch:'active' } };
+		window.calls = [];
+		window.rpcCall = async (options,args) => {
+			const { object,method,params } = options;
+			calls.push({object,method,params,args});
+			if (object === 'session' && method === 'access') {
+				if (missing === 'transport') throw new Error('private');
+				return {access:args[2] !== missing};
+			}
+			if (method === 'status') {
+				if (statusMode === 'offline') throw new Error('private');
+				if (statusMode === 'wait') return new Promise(resolve => { window.pollDone = resolve; });
+				if (statusMode === 'partial') return { result: { ...snapshot, runtime: { client_vpn: 'vpn' } } };
+				if (statusMode === 'preview') return { result: { ...snapshot, runtime: null } };
+				return {result:structuredClone(snapshot)};
+			}
+			const body = JSON.parse(args[1]);
+			if (method === 'review') return {result:{version:1,base_revision:body.base_revision,edit_id:'a'.repeat(32),
+				changes:body.patch,warnings:body.patch.kill_switch === false ? ['disarm_kill_switch'] : []}};
+			if (method === 'cancel') return {result:{}};
+			if (method === 'submit') {
+				if (window.submitFailure) return {error:submitFailure};
+				if (window.submitLost) throw new Error('private');
+				return {result:{revision:'9007199254740994'}};
+			}
+			throw new Error('unexpected RPC');
+		};
+		await L.require('view.minos.overview');
+	}, {sources,revision,missing,mode});
+	await p.locator('#minos-overview').waitFor();
+	return p;
+}
+const button = (p,name) => p.getByRole('button',{name});
+const box = (p,name) => p.getByRole('checkbox',{name});
+const view = p => p.locator('#minos-overview');
+const poll = (p,mode='') => p.evaluate(mode => {statusMode=mode; return refresh();}, mode);
+
+for (const missing of ['review','cancel','submit','transport']) {
+	test('denied or unknown ' + missing + ' locks the editor despite menu permission', async t => {
+		const p=await open(t,{missing});
+		assert.match(await view(p).innerText(),/Только чтение/);
+		assert.ok(await box(p,'Kill Switch').isDisabled());
+		assert.equal(await button(p,'Проверить изменения').count(),0);
+		assert.equal(await p.locator('.cbi-page-actions').count(),0);
+		const calls=await p.evaluate(()=>calls.filter(c=>c.object==='session'));
+		assert.deepEqual(calls.map(c=>c.args[2]).sort(),['cancel','review','submit']);
+		for (const c of calls) {
+			assert.deepEqual(c.params,['scope','object','function']);
+			assert.deepEqual(c.args.slice(0,2),['ubus','minos']);
+		}
+	});
+}
+
+test('disabled service, preview, scoped cancellation and complete observation',async t=>{
+	const p=await open(t,{width:320,mode:'offline'});
+	assert.ok(await box(p,'Kill Switch').isDisabled());
+	assert.match(await view(p).innerText(),/служб/i);
+	await poll(p,'preview');
+	assert.match(await view(p).innerText(),/Применение пока недоступно/);
+	await box(p,'Kill Switch').click();
+	await button(p,'Проверить изменения').click();
+	assert.ok(await button(p,'Подтвердить').isDisabled());
+	assert.equal(await box(p,/риск/).count(),0);
+	assert.ok(await p.evaluate(()=>document.documentElement.scrollWidth<=innerWidth));
+	await button(p,'Отменить').click();
+	assert.deepEqual(await p.evaluate(()=>JSON.parse(calls.find(c=>c.method==='cancel').args[1])),{edit_id:'a'.repeat(32)});
+	await poll(p,'partial');
+	await box(p,'VPN для роутера').click();
+	await button(p,'Проверить изменения').click();
+	assert.ok(await button(p,'Подтвердить').isDisabled());
+	await poll(p);
+	assert.equal(await button(p,'Подтвердить').count(),0);
+	assert.ok(await button(p,'Проверить изменения').isEnabled());
+});
+
+test('scoped disarm, exact decimal revision, polling, review loss and reconciliation',async t=>{
+	const p=await open(t);
+	assert.equal(await p.evaluate(()=>interval),3);
+	assert.equal(await p.locator('link[href*="minos/overview.css"]').count(),1);
+	await box(p,'Kill Switch').click();
+	await button(p,'Проверить изменения').click();
+	await box(p,/риск/).check();
+	await poll(p,'offline');
+	await poll(p);
+	assert.equal(await box(p,/риск/).count(),0);
+	await button(p,'Проверить изменения').click();
+	assert.ok(await button(p,'Подтвердить').isDisabled());
+	await box(p,/риск/).check();
+	await button(p,'Подтвердить').click();
+	assert.doesNotMatch(await view(p).innerText(),/Защита действует/);
+	const writes=await p.evaluate(()=>calls.filter(c=>c.object==='minos'&&c.method!=='status'));
+	assert.deepEqual(writes.map(c=>c.method),['review','review','submit']);
+	const tab=writes[0].args[0];
+	assert.match(tab,/^[0-9a-f]{32}$/);
+	for(const w of writes){assert.deepEqual(w.params,['tab','payload']);assert.equal(w.args[0],tab);}
+	assert.deepEqual(JSON.parse(writes[2].args[1]),{version:1,base_revision:revision,edit_id:'a'.repeat(32),acknowledge_disarm:true});
+	await p.evaluate(()=>{snapshot.revision='9007199254740994';snapshot.policy.kill_switch=false;snapshot.runtime.kill_switch='off';});
+	await poll(p);
+	assert.match(await view(p).innerText(),/Защита отключена/);
+	const q=await open(t);
+	await box(q,'Kill Switch').click();
+	await button(q,'Проверить изменения').click();
+	assert.notEqual(await q.evaluate(()=>calls.find(c=>c.method==='review').args[0]),tab);
+});
+
+for (const error of ['rejected','uncertain','lost']) {
+	test('no automatic submit after '+error,async t=>{
+		const p=await open(t);
+		await p.evaluate(e=>{if(e==='lost')window.submitLost=true;else window.submitFailure=e;},error);
+		await box(p,'VPN для роутера').click();
+		await button(p,'Проверить изменения').click();
+		await button(p,'Подтвердить').click();
+		const text=await view(p).innerText();
+		assert.match(text,error==='rejected'?/отклон/i:/неизвест|не подтвержд/i);
+		assert.doesNotMatch(text,/private|Защита действует/);
+		await poll(p);
+		await poll(p);
+		assert.equal(await p.evaluate(()=>calls.filter(c=>c.method==='submit').length),1);
+		assert.equal(await button(p,'Подтвердить').count(),0);
+	});
+}
+
+
+test('an older response cannot extend freshness or enable confirmation', async t => {
+	const p = await open(t);
+	await box(p, 'VPN для роутера').click();
+	await button(p, 'Проверить изменения').click();
+	await p.evaluate(() => { snapshot.revision = '9007199254740992'; });
+	await poll(p);
+	assert.doesNotMatch(await view(p).innerText(), /Защита действует/);
+	assert.equal(await button(p, 'Подтвердить').count(), 0);
+	await p.evaluate(() => { snapshot.revision = '9007199254740994'; });
+	await poll(p);
+	assert.match(await view(p).innerText(), /Конфликт версий/);
+	await button(p, 'Отменить').click();
+	assert.equal(await box(p, 'VPN для роутера').isChecked(), false);
+});
+
+test('server timeout after submission requires fresh status and review', async t => {
+	const p = await open(t);
+	await p.evaluate(() => { window.submitFailure = 'unavailable'; });
+	await box(p, 'VPN для роутера').click();
+	await button(p, 'Проверить изменения').click();
+	await button(p, 'Подтвердить').click();
+	assert.ok(await button(p, 'Проверить изменения').isDisabled());
+	assert.match(await view(p).innerText(), /неизвестен/);
+	await poll(p);
+	assert.ok(await button(p, 'Проверить изменения').isEnabled());
+	assert.equal(await button(p, 'Подтвердить').count(), 0);
+});
+
+test('a late poll started before a rejected apply cannot restore protection', async t => {
+	const p = await open(t);
+	await box(p, 'VPN для роутера').click();
+	await button(p, 'Проверить изменения').click();
+	await p.evaluate(() => {
+		statusMode = 'wait';
+		window.pendingPoll = refresh();
+		window.submitFailure = 'rejected';
+	});
+	await button(p, 'Подтвердить').click();
+	await p.evaluate(() => { pollDone({ result: snapshot }); return pendingPoll; });
+	assert.doesNotMatch(await view(p).innerText(), /Защита действует/);
+	await poll(p);
+	assert.match(await view(p).innerText(), /Защита действует/);
+});
+
+test('review lease ends in the browser, even with repeated status refreshes', async t => {
+	const p = await open(t);
+	await p.clock.install();
+	await box(p, 'Kill Switch').click();
+	await button(p, 'Проверить изменения').click();
+	await box(p, /риск/).check();
+	for (let i=0; i<31; i++) {
+		await p.clock.fastForward(4000);
+		await poll(p);
+	}
+	assert.equal(await button(p, 'Подтвердить').count(), 0);
+	assert.match(await view(p).innerText(), /Срок проверки истёк/);
+});
+
+
+test('rejection cannot reuse the last runtime evidence for a new approval', async t => {
+	const p = await open(t);
+	await p.evaluate(() => { window.submitFailure = 'rejected'; });
+	await box(p, 'VPN для роутера').click();
+	await button(p, 'Проверить изменения').click();
+	await button(p, 'Подтвердить').click();
+	await button(p, 'Проверить изменения').click();
+	assert.ok(await button(p, 'Подтвердить').isDisabled());
+	await poll(p);
+	assert.equal(await button(p, 'Подтвердить').count(), 0);
+});

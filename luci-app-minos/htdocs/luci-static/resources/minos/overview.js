@@ -14,7 +14,13 @@ const errors = {
 	expired_edit: 'Срок проверки истёк. Проверьте изменения снова.',
 	no_changes: 'Нет изменений для проверки.',
 	disarm_required: 'Нужно подтвердить отключение Kill Switch.',
-	unavailable: 'Сервис недоступен. Повторите попытку.'
+	unavailable: 'Служба недоступна. Дождитесь обновления данных.',
+	denied: 'Недостаточно прав. Обновите страницу для проверки доступа.',
+	busy: 'Контроллер занят. Дождитесь обновления данных.',
+	stale: 'Получена более ранняя версия настроек. Дождитесь актуальных данных.',
+	rejected: 'Изменение отклонено. Сохранены прежние настройки.',
+	pending: 'Предыдущее изменение ещё не завершено. Дождитесь обновления.',
+	uncertain: 'Результат применения неизвестен. Сверьте настройки после обновления. Не отправляйте изменение повторно.'
 };
 
 function lookup(map, key, fallback) {
@@ -48,7 +54,7 @@ function guide() {
 		['Приложения роутера', 'Включите «VPN для роутера», если самому роутеру нужен VPN. Для устройств в сети этот флажок не нужен. Ответы на входящие SSH-подключения с WAN идут напрямую.'],
 		['Изменение маршрута', 'Выберите «Проверить изменения», сверьте список и нажмите «Подтвердить». Дождитесь обновления строк «Сейчас». При включении Kill Switch ожидайте статус «Защита действует», при отключении — «Защита отключена». Если видите «Нет данных», проверьте связь с роутером и дождитесь актуального статуса.'],
 		['Ошибка защиты', 'Статус «Защита не установлена» означает, что возможен прямой выход. Приостановите передачу чувствительных данных. Проверьте последнее изменение и результат возврата в журнале.'],
-		['Подписки и порты', 'После обновления подписки перезапускать файрвол вручную не нужно. Чтобы открыть порт, настройте правило в разделе межсетевого экрана LuCI и примените его там.']
+		['Подписки и порты', 'На этой странице LuCI можно проверить изменения маршрутов и защиты. Управление подписками и портами здесь недоступно.']
 	];
 	return E('details', { class: 'minos-guide' }, [
 		E('summary', {}, ['Когда применять изменения']),
@@ -59,7 +65,8 @@ function guide() {
 return baseclass.extend({
 	create({ canEdit, review, prepare, cancel } = {}) {
 		const editable = canEdit === true && [review, prepare, cancel].every(fn => typeof fn === 'function');
-		let latest, base, selected, editId, busy;
+		let latest, base, selected, editId, busy, unavailable, reviewTimer;
+		let canApply = false;
 		let targetRevision, runtime;
 		let generation = 0;
 		let online = false, conflict = false, message = '';
@@ -78,6 +85,7 @@ return baseclass.extend({
 		});
 		const state = E('span', { role: 'status' });
 		const alert = E('div', { role: 'alert' });
+		const notice = E('div', { class: 'minos-notice', role: 'status' });
 		const danger = E('div', { class: 'minos-risk', role: 'status' });
 		const ack = E('input', { type: 'checkbox', id: 'minos-disarm' });
 		const consent = E('label', { for: 'minos-disarm' }, [ack, 'Понимаю риск прямого выхода без VPN']);
@@ -89,7 +97,7 @@ return baseclass.extend({
 		const node = E('section', { id: 'minos-overview', 'aria-label': 'Minos' }, [
 			E('h2', {}, ['Minos']),
 			E('div', { class: 'minos-head' }, [E('h3', {}, ['Маршрутизация']), state]),
-			...rows,
+			notice, ...rows,
 			E('p', {}, ['Kill Switch не распространяется на роутер, исключения ACL и локальные прокси с прямым выходом.']),
 			danger, alert, consent,
 			E('div', { class: 'minos-actions' }, [reset, action, confirmation]),
@@ -110,7 +118,7 @@ return baseclass.extend({
 			const dirty = Object.keys(delta).length > 0;
 			const disarm = delta.kill_switch === false;
 			const waiting = conflict && base.revision === latest.revision;
-			const locked = !editable || !base || !!busy || !!targetRevision || conflict;
+			const locked = !editable || !base || !online || !!busy || !!targetRevision || conflict;
 			for (const k of keys) {
 				const value = online && !targetRevision && !waiting ? runtime?.[k] : null;
 				const label = lookup(k === 'kill_switch' ? protection : routing, value, 'Нет данных');
@@ -125,21 +133,29 @@ return baseclass.extend({
 				targetRevision ? 'Ожидаем обновления' : editId ? 'Проверьте изменения' :
 				dirty ? 'Черновик' : base ? 'Сохранённые настройки' : '');
 			show(danger, disarm ? 'После отключения Kill Switch при сбое VPN клиенты смогут выйти в интернет напрямую.' : '');
+			let hint = '';
+			if (!online && unavailable === 'unavailable')
+				hint = 'Нет связи со службой Minos. Проверьте доступ к роутеру. Если другие страницы LuCI открываются, уточните у администратора, включена ли служба.';
+			else if (online && !canApply)
+				hint = 'Нет подтверждённых данных о сети. ' + (editable ? 'Настройки можно проверить. Применение пока недоступно.' : 'Состояние защиты неизвестно.');
+			show(notice, hint);
+			const issue = !online && !hint && lookup(errors, unavailable, 'Данные недоступны. Ожидаем обновления.');
 			show(alert, [
 				waiting ? 'Конфликт версий. Ожидаем новые настройки.' : conflict && 'Конфликт версий. Отмените черновик и проверьте актуальные настройки.',
-				!online && 'Данные недоступны. Ожидаем обновления.',
+				issue !== message && issue,
 				message
 			].filter(Boolean).join(' '));
-			consent.hidden = !editId || !disarm;
+			consent.hidden = !editId || !disarm || !canApply;
 			reset.hidden = !editable;
 			action.hidden = !editable || (!!editId && disarm);
 			confirmation.hidden = !editId;
 			reset.disabled = !!targetRevision || waiting || !!busy || (!dirty && !conflict);
 			action.disabled = locked || !online || !dirty || !!editId;
-			confirm.disabled = locked || !online || !editId || (disarm && !ack.checked);
+			confirm.disabled = locked || !canApply || !editId || (disarm && !ack.checked);
 		}
 
 		function invalidate() {
+			window.clearTimeout(reviewTimer);
 			generation++;
 			editId = null;
 			ack.checked = false;
@@ -170,12 +186,19 @@ return baseclass.extend({
 				conflict = true;
 		}
 
-		function update(data) {
-			const available = !!data && validRevision(data.revision) &&
+		function update(data, error) {
+			let available = !!data && validRevision(data.revision) &&
 				keys.every(k => typeof data.policy?.[k] === 'boolean');
-			if (available && latest && BigInt(data.revision) < BigInt(latest.revision))
-				return;
+			if (available && latest && BigInt(data.revision) < BigInt(latest.revision)) {
+				available = false;
+				error = 'stale';
+			}
+			const allowed = available && data.canApply !== false;
+			if (allowed !== canApply)
+				invalidate();
+			canApply = allowed;
 			online = available;
+			unavailable = error;
 			runtime = online ? Object.fromEntries(keys.map(k => [k, data.runtime?.[k]])) : null;
 			if (online) {
 				latest = { revision: data.revision, policy: Object.fromEntries(keys.map(k => [k, data.policy[k]])) };
@@ -228,9 +251,10 @@ return baseclass.extend({
 		reset.addEventListener('click', () => {
 			if (!editable || reset.disabled)
 				return;
+			const id = editId;
 			invalidate();
 			run(async () => {
-				await cancel();
+				await cancel(id);
 				restore();
 			});
 		});
@@ -251,6 +275,8 @@ return baseclass.extend({
 			const header = { version: 1, base_revision: base.revision };
 			const delta = patch();
 			if (editId) {
+				if (!canApply)
+					return;
 				const request = { ...header, edit_id: editId };
 				if (delta.kill_switch === false) {
 					if (!ack.checked)
@@ -271,6 +297,12 @@ return baseclass.extend({
 				catch (error) {
 					targetRevision = null;
 					runtime = null;
+					canApply = false;
+					if (error === 'uncertain' || error === 'malformed') {
+						online = false;
+						unavailable = 'uncertain';
+						throw 'uncertain';
+					}
 					throw error;
 				}
 				finally {
@@ -279,6 +311,7 @@ return baseclass.extend({
 			}
 			else {
 				const token = generation;
+				const deadline = Date.now() + 120000;
 				const reply = await review({ ...header, patch: { ...delta } });
 				if (token !== generation)
 					return;
@@ -287,6 +320,11 @@ return baseclass.extend({
 				if (online && !conflict) {
 					ack.checked = false;
 					editId = reply.edit_id;
+					reviewTimer = window.setTimeout(() => {
+						invalidate();
+						message = errors.expired_edit;
+						render();
+					}, Math.min(120000, deadline - Date.now()));
 				}
 			}
 		}
