@@ -159,11 +159,15 @@ if __name__ == '__main__':
     arg = sys.argv[1]
     if arg in ('ports', 'import', 'restart'):
         exercise(arg)
+        Path(os.environ['RELAY_ASSETS'], arg + '.passed').touch(exist_ok=False)
     else:
         with tempfile.TemporaryDirectory() as d:
             assets(d)
-            subprocess.run([arg, '--ignored', 'relay_engine', '--nocapture'],
+            subprocess.run([arg, '--ignored', '--exact', 'xray::runtime::relay_tests::relay_engine', '--nocapture'],
                            env=dict(os.environ, RELAY_ASSETS=d), check=True, timeout=60, cwd='minos-core')
+            for mode in ('import', 'restart', 'ports'):
+                if not Path(d, mode + '.passed').is_file():
+                    raise RuntimeError(f'missing relay exercise: {mode}')
             for table in ('tcp', 'tcp6', 'udp', 'udp6'):
                 assert not any(row.split()[3] in ('07', '0A') for row in
                                Path('/proc/net', table).read_text().splitlines()[1:])
