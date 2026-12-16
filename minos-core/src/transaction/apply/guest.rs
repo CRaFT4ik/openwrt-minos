@@ -236,8 +236,10 @@ impl Environment for Guest {
     fn allow_recovery(&self) -> bool {
         true
     }
-    fn peer_disconnected(&self, mark: u32) -> bool {
-        self.lease.peer.is_some() && self.lease.check().is_ok() && peer::disconnected(mark)
+    fn peer_disconnected(&self, mark: u32) -> Result<bool> {
+        require(self.lease.peer.is_some())?;
+        self.lease.check()?;
+        peer::disconnected(mark)
     }
     fn custody(&self, state: &State, selected: &Document) -> Result<()> {
         self.lease.check()?;

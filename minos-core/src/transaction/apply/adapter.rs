@@ -40,8 +40,8 @@ pub(super) trait Environment: Safety + Send + 'static {
     fn allow_recovery(&self) -> bool {
         false
     }
-    fn peer_disconnected(&self, _: u32) -> bool {
-        false
+    fn peer_disconnected(&self, _: u32) -> Result<bool> {
+        Err(invalid())
     }
     /// Independently attest continuous custody of surviving claims and
     /// reserved namespaces through the interruption. Byte-identical objects
@@ -378,6 +378,7 @@ impl<S: Environment> Runtime for Adapter<S> {
     }
     fn maintain(&mut self, lease: crate::service::Recovery<'_>) {
         if self.restore(lease.0).is_err() {
+            eprintln!("minos: recovery unavailable");
             self.quarantine()
         }
     }

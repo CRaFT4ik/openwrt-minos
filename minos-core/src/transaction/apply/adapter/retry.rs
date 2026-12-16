@@ -20,6 +20,24 @@ mod tests {
         );
     }
     #[test]
+    fn disconnected_pair_stays_parked_until_reachable() {
+        let mut retry = Backoff::default();
+        let mut now = Instant::now();
+        let loss = PathLoss::Peer(Transient::Disconnect);
+        for delay in [4, 8, 16] {
+            let due = retry.schedule(now).unwrap();
+            assert_eq!(due, now + Duration::from_secs(delay));
+            assert!(still_down(loss, || Ok(true)).unwrap());
+            now = due;
+        }
+        assert!(!still_down(loss, || Ok(false)).unwrap());
+        assert!(still_down(loss, || Err(invalid())).is_err());
+        // A child exit or HTTP reply is not a grant to open a direct socket.
+        for other in [PathLoss::Exit, PathLoss::Peer(Transient::Reply)] {
+            assert!(!still_down(other, || panic!("unexpected direct connection")).unwrap());
+        }
+    }
+    #[test]
     fn long_outage_does_not_restart_the_budget() {
         let mut b = Backoff::default();
         let mut now = Instant::now();
@@ -36,7 +54,7 @@ use std::time::{Duration, Instant};
 
 #[derive(Default)]
 pub(super) struct Retry {
-    pub(super) waiting: Option<(Ticket, Instant)>,
+    pub(super) waiting: Option<(Ticket, Instant, PathLoss)>,
     backoff: Backoff,
 }
 #[derive(Default)]
@@ -60,6 +78,13 @@ impl Backoff {
         self.attempt += 1;
         Some(now + Duration::from_secs(delay))
     }
+}
+
+fn still_down(loss: PathLoss, check: impl FnOnce() -> Result<bool>) -> Result<bool> {
+    Ok(loss == PathLoss::Peer(Transient::Disconnect) && check()?)
+}
+fn stage<T>(label: &'static str, result: Result<T>) -> Result<T> {
+    result.inspect_err(|_| eprintln!("minos: recovery stopped during {label}"))
 }
 
 impl<S: Environment> Adapter<S> {
@@ -96,12 +121,23 @@ impl<S: Environment> Adapter<S> {
                 None => (),
             }
         }
-        require((exited || peer) && (!confirm || self.safety.peer_disconnected(mark)))?;
+        let loss = if confirm {
+            require(self.safety.peer_disconnected(mark)?)?;
+            PathLoss::Peer(Transient::Disconnect)
+        } else if exited {
+            PathLoss::Exit
+        } else {
+            require(peer)?;
+            PathLoss::Peer(Transient::Reply)
+        };
         for engine in &mut r.engines {
             verified(engine.park())?;
         }
         self.active = None;
         self.safety.quiesce()?;
+        self.wait(ticket, loss)
+    }
+    fn wait(&mut self, ticket: Ticket, loss: PathLoss) -> Result<()> {
         // Return the independent guard to the watcher between attempts. It
         // remains installed if the last attempt reached the relaunch boundary.
         self.machine.log.writer.shield = None;
@@ -110,8 +146,8 @@ impl<S: Environment> Adapter<S> {
             .backoff
             .schedule(Instant::now())
             .ok_or_else(invalid)?;
-        self.retry.waiting = Some((ticket, due));
-        if exited {
+        self.retry.waiting = Some((ticket, due, loss));
+        if loss == PathLoss::Exit {
             eprintln!("minos: owned engine exited, waiting for recovery")
         } else {
             eprintln!("minos: peer unavailable, waiting for recovery")
@@ -119,7 +155,7 @@ impl<S: Environment> Adapter<S> {
         Ok(())
     }
     pub(super) fn restore(&mut self, authority: Authority<'_>) -> Result<()> {
-        let (ticket, due) = self.retry.waiting.ok_or_else(invalid)?;
+        let (ticket, due, loss) = self.retry.waiting.ok_or_else(invalid)?;
         require(self.active.is_none())?;
         verified(authority.check())?;
         let doc = verified(authority.store().load())?;
@@ -128,26 +164,44 @@ impl<S: Environment> Adapter<S> {
             return Ok(());
         }
         self.retry.waiting = None;
-        attach(&mut self.machine.log, &self.safety)?;
+        eprintln!("minos: checking guard for recovery");
+        stage(
+            "guard acquisition",
+            attach(&mut self.machine.log, &self.safety),
+        )?;
         // Relaunch only under the real independent guard and the original
         // kernel selection. No allocator, policy install or journal advance.
         require(self.machine.log.writer.shield.is_some())?;
-        self.rescue()?;
-        self.intact(&doc, ticket)?;
-        self.safety.quiesce()?;
+        stage("guard check", self.rescue())?;
+        stage("policy verification", self.intact(&doc, ticket))?;
+        stage("listener check", self.safety.quiesce())?;
+        verified(authority.check())?;
+        let mark = self.machine.log.state().get(Incumbent)?.policy.socket;
+        // A peer that returns during a failed TLS attempt can no longer be
+        // proven disconnected. Avoid that attempt while refusal persists.
+        // TCP success only permits the usual full authenticated qualification.
+        if stage(
+            "endpoint check",
+            still_down(loss, || self.safety.peer_disconnected(mark)),
+        )? {
+            self.rescue()?;
+            verified(authority.check())?;
+            return stage("retry scheduling", self.wait(ticket, loss));
+        }
         for index in 0..2 {
             self.rescue()?;
             verified(authority.check())?;
             let engine = &mut self.machine.running.as_mut().ok_or_else(invalid)?.engines[index];
-            if engine.resume(|| self.safety.synced()).is_err() {
+            if let Err(fault) = engine.resume(|| self.safety.synced()) {
+                eprintln!("minos: engine requalification failed ({fault:?})");
                 self.rescue()?;
                 verified(authority.check())?;
-                return self.suspend(&doc, ticket);
+                return stage("loss confirmation", self.suspend(&doc, ticket));
             }
         }
         self.rescue()?;
         verified(authority.check())?;
-        self.publish(&doc, ticket, authority)?;
+        stage("publication", self.publish(&doc, ticket, authority))?;
         self.retry.backoff.success(Instant::now());
         eprintln!("minos: confirmed generation recovered");
         Ok(())

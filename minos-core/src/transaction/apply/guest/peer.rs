@@ -129,17 +129,17 @@ const SERVER: std::net::SocketAddrV4 =
     std::net::SocketAddrV4::new(Ipv4Addr::new(198, 51, 100, 2), 8443);
 // Distinguish a stopped lab endpoint from an ambiguous local TLS failure.
 // No protocol bytes, credentials, DNS queries or alternate destinations.
-pub(super) fn disconnected(mark: u32) -> bool {
+pub(super) fn disconnected(mark: u32) -> Result<bool> {
     use socket2::{Domain, Socket, Type};
-    let Ok(s) = Socket::new(Domain::IPV4, Type::STREAM, None) else {
-        return false;
-    };
-    if mark == 0 || s.set_mark(mark).is_err() {
-        return false;
-    }
     use std::io::ErrorKind::{ConnectionRefused, TimedOut};
-    let result = s.connect_timeout(&SERVER.into(), std::time::Duration::from_secs(1));
-    matches!(result, Err(e) if matches!(e.kind(), ConnectionRefused | TimedOut))
+    require(mark != 0)?;
+    let s = Socket::new(Domain::IPV4, Type::STREAM, None)?;
+    s.set_mark(mark)?;
+    match s.connect_timeout(&SERVER.into(), std::time::Duration::from_secs(1)) {
+        Ok(()) => Ok(false),
+        Err(e) if matches!(e.kind(), ConnectionRefused | TimedOut) => Ok(true),
+        Err(e) => Err(e),
+    }
 }
 const HEALTH: Ipv4Addr = Ipv4Addr::new(209, 0, 0, 4);
 
