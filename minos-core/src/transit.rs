@@ -275,6 +275,9 @@ impl Inventory {
 
 #[derive(Debug, Serialize)]
 pub struct Plan {
+    #[cfg(target_os = "linux")]
+    #[serde(skip)]
+    pub(crate) seal: crate::firewall::Seal,
     pub nft_batch: String,
     pub rpdb: Vec<Vec<String>>,
     /// Inverse by index. For a known failure before nft commit, undo the
@@ -444,6 +447,8 @@ fn compile_inner(
         return Err(Error::Acl);
     }
     Ok(Plan {
+        #[cfg(target_os = "linux")]
+        seal: crate::firewall::Seal::new(p, &nft_batch),
         nft_batch,
         undo: rpdb.iter().map(|cmd| inverse(cmd)).collect(),
         rpdb,

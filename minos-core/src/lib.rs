@@ -3,6 +3,8 @@ pub mod api;
 pub mod dispatch;
 pub mod dns;
 pub mod draft;
+#[cfg(target_os = "linux")]
+pub mod firewall;
 pub mod import;
 pub mod model;
 pub mod relay;

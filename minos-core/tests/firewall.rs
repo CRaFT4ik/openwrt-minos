@@ -1,0 +1,267 @@
+#![cfg(target_os = "linux")]
+use minos_core::{
+    firewall::{Controller, Error, Receipt, Scope},
+    transit::{self, Inventory, Nft, Policy},
+};
+use serde_json::{json, Value};
+
+const SCOPE: Scope = Scope {
+    boot: [7; 16],
+    generation: 1,
+};
+
+struct Capture(Vec<u8>, Vec<u8>);
+impl Controller for Capture {
+    fn check(&mut self, _: &str) -> Result<(), Error> {
+        Ok(())
+    }
+    fn commit(&mut self, _: &str) -> Result<Vec<u8>, Error> {
+        Ok(self.0.clone())
+    }
+    fn readback(&mut self) -> Result<Vec<u8>, Error> {
+        Ok(self.1.clone())
+    }
+}
+
+// Numeric WSL echo of the default policy.
+fn fixture() -> Value {
+    json!({"nftables": [
+        {"create":{"table":{"family":"inet","name":"minos","handle":1}}},
+        {"add":{"chain":{"family":"inet","table":"minos","name":"pre","handle":1,"type":"filter","hook":"prerouting","prio":-150,"policy":"accept"}}},
+        {"add":{"rule":{"family":"inet","table":"minos","chain":"pre","handle":2,"expr":[
+            {"match":{"op":"!=","left":{"meta":{"key":"iifname"}},"right":"lo"}},
+            {"mangle":{"key":{"meta":{"key":"mark"}},"value":{"&":[{"meta":{"key":"mark"}},4177526783u32]}}}
+        ]}}},
+        {"add":{"chain":{"family":"inet","table":"minos","name":"guard","handle":3,"type":"filter","hook":"forward","prio":-150,"policy":"drop"}}},
+        {"add":{"rule":{"family":"inet","table":"minos","chain":"guard","handle":4,"expr":[
+            {"match":{"op":"!=","left":{"&":[{"meta":{"key":"mark"}},33554432]},"right":0}},{"accept":null}
+        ]}}}
+    ]})
+}
+fn capture(e: Value) -> Capture {
+    let a = &e["nftables"];
+    let list = json!({"nftables":[{"metainfo":{"version":"1.1.3","release_name":"lab","json_schema_version":1}},
+        a[0]["create"],a[1]["add"],a[3]["add"],a[2]["add"],a[4]["add"]]});
+    Capture(e.to_string().into_bytes(), list.to_string().into_bytes())
+}
+#[test]
+fn reopen_requires_exact_installation() {
+    let mut c = capture(fixture());
+    let mut plan = transit::compile(&Policy::default(), &Inventory::default()).unwrap();
+    let r = Receipt::install(&plan, SCOPE, &mut c).unwrap();
+    let saved = r.bytes();
+    let verify = |scope, list: &[u8]| Receipt::reopen(&saved, scope, list);
+    assert!(matches!(verify(SCOPE, &c.1), Ok(Nft::OwnedGuarded)));
+    assert!(verify(
+        Scope {
+            generation: 2,
+            ..SCOPE
+        },
+        &c.1
+    )
+    .is_err());
+    assert!(verify(
+        Scope {
+            boot: [8; 16],
+            ..SCOPE
+        },
+        &c.1
+    )
+    .is_err());
+    let mut stale = fixture();
+    stale["nftables"][0]["create"]["table"]["handle"] = json!(7);
+    c.1 = capture(stale).1;
+    assert!(verify(SCOPE, &c.1).is_err());
+    assert!(Receipt::install(&plan, SCOPE, &mut c).is_err());
+    plan.nft_batch
+        .push_str("add rule inet minos guard accept\n");
+    assert!(Receipt::install(&plan, SCOPE, &mut capture(fixture())).is_err());
+}
+#[test]
+fn even_agreeing_snapshots_require_guard_semantics_and_unique_handles() {
+    let p = transit::compile(&Policy::default(), &Inventory::default()).unwrap();
+    for (path, v) in [
+        ("/3/add/chain/prio", json!(0)),
+        ("/3/add/chain/policy", json!("accept")),
+        ("/3/add/chain/hook", json!("input")),
+        ("/4/add/rule/expr/0/match/left/&/1", json!(1)),
+        ("/4/add/rule/handle", json!(2)),
+        ("/3/add/chain/handle", json!(1)),
+        ("/4/add/rule/expr", json!([{"accept":null}])),
+        ("/2/add/rule/expr", json!([{"unknown":null}])),
+        ("/2/add/rule/expr/1/mangle/value/&/1", json!(1)),
+        ("/1/add/chain/name", json!("other")),
+    ] {
+        let mut e = fixture();
+        *e["nftables"].pointer_mut(path).unwrap() = v;
+        assert!(
+            Receipt::install(&p, SCOPE, &mut capture(e)).is_err(),
+            "{path}"
+        );
+    }
+    let mut c = capture(fixture());
+    c.0 = String::from_utf8(c.0)
+        .unwrap()
+        .replace("\"mark\"", "\"mark\",\"key\":\"mark\"")
+        .into_bytes();
+    assert!(Receipt::install(&p, SCOPE, &mut c).is_err());
+}
+
+struct Lab;
+fn nft(args: &[&str], input: &str) -> Result<Vec<u8>, Error> {
+    use std::{
+        io::Write,
+        process::{Command, Stdio},
+    };
+    let mut child = Command::new("nft")
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(input.as_bytes())
+        .unwrap();
+    let out = child.wait_with_output().unwrap();
+    out.status.success().then_some(out.stdout).ok_or(Error::Io)
+}
+impl Controller for Lab {
+    fn check(&mut self, b: &str) -> Result<(), Error> {
+        nft(&["-cnj", "-f", "-"], b).map(drop)
+    }
+    fn commit(&mut self, b: &str) -> Result<Vec<u8>, Error> {
+        nft(&["-nje", "-f", "-"], b)
+    }
+    fn readback(&mut self) -> Result<Vec<u8>, Error> {
+        nft(&["-nj", "list", "table", "inet", "minos"], "")
+    }
+}
+
+#[test]
+#[ignore = "disposable namespace only"]
+fn kernel_receipt() {
+    assert_eq!(
+        std::env::var("MINOS_FIREWALL_LAB").as_deref(),
+        Ok("isolated")
+    );
+    let mut i = Inventory::default();
+    let mut old: Option<([u8; 32], Scope)> = None;
+    for generation in 1..=5 {
+        let scope = Scope {
+            generation,
+            ..SCOPE
+        };
+        let p: Policy = serde_json::from_value(json!({
+            "kill_switch":generation!=3,
+            "internal":[{"dev":"lan","network":"192.0.2.0","prefix":24},{"dev":"lan","network":"2001:db8::","prefix":64},
+                 {"dev":"lan","network":"192.0.3.1","prefix":32},{"dev":"lan","network":"2001:db8:1::1","prefix":128}],
+            "transparent_port":matches!(generation,2|3).then_some(32567),"router_vpn":matches!(generation,2|3)})).unwrap();
+        let acl = serde_json::from_value(json!({
+            "rules":[{"id":"client","enabled":true,"action":"bypass",
+            "selector":{"bridge":"lan","sources":[],"transport":"both","ports":[{"start":43,"end":43},{"start":53,"end":80}]}}],"l2":[]})).unwrap();
+        let mode = match generation {
+            4 => "blocked",
+            5 => "disabled",
+            _ => "forced",
+        };
+        let capture =
+            serde_json::from_value(json!({"ingress":["lan"],"mode":mode,"block_853":true}))
+                .unwrap();
+        let plan = if generation == 1 {
+            transit::compile(&p, &i)
+        } else if generation >= 4 {
+            use minos_core::xray::{Origin, Transparent};
+            transit::compile_with_dispatch(
+                &p,
+                &i,
+                Some(&capture),
+                &acl,
+                true,
+                &[Transparent {
+                    origin: Origin::Client,
+                    port: 32000,
+                }],
+                true,
+            )
+        } else {
+            transit::compile_with_acl(&p, &i, Some(&capture), &acl)
+        }
+        .unwrap();
+        let r = Receipt::install(&plan, scope, &mut Lab).unwrap();
+        let list = Lab.readback().unwrap();
+        i.nft = Receipt::reopen(&r.bytes(), scope, &list).unwrap();
+        assert_eq!(matches!(i.nft, Nft::OwnedGuarded), p.kill_switch);
+        if let Some((saved, previous)) = old {
+            assert!(Receipt::reopen(&saved, previous, &list).is_err());
+        }
+        old = Some((r.bytes(), scope));
+        if generation == 2 {
+            let mut changed = serde_json::from_slice::<Value>(&list).unwrap();
+            let set = changed["nftables"]
+                .as_array_mut()
+                .unwrap()
+                .iter_mut()
+                .filter_map(|v| v.pointer_mut("/rule/expr")?.as_array_mut())
+                .flatten()
+                .find_map(|s| s.pointer_mut("/match/right/set"))
+                .unwrap();
+            *set = json!([1]);
+            assert!(
+                Receipt::reopen(&r.bytes(), scope, &serde_json::to_vec(&changed).unwrap()).is_err()
+            );
+        }
+        let mut v: Value = serde_json::from_slice(&list).unwrap();
+        let a = v["nftables"].as_array_mut().unwrap();
+        let last = a.len() - 1;
+        a.swap(last, last - 1);
+        assert!(Receipt::reopen(&r.bytes(), scope, &v.to_string().into_bytes()).is_err());
+    }
+    let (saved, scope) = old.unwrap();
+    nft(&["-f", "-"], "add table inet minos { flags dormant; }\n").unwrap();
+    assert!(Receipt::reopen(&saved, scope, &Lab.readback().unwrap()).is_err());
+    nft(&["delete", "table", "inet", "minos"], "").unwrap();
+}
+
+#[test]
+fn rejects_partial_extra_dormant_and_unsupported_objects() {
+    let p = transit::compile(&Policy::default(), &Inventory::default()).unwrap();
+    let mut c = capture(fixture());
+    let saved = Receipt::install(&p, SCOPE, &mut c).unwrap().bytes();
+    let current: Value = serde_json::from_slice(&c.1).unwrap();
+    let reject = |v: Value| {
+        assert!(Receipt::reopen(&saved, SCOPE, &serde_json::to_vec(&v).unwrap()).is_err())
+    };
+    for idx in 0..6 {
+        let mut v = current.clone();
+        let objects = v["nftables"].as_array_mut().unwrap();
+        objects.remove(idx);
+        reject(v);
+    }
+    let mut v = current.clone();
+    v["nftables"][1]["table"]["flags"] = json!(["dormant"]);
+    reject(v);
+    let mut v = current.clone();
+    v["nftables"][0]["metainfo"]["json_schema_version"] = json!(2);
+    reject(v);
+    let mut v = current.clone();
+    v["nftables"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"chain":{"family":"inet","table":"minos","name":"rogue","handle":5}}));
+    reject(v);
+    let mut v = current;
+    v["nftables"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"set":{}}));
+    reject(v);
+    assert!(Receipt::reopen(&saved, SCOPE, &vec![0; 4 * 1024 * 1024 + 1]).is_err());
+    let mut echo = fixture();
+    echo["nftables"].as_array_mut().unwrap().pop();
+    c.0 = serde_json::to_vec(&echo).unwrap();
+    assert!(Receipt::install(&p, SCOPE, &mut c).is_err());
+}
