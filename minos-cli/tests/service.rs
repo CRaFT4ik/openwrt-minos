@@ -36,7 +36,7 @@ fn rpcd_methods_are_fixed_and_acl_is_separate() {
     let list = invoke(&["list"], b"", true);
     assert_eq!(
         list,
-        json!({"status":{},"events":{},"catalog":{"payload":"String"},"review":write,"submit":write,"cancel":write})
+        json!({"status":{},"events":{},"jobs":{"payload":"String"},"catalog":{"payload":"String"},"review":write,"submit":write,"cancel":write})
     );
     let acl: Value = serde_json::from_str(include_str!(
         "../../openwrt/usr/share/rpcd/acl.d/minos.json"
@@ -44,7 +44,11 @@ fn rpcd_methods_are_fixed_and_acl_is_separate() {
     .unwrap();
     assert_eq!(acl.as_object().unwrap().len(), 3);
     for (group, section, methods) in [
-        ("minos-read", "read", vec!["status", "events", "catalog"]),
+        (
+            "minos-read",
+            "read",
+            vec!["status", "events", "jobs", "catalog"],
+        ),
         ("minos-edit", "write", vec!["review", "cancel"]),
         ("minos-apply", "write", vec!["submit"]),
     ] {
@@ -71,6 +75,8 @@ fn rpcd_rejects_spoofing_and_malformed_boundaries() {
         ("events", r#"{"payload":"{}"}"#),
         ("events", r#"{"tab":"private"}"#),
         ("events", r#"{"code":"private"}"#),
+        ("jobs", "{}"),
+        ("jobs", r#"{"tab":"private","payload":"{}"}"#),
         ("catalog", "{}"),
         ("catalog", r#"{"tab":"private","payload":"{}"}"#),
         ("catalog", r#"{"payload":null}"#),

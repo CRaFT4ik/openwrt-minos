@@ -1319,6 +1319,21 @@ fn feed_url_replacement_preserves_every_other_setting() {
     store.confirm(1).unwrap();
     drop(store);
     let server = t.start(Lab(Prepared::Guarded));
+    let jobs = |body: &str| {
+        call(&t.0, Method::Jobs, None, None, body).map(|r| serde_json::to_value(r).unwrap())
+    };
+    assert_eq!(
+        jobs(r#"{"offset":0}"#).unwrap(),
+        json!({"revision":"1","more":false,"jobs":[
+        {"index":0,"id":"feed","enabled":true,"state":"blocked","last_attempt":null,"next":null}]})
+    );
+    for malformed in [
+        r#"{}"#,
+        r#"{"offset":0,"url":"secret"}"#,
+        r#"{"offset":129}"#,
+    ] {
+        assert_eq!(jobs(malformed), Err(Error::Malformed));
+    }
     assert!(page(&t, "feeds", 0).unwrap()["items"] == json!([{"id":"feed"}]));
     let row =
         json!({"section":"feeds","op":"replace","id":"feed","value":{"id":"feed","kind":"feed"}});

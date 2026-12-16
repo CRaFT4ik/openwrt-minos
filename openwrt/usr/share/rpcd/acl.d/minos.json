@@ -1,11 +1,12 @@
 {
 	"minos-read": {
-		"description": "Read Minos overview, events and access catalog",
+		"description": "Read Minos overview, events, jobs and access catalog",
 		"read": {
 			"ubus": {
 				"minos": [
 					"status",
 					"events",
+					"jobs",
 					"catalog"
 				]
 			}

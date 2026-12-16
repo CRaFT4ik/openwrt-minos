@@ -148,8 +148,12 @@ pub fn call(
         Method::Submit => 3,
         Method::Events => 4,
         Method::Catalog => 5,
+        Method::Jobs => 6,
     });
-    if !matches!(method, Method::Status | Method::Events | Method::Catalog) {
+    if !matches!(
+        method,
+        Method::Status | Method::Events | Method::Catalog | Method::Jobs
+    ) {
         let digest = Sha256::new()
             .chain_update(token(editor)?.as_bytes())
             .chain_update(token(tab)?.as_bytes())
@@ -224,6 +228,7 @@ fn decode_reply(method: Method, bytes: &[u8]) -> Result<Reply, Error> {
             .parse::<u64>()
             .is_ok_and(|v| v.to_string() == *revision),
         (Method::Catalog, Reply::Catalog(page)) => page.valid(),
+        (Method::Jobs, Reply::Jobs(page)) => page.valid(),
         (Method::Review, Reply::Review(review)) => review.valid(),
         (Method::Cancel, Reply::Cancelled {}) => true,
         (Method::Events, Reply::Events { events }) => events.len() <= super::events::LIMIT,
@@ -248,6 +253,7 @@ impl Job {
         let (method, scope, body) = match bytes {
             [0, body @ ..] => (Method::Status, None, body),
             [5, body @ ..] => (Method::Catalog, None, body),
+            [6, body @ ..] => (Method::Jobs, None, body),
             [4, body @ ..] => (Method::Events, None, body),
             [id @ 1..=3, rest @ ..] if rest.len() >= 32 => {
                 let method = match id {

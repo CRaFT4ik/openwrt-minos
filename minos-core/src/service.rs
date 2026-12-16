@@ -2,6 +2,7 @@
 //! invocation of a program is part of the end-user protocol.
 mod activation;
 mod events;
+pub(crate) mod runner;
 pub(crate) use activation::Authority;
 pub use activation::{ActivationBudget, Completion, Outcome, Preparation, Prepared};
 pub use events::{Code, Event};
@@ -35,6 +36,7 @@ const CAPACITY: usize = 32;
 pub enum Method {
     Status,
     Events,
+    Jobs,
     Catalog,
     Review,
     Cancel,
@@ -231,6 +233,7 @@ pub enum Reply {
     Events {
         events: Vec<Event>,
     },
+    Jobs(runner::Page),
     Catalog(crate::draft::Catalog),
     Review(Review),
     Submitted {
@@ -257,6 +260,7 @@ struct Controller {
     last_verified: Duration,
     uncertain: bool,
     history: events::Journal,
+    runner: runner::Runner,
 }
 pub(crate) fn source(doc: &Document) -> Result<[u8; 32], Error> {
     Ok(Sha256::digest(crate::private::encode(doc).map_err(|_| Error::Unavailable)?).into())
@@ -281,6 +285,7 @@ impl Controller {
             last_verified: since,
             uncertain: false,
             history: events::Journal::new(),
+            runner: runner::Runner::default(),
         })
     }
     fn prune(&mut self, at: Duration) {
@@ -448,6 +453,7 @@ impl Controller {
         self.store.check_confirmed().map_err(|_| Uncertain)?;
         let d = self.store.load().map_err(|_| Uncertain)?;
         match method {
+            Method::Jobs => Ok(Reply::Jobs(self.runner.page(&d, payload)?)),
             Method::Catalog => Ok(Reply::Catalog(crate::draft::Catalog::read(&d, payload)?)),
             Method::Status => {
                 let _: Empty = decode(payload)?;

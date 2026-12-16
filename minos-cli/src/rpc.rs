@@ -13,7 +13,7 @@ const MAX_INPUT: usize = 8192;
 
 fn methods() -> Value {
     let edit = json!({"tab":"String","payload":"String"});
-    json!({"status":{},"events":{},"catalog":{"payload":"String"},"review":edit,"cancel":edit,"submit":edit})
+    json!({"status":{},"events":{},"jobs":{"payload":"String"},"catalog":{"payload":"String"},"review":edit,"cancel":edit,"submit":edit})
 }
 
 // rpcd supplies the session as reserved metadata. It is never in the
@@ -42,7 +42,7 @@ fn forward(dir: &Path, method: Method, input: &[u8]) -> Result<Reply, Error> {
         }
         return service::call(dir, method, None, None, "{}");
     }
-    if method == Method::Catalog {
+    if matches!(method, Method::Catalog | Method::Jobs) {
         if request.tab.is_some() {
             return Err(Error::Malformed);
         }
@@ -103,6 +103,7 @@ pub fn rpcd() -> ExitCode {
             let method = match name.to_str() {
                 Some("status") => Method::Status,
                 Some("events") => Method::Events,
+                Some("jobs") => Method::Jobs,
                 Some("catalog") => Method::Catalog,
                 Some("review") => Method::Review,
                 Some("cancel") => Method::Cancel,
