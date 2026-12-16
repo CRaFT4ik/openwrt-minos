@@ -35,6 +35,7 @@ async function open(t, { width = 1100, missing = '', mode = '' } = {}) {
 		'view/minos/overview.js': fs.readFileSync(app + 'view/minos/overview.js', 'utf8'),
 		'minos/overview.js': fs.readFileSync(app + 'minos/overview.js', 'utf8'),
 		'minos/access.js': fs.existsSync(app+'minos/access.js') ? fs.readFileSync(app+'minos/access.js','utf8') : '',
+		'minos/routes.js': fs.existsSync(app+'minos/routes.js') ? fs.readFileSync(app+'minos/routes.js','utf8') : '',
 		'rpc.js': "'use strict';'require baseclass';return baseclass.extend({declare(options){return (...args)=>window.rpcCall(options,args)}});"
 	};
 	await p.evaluate(async ({ sources, revision, missing, mode }) => {
@@ -97,6 +98,11 @@ async function accessPanel(t, options) {
 	const p = await open(t,options);
 	await p.evaluate(() => {
 		window.data = {
+			rules:[],rule_ids:[{id:'local'},{id:'media'}],
+			route_profiles:[{id:'main',strategy:'ip_if_non_match',sniffing:'route_only',geoview_ip:true,
+				fake_dns:false,matcher:'hybrid',fallback:{node:'exit'},bindings:[
+					{rule:'local',route:'direct',enabled:true,fake_dns:false},
+					{rule:'media',route:'default',enabled:false,fake_dns:true}]}],
 			acls:[{id:'docker',enabled:true,selector:{bridge:'br-dkr-gw-dir',sources:[],ports:[],transport:'both'},action:'bypass'}],
 			listeners:[{id:'proxy',enabled:true,bind:'127.0.0.1',port:10800,kind:'mixed_udp',route:{profile:'main'},authenticated:true}],
 			nodes:[{id:'exit'}],profiles:[{id:'main'}],dns:[{id:'local'}]
@@ -122,6 +128,67 @@ async function accessPanel(t, options) {
 	});
 	return [p,p.locator('#minos-access')];
 }
+
+test('routing-panel builds OR alternatives with GeoSite, GeoIP and explicit source constraints',async t=>{
+	const [p,area] = await accessPanel(t,{width:350});
+	await area.getByText('Правила маршрутизации',{exact:true}).click();
+	await area.getByRole('button',{name:'Добавить',exact:true}).click();
+	await area.getByLabel('Идентификатор').fill('local');
+	await area.getByLabel('Домены',{exact:true}).fill('geosite:category-ru\nfull:example.test');
+	await area.getByLabel('Исключить домены').fill('suffix:skip.test');
+	await area.getByLabel('Источники').fill('192.0.2.0/24');
+	await area.getByRole('button',{name:'Добавить вариант'}).click();
+	await area.getByLabel('IP назначения').last().fill('geoip:ru\n2001:db8::/32');
+	await area.getByLabel('BitTorrent').last().check();
+	await area.getByRole('button',{name:'Проверить'}).click();
+	await area.getByRole('checkbox',{name:/Подтверждаю/}).waitFor();
+	const change = await p.evaluate(()=>window.change);
+	assert.equal(change.section,'rules');
+	const [first,second] = change.value.alternatives;
+	assert.deepEqual(first.domains,[{geosite:'category-ru'},{full:'example.test'}]);
+	assert.deepEqual(first.exclude_domains,[{suffix:'skip.test'}]);
+	assert.deepEqual(first.selector.sources,[{ip:'192.0.2.0/24'}]);
+	assert.deepEqual(second.ips,[{geoip:'ru'},{ip:'2001:db8::/32'}]);
+	assert.deepEqual(second.protocols,['bittorrent']);
+	assert.match(await area.innerText(),/skip\.test/);
+	assert.ok(await p.evaluate(()=>document.documentElement.scrollWidth<=innerWidth));
+});
+
+test('routing-panel refuses oversized drafts before RPC and keeps all text',async t=>{
+	const [p,area] = await accessPanel(t);
+	await area.getByText('Правила маршрутизации',{exact:true}).click();
+	await area.getByRole('button',{name:'Добавить',exact:true}).click();
+	await area.getByLabel('Идентификатор').fill('large');
+	const list=Array.from({length:200},(_,i)=>'suffix:example-'+i+'.test').join('\n');
+	await area.getByLabel('Домены',{exact:true}).fill(list);
+	await area.getByRole('button',{name:'Проверить'}).click();
+	await area.getByText(/4096/).waitFor();
+	assert.equal(await area.getByLabel('Домены',{exact:true}).inputValue(),list);
+	assert.ok(!await p.evaluate(()=>window.change));
+});
+
+test('routing-panel rejects duplicate profile bindings before sending',async t=>{
+	const [p,area] = await accessPanel(t);
+	await area.getByText('Профили маршрутизации',{exact:true}).click();
+	await area.getByRole('button',{name:'Изменить'}).click();
+	await area.getByLabel('Правило',{exact:true}).last().selectOption('local');
+	await area.getByRole('button',{name:'Проверить'}).click();
+	await area.getByText(/повторяется/).waitFor();
+	assert.ok(!await p.evaluate(()=>window.change));
+});
+
+test('routing-panel reorders bindings without dropping flags and excludes self reference',async t=>{
+	const [p,area] = await accessPanel(t);
+	await area.getByText('Профили маршрутизации',{exact:true}).click();
+	await area.getByRole('button',{name:'Изменить'}).click();
+	assert.equal(await area.locator('option').filter({hasText:'Профиль · main'}).count(),0);
+	await area.getByRole('button',{name:'Выше'}).click();
+	await area.getByLabel('Если ничего не подошло').selectOption({label:'Блокировать'});
+	await area.getByRole('button',{name:'Проверить'}).click();
+	await area.getByRole('checkbox',{name:/Подтверждаю/}).waitFor();
+	assert.deepEqual(await p.evaluate(()=>change.value),await p.evaluate(()=>({...data.route_profiles[0],
+		fallback:'block',bindings:data.route_profiles[0].bindings.slice().reverse()})));
+});
 
 test('access-panel preserves proxy auth and requires explicit approval for direct access',async t=>{
 	const [p,area] = await accessPanel(t,{width:320});

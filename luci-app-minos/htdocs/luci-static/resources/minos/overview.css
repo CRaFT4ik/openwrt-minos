@@ -233,3 +233,24 @@ html[data-darkmode="true"] #minos-overview {
 	display: block;
 	opacity: .85;
 }
+
+#minos-access .minos-subrow {
+	border-inline-start: .2rem solid color-mix(in srgb,currentColor 22%,transparent);
+	padding: .4rem .8rem 1rem;
+	margin-block: 1rem;
+}
+#minos-access .minos-row-title {
+	display: flex;
+	align-items: center;
+	gap: .6rem;
+	justify-content: space-between;
+	flex-wrap: wrap;
+	font-weight: 600;
+}
+#minos-access .minos-fields textarea {
+	width: min(100%,36rem);
+	min-width: 0;
+	box-sizing: border-box;
+	font-family: monospace;
+	resize: vertical;
+}

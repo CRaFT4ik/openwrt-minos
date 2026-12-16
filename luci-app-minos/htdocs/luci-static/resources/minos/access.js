@@ -1,5 +1,6 @@
 'use strict';
 'require baseclass';
+'require minos.routes as routing';
 
 function text(value) {
 	return document.createTextNode(String(value));
@@ -26,6 +27,7 @@ function portList(selector) {
 	return selector.ports.map(r => r.start === r.end ? r.start : r.start + '-' + r.end).join(', ');
 }
 function describe(item) {
+	if (item.alternatives || item.bindings) return routing.describe(item,{sourceList,portList,routeName});
 	const enabled = item.enabled ? 'Включено' : 'Выключено';
 	if (item.selector) {
 		const s = item.selector;
@@ -50,8 +52,7 @@ function canonicalBind(value) {
 	}).join('.');
 }
 
-function fields(section, current, refs) {
-	const form = E('div', { 'class':'minos-fields' });
+function controls(form) {
 	function field(label, el, hint) {
 		el.setAttribute('aria-label',label);
 		form.append(E('label', {}, [E('span', {}, label), el]));
@@ -67,8 +68,40 @@ function fields(section, current, refs) {
 		el.value = value;
 		return el;
 	}
+	return {field,input,select};
+}
+
+function selectorFields(node, s = {sources:[],ports:[],transport:'both'}) {
+	const {input,select} = controls(node);
+	const bridge = input('Мост', s.bridge ?? '', 'Например, br-dkr-gw-dir. Пустое поле подходит для всех мостов.');
+	const sources = input('Источники',sourceList(s),'IP-адреса, сети CIDR или MAC-адреса через запятую.');
+	const ports = input('Порты назначения',portList(s),'Например, 443, 8000-8090. Пустое поле означает все порты.');
+	const transport = select('Протокол',[['both','TCP и UDP'],['tcp','TCP'],['udp','UDP']],s.transport);
+	const tokens = el => el.value.trim() ? el.value.split(',').map(t=>t.trim()) : [];
+	return () => {
+		return {
+			bridge:bridge.value.trim() || null, transport:transport.value,
+			sources:tokens(sources).map(v=>/^(?:[a-f\d]{2}:){5}[a-f\d]{2}$/i.test(v)?{mac:v}:{ip:v}),
+			ports:tokens(ports).map(v=>{
+				const range = /^(\d{1,5})(?:-(\d{1,5}))?$/.exec(v);
+				if (!range) throw 'invalid';
+				const start = Number(range[1]), end = Number(range[2] ?? start);
+				if (!start || end < start || end > 65535) throw 'invalid';
+				return {start,end};
+			})
+		};
+	};
+}
+
+function fields(section, current, refs) {
+	const form = E('div', { 'class':'minos-fields' });
+	const {field,input,select} = controls(form);
 	const id = input('Идентификатор', current?.id ?? '', 'Латинские буквы, цифры, дефис, точка или подчёркивание.');
 	id.disabled = !!current;
+	if (section === 'rules' || section === 'route_profiles') {
+		const value = routing.fields(form,section,current,refs,{selector:selectorFields,button,routeName});
+		return [form,()=>({id:id.value.trim(),...value()})];
+	}
 	const enabled = field('Включено', E('input',{type:'checkbox'}));
 	enabled.checked = current?.enabled ?? true;
 	const base = () => ({ id:id.value.trim(), enabled:enabled.checked });
@@ -89,11 +122,7 @@ function fields(section, current, refs) {
 				route:JSON.parse(route.value),authenticated:current?.authenticated ?? false};
 		}];
 	}
-	const s = current?.selector ?? { sources:[], ports:[], transport:'both' };
-	const bridge = input('Мост', s.bridge ?? '', 'Например, br-dkr-gw-dir. Пустое поле подходит для всех мостов.');
-	const sources = input('Источники',sourceList(s),'IP-адреса, сети CIDR или MAC-адреса через запятую.');
-	const ports = input('Порты назначения',portList(s),'Например, 443, 8000-8090. Пустое поле означает все порты.');
-	const transport = select('Протокол',[['both','TCP и UDP'],['tcp','TCP'],['udp','UDP']],s.transport);
+	const readSelector = selectorFields(form,current?.selector);
 	const protect = current?.action?.protect;
 	const action = select('Действие',[['protect','Защитить'],['bypass','Напрямую, вне Kill Switch']],
 		current?.action === 'bypass' ? 'bypass' : 'protect');
@@ -105,19 +134,8 @@ function fields(section, current, refs) {
 	}
 	action.addEventListener('change',sync);
 	sync();
-	const tokens = el => el.value.trim() ? el.value.split(',').map(t=>t.trim()) : [];
 	return [form, () => {
-		const selector = {
-			bridge:bridge.value.trim() || null, transport:transport.value,
-			sources:tokens(sources).map(v=>/^(?:[a-f\d]{2}:){5}[a-f\d]{2}$/i.test(v)?{mac:v}:{ip:v}),
-			ports:tokens(ports).map(v=>{
-				const range = /^(\d{1,5})(?:-(\d{1,5}))?$/.exec(v);
-				if (!range) throw 'invalid';
-				const start = Number(range[1]), end = Number(range[2] ?? start);
-				if (!start || end < start || end > 65535) throw 'invalid';
-				return {start,end};
-			})
-		};
+		const selector = readSelector();
 		if (action.value === 'bypass' && !selector.bridge && !selector.sources.length) throw 'scope';
 		return {...base(),selector,action:action.value === 'bypass' ? 'bypass' :
 			{protect:{profile:profile.value,dns:dns.value}}};
@@ -138,7 +156,8 @@ return baseclass.extend({
 		const tools = E('div',{'class':'minos-tools'});
 		const node = E('section',{id:'minos-access'},[tools,message,body]);
 		let epoch = 0, section, base, state, pending = false, approval, expiry, fresh = 0, reconciliation;
-		const tabs = [['acls','Правила доступа'],['listeners','Локальные прокси']];
+		const tabs = [['acls','Правила доступа'],['listeners','Локальные прокси'],
+			['rules','Правила маршрутизации'],['route_profiles','Профили маршрутизации']];
 		const freshForApply = () => state?.canApply && state.revision === base && Date.now() < fresh && !document.hidden;
 		function invalidate() {
 			epoch++;
@@ -155,6 +174,8 @@ return baseclass.extend({
 				['expired_edit','Срок проверки истёк. Проверьте изменения снова.'],
 				['no_changes','Настройки не изменились.'],
 				['scope','Укажите мост или источники для исключения.'],
+				['oversize','Изменение больше 4096 байт. Разделите условия между несколькими правилами.'],
+				['duplicate','Правило повторяется в профиле. Уберите повтор или выберите другое правило.'],
 				['invalid','Проверьте значения полей и диапазоны портов.'],
 				['malformed','Проверьте идентификатор, адреса, ссылки и занятость портов.'],
 				['uncertain','Результат неизвестен. Сверьте сохранённые настройки перед следующей правкой.']
@@ -212,7 +233,9 @@ return baseclass.extend({
 			try {
 				const rows = await read(key,ticket);
 				if (ticket !== epoch) return;
-				message.textContent = notice || (key === 'acls' ?
+				message.textContent = notice || (key === 'rules' ? 'После создания правила укажите его маршрут в профиле.' :
+					key === 'route_profiles' ? 'Порядок привязок определяет, куда отправится трафик.' :
+					key === 'acls' ?
 					'Сначала проверяются верхние правила. Прямые исключения обходят VPN и Kill Switch.' :
 					'Для подключения укажите адрес и порт прокси на устройстве. Входящий доступ задаётся в firewall4.');
 				if (api.edit) body.append(button('Добавить',()=>edit(null,rows.length),true));
@@ -239,7 +262,9 @@ return baseclass.extend({
 			message.textContent = 'Загрузка…';
 			try {
 				const refs = {};
-				for (const key of ['profiles',section === 'acls' ? 'dns':'nodes'])
+				const needs = {acls:['profiles','dns'],listeners:['profiles','nodes'],rules:[],
+					route_profiles:['profiles','nodes','rule_ids']};
+				for (const key of needs[section])
 					refs[key] = await read(key,ticket);
 				if (ticket !== epoch) return;
 				const [form,value] = fields(section,item,refs);
@@ -262,7 +287,9 @@ return baseclass.extend({
 			try {
 				await api.authorize();
 				if (ticket !== epoch) return;
-				const reply = await api.review({version:1,base_revision:revision,patch:{row}});
+				const payload = {version:1,base_revision:revision,patch:{row}};
+				if (new TextEncoder().encode(JSON.stringify(payload)).length > 4096) throw 'oversize';
+				const reply = await api.review(payload);
 				if (ticket !== epoch) return;
 				if (reply.version !== 1 || reply.base_revision !== revision ||
 					typeof reply.edit_id !== 'string' || !/^[a-f0-9]{32}$/.test(reply.edit_id) ||
@@ -277,7 +304,9 @@ return baseclass.extend({
 				body.replaceChildren();
 				if (old) body.append(E('p',{},text('Сейчас · ' + describe(old))));
 				if (row.value) body.append(E('p',{},text('После применения · ' + describe(row.value))));
-				body.append(E('p',{},section === 'listeners' ?
+				body.append(E('p',{},section === 'rules' || section === 'route_profiles' ?
+					'Изменение затронет все связанные профили. Прямой маршрут выводит трафик без VPN.' :
+					section === 'listeners' ?
 					'Прямой прокси работает вне Kill Switch. Проверьте, кому разрешён доступ в firewall4.' :
 					'Исключения и порядок правил могут разрешить прямой выход в интернет без Kill Switch.'),
 					E('label',{},[agree,text(' Подтверждаю изменение доступа')]),
