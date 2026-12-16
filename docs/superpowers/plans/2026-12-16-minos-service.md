@@ -21,19 +21,19 @@
 
 **Files:** minos-core/src/{lib,service,draft}.rs, minos-core/src/service/*, minos-core/tests/service.rs and related lab fixtures.
 
-- [ ] Red tests against a real Store and private Unix socket. Verify endpoint identity, stale and parallel edits, revision precision, one-use scoped approvals, expiry across suspend and restart, interrupted client, unknown or duplicated fields, oversized and stalled input, shutdown, no raw state exposure and disarm confirmation.
-- [ ] Implement the minimal controller interface for status, review, cancel and submit. Use a single bounded writer, a typed runtime adapter accepting or rejecting a candidate, and precise classified errors. Never hold a Store mutation open waiting on client I/O. Require fresh evidence to display an observed route. Explicitly handle pending and uncertain durable state. Match overview.create({canEdit,review,prepare,cancel}) and update({revision,policy,runtime}); preserve decimal string revisions, fail closed for absent runtime facts. Cancel cannot mutate active policy and should not cancel a newer edit in another tab. Test and commit.
+- [x] Red tests against a real Store and private Unix socket. Verify endpoint identity, stale and parallel edits, revision precision, one-use scoped approvals, expiry across suspend and restart, interrupted client, unknown or duplicated fields, oversized and stalled input, shutdown, no raw state exposure and disarm confirmation.
+- [x] Implement the minimal controller interface for status, review, cancel and submit. Use a single bounded writer, a typed runtime adapter accepting or rejecting a candidate, and precise classified errors. Never hold a Store mutation open waiting on client I/O. Require fresh evidence to display an observed route. Explicitly handle pending and uncertain durable state. Match overview.create({canEdit,review,prepare,cancel}) and update({revision,policy,runtime}); preserve decimal string revisions, fail closed for absent runtime facts. Cancel cannot mutate active policy and should not cancel a newer edit in another tab. Test and commit.
 
 ### Task 2. OpenWrt service and rpcd integration
 
 **Files:** minos-cli/src/*, minos-cli/Cargo.toml, minos-core/src/service/*, openwrt/*, lab/*, Cargo.lock if needed.
 
-- [ ] Red tests for exact rpcd list/call behavior, typed restricted envelope, method ACLs, editor binding, service start/stop, restart after failure, refused unsupported actions and redacted errors. Exercise actual rpcd, ubus and procd in virtual OpenWrt.
-- [ ] Wire service entrypoint, rpcd adapter and least-privilege ACLs. Keep service inactive on installation until explicit commissioning and provide truthful unavailable status. Admit lab runtime only through a separate non-packaged test executable. Commit.
+- [x] Red tests for exact rpcd list/call behavior, typed restricted envelope, method ACLs, editor binding, service start/stop, restart after failure, refused unsupported actions and redacted errors. Exercise actual rpcd, ubus and procd in virtual OpenWrt.
+- [x] Wire service entrypoint, rpcd adapter and least-privilege ACLs. Keep service inactive on installation until explicit commissioning and provide truthful unavailable status. Admit lab runtime only through a separate non-packaged test executable. Commit.
 
 ### Task 3. Real LuCI page and browser flow
 
 **Files:** luci-app-minos/*, lab/ui/*, docs/luci.md and README.md.
 
-- [ ] Red tests for menu discovery, loading, read-only rendering, polling, error and reconnect, conflicting browser edits, review, consent, confirmation and runtime reconciliation. Test mobile and desktop. Include a live ARM64 virtual LuCI exercise through the real rpcd adapter.
-- [ ] Add thin view and RPC bindings, show administrator guidance at the relevant point, avoid manual firewall instructions and unsafe retries. Document support boundaries. Test, commit and request whole-branch review.
+- [x] Red tests for menu discovery, loading, read-only rendering, polling, error and reconnect, conflicting browser edits, review, consent, confirmation and runtime reconciliation. Test mobile and desktop. Include a live ARM64 virtual LuCI exercise through the real rpcd adapter.
+- [x] Add thin view and RPC bindings, show administrator guidance at the relevant point, avoid manual firewall instructions and unsafe retries. Document support boundaries. Test, commit and request whole-branch review.
