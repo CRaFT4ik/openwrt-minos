@@ -1,0 +1,536 @@
+//! Read-only Linux evidence. Disk contents cannot establish what a daemon
+//! has loaded. Require a guarded restart and fresh probes before activation.
+use super::{syntax, Config, Exception};
+use std::{net::SocketAddr, path::Path};
+#[derive(Debug, PartialEq, Eq)]
+pub enum ObserveError {
+    Io,
+    Limit,
+    Process,
+    Executable,
+    NetworkNamespace,
+    MultiplePrimaries,
+    Listener,
+    Path,
+    Stale,
+    Syntax(syntax::SyntaxError),
+}
+
+#[derive(PartialEq, Eq)]
+pub struct ProxyProcess {
+    pub listener: SocketAddr,
+    /// Sensitive. Compare all arguments with package settings, never log them.
+    pub argv: Vec<String>,
+}
+
+#[derive(PartialEq, Eq)]
+pub struct Snapshot {
+    pub primary: SocketAddr,
+    pub generated: Config,
+    pub included: Vec<Exception>,
+    pub proxies: Vec<ProxyProcess>,
+    pub resolv_servers: Vec<SocketAddr>,
+    generation: Generation,
+}
+
+/// Require two consistent observations. A stopped proxy produces an empty
+/// list. The caller must reconcile it with the requested mode and UCI.
+pub fn snapshot() -> Result<Snapshot, ObserveError> {
+    snapshot_at(Path::new("/"))
+}
+
+impl Snapshot {
+    /// Compare complete evidence again after external checks or probes.
+    pub fn unchanged(&self) -> Result<(), ObserveError> {
+        if self == &snapshot()? {
+            Ok(())
+        } else {
+            Err(ObserveError::Stale)
+        }
+    }
+}
+
+use sha2::{Digest, Sha256};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fs::{self, File, Metadata, OpenOptions},
+    io::{self, Read},
+    net::IpAddr,
+    os::{
+        fd::AsRawFd,
+        unix::fs::{MetadataExt, OpenOptionsExt},
+    },
+    path::PathBuf,
+};
+use ObserveError::{Limit, Listener, Path as UnsafePath, Process, Stale};
+type Check<T> = Result<T, ObserveError>;
+impl From<io::Error> for ObserveError {
+    fn from(_: io::Error) -> Self {
+        Self::Io
+    }
+}
+
+impl From<syntax::SyntaxError> for ObserveError {
+    fn from(e: syntax::SyntaxError) -> Self {
+        Self::Syntax(e)
+    }
+}
+
+#[derive(Default, PartialEq, Eq)]
+struct Generation {
+    files: Vec<(String, Stamp, [u8; 32])>,
+    processes: Vec<(u32, u64, Stamp, Stamp)>,
+    listeners: BTreeSet<(SocketAddr, bool, u64)>,
+}
+
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+struct Stamp(u64, u64, i64, i64);
+fn stamp(m: Metadata) -> Stamp {
+    Stamp(m.dev(), m.ino(), m.ctime(), m.ctime_nsec())
+}
+
+fn bounded(f: File, max: usize) -> Check<String> {
+    let mut s = String::new();
+    f.take(max as u64 + 1).read_to_string(&mut s)?;
+    if s.len() > max {
+        return Err(Limit);
+    }
+    Ok(s)
+}
+
+fn pinned(f: &File) -> PathBuf {
+    PathBuf::from(format!("/proc/self/fd/{}", f.as_raw_fd()))
+}
+
+// Traverse only real directories beneath the pinned root. Inspect type
+// with O_PATH before opening for data, including for device nodes and FIFOs.
+fn descend(root: &File, name: &str) -> Check<File> {
+    let mut f = root.try_clone()?;
+    for part in name.strip_prefix('/').ok_or(UnsafePath)?.split('/') {
+        if matches!(part, "" | "." | "..") || !f.metadata()?.is_dir() {
+            return Err(UnsafePath);
+        }
+        f = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_PATH | libc::O_NOFOLLOW)
+            .open(pinned(&f).join(part))?;
+    }
+    Ok(f)
+}
+
+struct Sources<'a> {
+    host: File,
+    jail: File,
+    remaining: usize,
+    generation: &'a mut Generation,
+}
+
+impl Sources<'_> {
+    fn open(&self, path: &str) -> Check<File> {
+        let mut active = None;
+        for root in [&self.host, &self.jail] {
+            // OpenWrt /var -> tmp on the host. ujail mounts /var/etc directly.
+            let name = if let Some(rest) = path.strip_prefix("/var/") {
+                let var = descend(root, "/var")?;
+                if var.metadata()?.is_symlink() {
+                    let dest = fs::read_link(pinned(root).join("var"))?;
+                    if dest != Path::new("tmp") && dest != Path::new("/tmp") {
+                        return Err(UnsafePath);
+                    }
+                    format!("/tmp/{rest}")
+                } else {
+                    path.to_owned()
+                }
+            } else {
+                path.to_owned()
+            };
+            let f = descend(root, &name)?;
+            if let Some(old) = active {
+                if stamp(File::metadata(&old)?) != stamp(f.metadata()?) {
+                    return Err(Stale);
+                }
+            }
+            active = Some(f);
+        }
+        active.ok_or(UnsafePath)
+    }
+    fn record(&mut self, path: &str, id: Stamp, text: &str) -> Check<()> {
+        let files = &mut self.generation.files;
+        if files.len() >= 128 {
+            return Err(Limit);
+        }
+        if files.iter().any(|(_, other, _)| *other == id) {
+            return Err(UnsafePath);
+        }
+        files.push((path.into(), id, Sha256::digest(text).into()));
+        Ok(())
+    }
+    fn text(&mut self, path: &str) -> Check<String> {
+        let f = self.open(path)?;
+        let meta = f.metadata()?;
+        if !meta.is_file() || meta.nlink() != 1 {
+            return Err(UnsafePath);
+        }
+        let id = stamp(meta);
+        let text = bounded(File::open(pinned(&f))?, self.remaining)?;
+        if stamp(f.metadata()?) != id {
+            return Err(Stale);
+        }
+        self.remaining -= text.len();
+        self.record(path, id, &text)?;
+        Ok(text)
+    }
+    fn entries(&mut self, path: &str) -> Check<Vec<String>> {
+        let f = self.open(path)?;
+        if !f.metadata()?.is_dir() {
+            return Err(UnsafePath);
+        }
+        let id = stamp(f.metadata()?);
+        let mut out = vec![];
+        for entry in fs::read_dir(pinned(&f))? {
+            if out.len() >= 128 {
+                return Err(Limit);
+            }
+            let name = entry?.file_name().into_string().map_err(|_| UnsafePath)?;
+            if name.starts_with('.')
+                || !name
+                    .bytes()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_' | b'.'))
+            {
+                return Err(UnsafePath);
+            }
+            out.push(format!("{path}/{name}"));
+        }
+        if stamp(f.metadata()?) != id {
+            return Err(Stale);
+        }
+        self.record(path, id, "")?;
+        out.sort();
+        Ok(out)
+    }
+    fn configuration(&mut self, instance: &str) -> Check<Configuration> {
+        let parsed = syntax::parse(&self.text(&format!("/var/etc/dnsmasq.conf.{instance}"))?)?;
+        let servers = match parsed.resolv_file.as_deref() {
+            Some(path @ "/tmp/resolv.conf.d/resolv.conf.auto") => {
+                syntax::parse_resolv(&self.text(path)?)?
+            }
+            None if parsed.config.no_resolv => vec![],
+            _ => return Err(UnsafePath),
+        };
+        let mut included = vec![];
+        let mut zones = BTreeMap::<String, BTreeSet<Option<SocketAddr>>>::new();
+        let mut register = |d: &Exception| -> Check<()> {
+            let targets = zones.entry(d.domain.clone()).or_default();
+            if (!targets.is_empty() && (d.target.is_none() || targets.contains(&None)))
+                || !targets.insert(d.target)
+            {
+                return Err(syntax::SyntaxError::Conflict.into());
+            }
+            Ok(())
+        };
+        for d in &parsed.config.domains {
+            register(d)?
+        }
+        for entry in parsed.includes {
+            let paths = match entry {
+                syntax::Include::Dir(p) if p == format!("/tmp/dnsmasq.{instance}.d") => {
+                    self.entries(&p)?
+                }
+                syntax::Include::File(p)
+                    if matches!(
+                        p.as_str(),
+                        "/etc/dnsmasq.conf"
+                            | "/usr/share/dnsmasq/dhcpbogushostname.conf"
+                            | "/usr/share/dnsmasq/rfc6761.conf"
+                            | "/usr/share/dnsmasq/trust-anchors.conf"
+                    ) =>
+                {
+                    vec![p]
+                }
+                _ => return Err(UnsafePath),
+            };
+            for path in paths {
+                for d in syntax::parse_included(&self.text(&path)?)? {
+                    if parsed.config.domains.len() + included.len() >= 4096 {
+                        return Err(Limit);
+                    }
+                    register(&d)?;
+                    included.push(d)
+                }
+            }
+        }
+        Ok(Configuration {
+            generated: parsed.config,
+            included,
+            servers,
+        })
+    }
+}
+
+struct Configuration {
+    generated: Config,
+    included: Vec<Exception>,
+    servers: Vec<SocketAddr>,
+}
+
+fn instance(argv: &[String]) -> Check<&str> {
+    let [exe, c, conf, k, x, pid] = argv else {
+        return Err(Process);
+    };
+    let id = conf.strip_prefix("/var/etc/dnsmasq.conf.").ok_or(Process)?;
+    if exe != "/usr/sbin/dnsmasq"
+        || c != "-C"
+        || k != "-k"
+        || x != "-x"
+        || id.is_empty()
+        || id.len() > 64
+        || !id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        || pid != &format!("/var/run/dnsmasq/dnsmasq.{id}.pid")
+    {
+        return Err(Process);
+    }
+    Ok(id)
+}
+
+struct Daemon {
+    dir: PathBuf,
+    argv: Vec<String>,
+    fds: BTreeSet<u64>,
+}
+
+fn descriptors(dir: &Path) -> Check<BTreeSet<u64>> {
+    let mut fds = BTreeSet::new();
+    for (i, entry) in fs::read_dir(dir.join("fd"))?.enumerate() {
+        if i >= 4096 {
+            return Err(Limit);
+        }
+        let path = match fs::read_link(entry?.path()) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+            v => v?,
+        };
+        if let Some(n) = path
+            .to_str()
+            .and_then(|s| s.strip_prefix("socket:["))
+            .and_then(|s| s.strip_suffix(']'))
+        {
+            fds.insert(n.parse().map_err(|_| Process)?);
+        }
+    }
+    Ok(fds)
+}
+
+fn processes(root: &Path, g: &mut Generation) -> Check<(Daemon, Vec<Daemon>)> {
+    let proc = root.join("proc");
+    // nsfs may recreate the inode with a fresh ctime on each lookup.
+    let ns = fs::metadata(proc.join("self/ns/net"))?;
+    let mut pids = BTreeSet::new();
+    for (i, entry) in fs::read_dir(&proc)?.enumerate() {
+        if i >= 8192 {
+            return Err(Limit);
+        }
+        if let Ok(pid) = entry?.file_name().to_string_lossy().parse::<u32>() {
+            pids.insert(pid);
+        }
+    }
+    let mut primary = None;
+    let mut proxies = vec![];
+    for pid in pids {
+        let dir = proc.join(pid.to_string());
+        let exe = dir.join("exe");
+        let link = match fs::read_link(&exe) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => continue, // kernel thread or exited
+            r => r?,
+        };
+        let name = match link.file_name().and_then(|n| n.to_str()) {
+            Some(n @ ("dnsmasq" | "https-dns-proxy")) => n,
+            Some("dnsmasq (deleted)" | "https-dns-proxy (deleted)") => return Err(Process),
+            _ => continue,
+        };
+        let binary = stamp(fs::metadata(exe)?);
+        if binary != stamp(fs::metadata(root.join("usr/sbin").join(name))?) {
+            return Err(ObserveError::Executable);
+        }
+        let net = fs::metadata(dir.join("ns/net"))?;
+        if (net.dev(), net.ino()) != (ns.dev(), ns.ino()) {
+            return Err(ObserveError::NetworkNamespace);
+        }
+        let stat = bounded(File::open(dir.join("stat"))?, 4096)?;
+        let start = stat
+            .rsplit_once(") ")
+            .and_then(|(_, s)| s.split_ascii_whitespace().nth(19))
+            .and_then(|s| s.parse().ok())
+            .ok_or(Process)?;
+        let cmd = bounded(File::open(dir.join("cmdline"))?, 8192)?;
+        let argv: Vec<String> = cmd
+            .strip_suffix('\0')
+            .ok_or(Process)?
+            .split('\0')
+            .map(String::from)
+            .collect();
+        if argv[0] != format!("/usr/sbin/{name}") {
+            return Err(Process);
+        }
+        g.processes
+            .push((pid, start, binary, stamp(fs::metadata(dir.join("root"))?)));
+        let daemon = Daemon {
+            argv,
+            fds: descriptors(&dir)?,
+            dir,
+        };
+        if name == "dnsmasq" {
+            if primary.replace(daemon).is_some() {
+                return Err(ObserveError::MultiplePrimaries);
+            }
+        } else {
+            if proxies.len() >= 64 {
+                return Err(Limit);
+            }
+            proxies.push(daemon);
+        }
+    }
+    Ok((primary.ok_or(Process)?, proxies))
+}
+
+// As in xray::runtime, /proc uses native-endian u32 words.
+fn address(s: &str, v6: bool) -> Option<SocketAddr> {
+    let (host, port) = s.split_once(':')?;
+    if port.len() != 4 || host.len() != if v6 { 32 } else { 8 } {
+        return None;
+    }
+    let word = |s: &str| u32::from_str_radix(s, 16).ok().map(u32::to_ne_bytes);
+    let ip = if v6 {
+        let mut buf = [0; 16];
+        for (i, dst) in buf.chunks_exact_mut(4).enumerate() {
+            dst.copy_from_slice(&word(host.get(i * 8..i * 8 + 8)?)?)
+        }
+        IpAddr::from(buf)
+    } else {
+        IpAddr::from(word(host)?)
+    };
+    Some(SocketAddr::new(ip, u16::from_str_radix(port, 16).ok()?))
+}
+
+struct Socket {
+    addr: SocketAddr,
+    udp: bool,
+    listening: bool,
+    inode: u64,
+}
+
+fn sockets(proc: &Path) -> Check<Vec<Socket>> {
+    let mut rows = vec![];
+    for table in ["udp", "tcp", "udp6", "tcp6"] {
+        let text = bounded(File::open(proc.join("net").join(table))?, 2 * 1024 * 1024)?;
+        let mut lines = text.lines();
+        if !lines
+            .next()
+            .is_some_and(|s| s.contains("local_address") && s.contains("inode"))
+        {
+            return Err(Listener);
+        }
+        let udp = table.starts_with("udp");
+        for line in lines {
+            let mut fields = line.split_ascii_whitespace();
+            let addr =
+                address(fields.nth(1).ok_or(Listener)?, table.ends_with('6')).ok_or(Listener)?;
+            let state = fields.nth(1).ok_or(Listener)?;
+            let inode = fields
+                .nth(5)
+                .ok_or(Listener)?
+                .parse()
+                .map_err(|_| Listener)?;
+            let listening = state == if udp { "07" } else { "0A" };
+            if udp || listening {
+                rows.push(Socket {
+                    addr,
+                    udp,
+                    listening,
+                    inode,
+                })
+            }
+        }
+    }
+    Ok(rows)
+}
+
+fn verify(
+    rows: &[Socket],
+    daemon: &Daemon,
+    expected: SocketAddr,
+    primary: bool,
+    g: &mut Generation,
+) -> Check<()> {
+    let mut pair = BTreeSet::new();
+    for s in rows.iter().filter(|s| s.addr.port() == expected.port()) {
+        if !s.listening
+            || !daemon.fds.contains(&s.inode)
+            || s.inode == 0
+            || (!primary && s.addr != expected)
+            || s.addr.ip().is_unspecified()
+            || s.addr.ip() != s.addr.ip().to_canonical()
+            || !pair.insert((s.addr, s.udp))
+        {
+            return Err(Listener);
+        }
+        g.listeners.insert((s.addr, s.udp, s.inode));
+    }
+    if !pair.contains(&(expected, true)) || !pair.contains(&(expected, false)) {
+        return Err(Listener);
+    }
+    Ok(())
+}
+
+fn collect(root: &Path) -> Check<Snapshot> {
+    let mut generation = Generation::default();
+    let (dns, daemons) = processes(root, &mut generation)?;
+    let config = Sources {
+        host: File::open(root)?,
+        jail: File::open(dns.dir.join("root"))?,
+        remaining: syntax::MAX_BYTES,
+        generation: &mut generation,
+    }
+    .configuration(instance(&dns.argv)?)?;
+    let rows = sockets(&root.join("proc"))?;
+    let primary = SocketAddr::from(([127, 0, 0, 1], 53));
+    verify(&rows, &dns, primary, true, &mut generation)?;
+    let mut proxies = vec![];
+    for daemon in daemons {
+        let mut tcp = rows
+            .iter()
+            .filter(|s| !s.udp && daemon.fds.contains(&s.inode));
+        let listener = tcp.next().ok_or(Listener)?.addr;
+        if !listener.ip().is_loopback()
+            || listener.port() == 53
+            || tcp.next().is_some()
+            || rows.iter().any(|s| {
+                s.udp && s.listening && s.addr != listener && daemon.fds.contains(&s.inode)
+            })
+            || proxies
+                .iter()
+                .any(|p: &ProxyProcess| p.listener == listener)
+        {
+            return Err(Listener);
+        }
+        verify(&rows, &daemon, listener, false, &mut generation)?;
+        proxies.push(ProxyProcess {
+            listener,
+            argv: daemon.argv,
+        });
+    }
+    Ok(Snapshot {
+        primary,
+        generated: config.generated,
+        included: config.included,
+        resolv_servers: config.servers,
+        proxies,
+        generation,
+    })
+}
+
+pub(super) fn snapshot_at(root: &Path) -> Check<Snapshot> {
+    let first = collect(root)?;
+    if collect(root)? != first {
+        return Err(Stale);
+    }
+    Ok(first)
+}
