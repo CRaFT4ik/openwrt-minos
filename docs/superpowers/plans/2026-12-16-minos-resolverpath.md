@@ -13,7 +13,7 @@
 - Never assume that DNS is encrypted from service availability. Show when package is absent or stopped and how it relates to configured mode. Support explicit system resolution without recommending implicit ISP fallback.
 
 ### Task 1. Actual resolver state and intent
-- [ ] Write targeted tests including package absent, UCI pending, stale evidence, mismatch with running state, explicit exceptions and bootstrap.
-- [ ] Connect production DNS inventory to the sole owner, limited read RPC and LuCI. Add explanation for consumers.
-- [ ] Validate with targeted tests, Chromium and ARM guest. Check permissions and disclosure.
-- [ ] Obtain independent QA and architecture and quality review before merge.
+- [x] Write targeted tests including package absent, UCI pending, stale evidence, mismatch with running state, explicit exceptions and bootstrap.
+- [x] Connect production DNS inventory to the sole owner, limited read RPC and LuCI. Add explanation for consumers.
+- [x] Validate with targeted tests, Chromium and ARM guest. Check permissions and disclosure.
+- [x] Obtain independent QA and architecture and quality review before merge.
