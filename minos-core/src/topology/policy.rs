@@ -162,7 +162,7 @@ fn validate_link(link: &Link, role: Role) -> Result<()> {
     }
 }
 
-fn network(a: &Address) -> Result<Option<IpNet>> {
+fn usable(a: &Address) -> Result<()> {
     require(
         a.valid
             && a.preferred
@@ -174,7 +174,11 @@ fn network(a: &Address) -> Result<Option<IpNet>> {
                     | libc::IFA_F_DEPRECATED
                     | libc::IFA_F_TENTATIVE)
                 == 0,
-    )?;
+    )
+}
+
+fn network(a: &Address) -> Result<Option<IpNet>> {
+    usable(a)?;
     if matches!(a.local,IpAddr::V6(v) if v.is_unicast_link_local()) {
         require(a.scope == 253 && a.prefix == 64)?;
         return Ok(None);
@@ -236,24 +240,37 @@ pub fn resolve<'a>(
         .iter()
         .find(|(_, l)| l.name == "lo")
         .ok_or(Conflict)?;
-    require(loopback.hardware_type == 772 && loopback.flags & 9 == 9 && loopback.master.is_none())?;
+    require(
+        loopback.hardware_type == 772
+            && loopback.flags & 9 == 9
+            && loopback.master.is_none()
+            && loopback.carrier
+            && matches!(loopback.operstate, 0 | 6)
+            && loopback.peer.is_none()
+            && loopback.peer_netns.is_none()
+            && loopback.kind.is_none(),
+    )?;
     let mut locals = BTreeSet::new();
     let mut addresses: BTreeMap<u32, Vec<IpNet>> = BTreeMap::new();
     for a in &snapshot.addresses {
         require(snapshot.links.contains_key(&a.index))?;
         if a.index == lo {
-            require(
-                a.local.is_loopback()
-                    && a.scope == 254
-                    && a.valid
-                    && a.preferred
-                    && a.peer.is_none(),
-            )?;
+            usable(a)?;
+            require(a.scope == 254 && a.local.is_loopback() && locals.insert(a.local))?;
+            require(match a.local {
+                IpAddr::V4(_) => (8..=32).contains(&a.prefix),
+                IpAddr::V6(_) => a.prefix == 128,
+            })?;
         } else if let Some(net) = network(a)? {
             require(locals.insert(a.local))?;
             addresses.entry(a.index).or_default().push(net);
         }
     }
+    require(
+        locals.contains(&IpAddr::V4(std::net::Ipv4Addr::LOCALHOST))
+            && locals.contains(&IpAddr::V6(std::net::Ipv6Addr::LOCALHOST)),
+    )?;
+    let mut docker = Vec::new();
     let mut seen = BTreeSet::new();
     let mut networks = Vec::<IpNet>::new();
     let mut l2 = vec![];
@@ -298,6 +315,9 @@ pub fn resolve<'a>(
                         .any(|n| n.contains(&net.network()) || net.contains(&n.network())),
             )?;
             networks.push(net);
+            if matches!(role, Role::Docker) {
+                docker.push(net);
+            }
             if !matches!(role, Role::Wan | Role::Dormant) {
                 policy.internal.push(transit::Link {
                     dev: name.clone(),
@@ -328,6 +348,11 @@ pub fn resolve<'a>(
                     .parse::<IpNet>()
                     .or_else(|_| ip.parse::<IpAddr>().map(IpNet::from))
                     .map_err(|_| Conflict)?;
+                // Reassigned container addresses must never inherit bypass.
+                // Only an explicit whole network or bridge grant is supported.
+                if matches!(rule.action, crate::model::Access::Bypass) {
+                    require(!docker.iter().any(|d| d.contains(&net) && *d != net))?;
+                }
                 if net.prefix_len() == net.max_prefix_len() {
                     require(eligible_host(net.addr()))?;
                 }

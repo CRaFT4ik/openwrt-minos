@@ -85,6 +85,7 @@ class KernelTopology(unittest.TestCase):
         self.bridge("clients", "lan", "192.0.2.1")
         self.bridge("containers", "docker", "192.0.2.5")
         self.command("ip addr add 2001:db8:1::1/64 dev clients nodad")
+        self.command("ip addr add 2001:db8:2::1/64 dev containers nodad")
         self.command("ip addr del 198.51.100.1/30 dev wan")
         self.command("ip addr add 198.51.100.1/30 dev wan valid_lft 600 preferred_lft 500")
 
@@ -131,6 +132,7 @@ class KernelTopology(unittest.TestCase):
         self.command("ip link del containers")
         self.verify("denied")
         self.bridge("containers", "docker", "192.0.2.5")
+        self.command("ip addr add 2001:db8:2::1/64 dev containers nodad")
         self.verify("approved")
         self.verify("approved", f"STALE_INDEX={stale_index}")
         self.command("ip link add unknown type dummy")
@@ -149,3 +151,26 @@ class KernelTopology(unittest.TestCase):
         self.verify("approved")
         self.command("ip link set clients down")
         self.verify("denied")
+
+    def test_loopback(self):
+        self.setup_policy()
+        self.command("ip addr del ::1/128 dev lo")
+        self.verify("denied")
+        self.command("ip addr add ::1/1 dev lo scope host nodad")
+        self.verify("denied")
+        self.command("ip addr del ::1/1 dev lo")
+        self.command("ip addr add ::1/128 dev lo scope host nodad preferred_lft 0")
+        self.verify("denied")
+        self.command("ip addr del ::1/128 dev lo")
+        self.command("ip addr add ::1/128 dev lo scope host nodad")
+        self.command("ip addr del 127.0.0.1/8 dev lo")
+        self.verify("denied")
+        self.command("ip addr add 127.0.0.1/7 dev lo scope host")
+        self.verify("denied")
+        self.command("ip addr del 127.0.0.1/7 dev lo")
+        self.command("ip addr add 127.0.0.1/8 dev lo scope host")
+        self.verify("approved")
+
+    def test_switches(self):
+        self.setup_policy()
+        self.verify("switches")

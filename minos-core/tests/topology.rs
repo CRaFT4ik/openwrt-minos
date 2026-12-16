@@ -15,7 +15,10 @@ fn kernel() {
         cold_isolated(&snapshot).unwrap();
         return;
     }
-    if matches!(stage.as_str(), "approved" | "denied" | "replaced") {
+    if matches!(
+        stage.as_str(),
+        "switches" | "approved" | "denied" | "replaced"
+    ) {
         return policy_test(&snapshot, &stage);
     }
     let id = |name: &str| {
@@ -193,6 +196,7 @@ fn policy_test(inv: &Inventory, stage: &str) {
         action: Access::Bypass,
     });
     if stage == "denied" {
+        d.listeners.clear();
         assert!(resolve(inv, &d, request()).is_err());
         return;
     }
@@ -203,19 +207,12 @@ fn policy_test(inv: &Inventory, stage: &str) {
         resolve(inv, &d, r).unwrap();
         return;
     }
-    let mut switches = document();
-    for enabled in [false, true] {
-        let mut r = request();
-        r.policy.kill_switch = !enabled;
-        switches.kill_switch = enabled;
-        switches.client_vpn = !enabled;
-        switches.router_vpn = enabled;
-        let a = resolve(inv, &switches, r).unwrap();
-        assert_eq!(a.policy().kill_switch, enabled);
+    if stage == "switches" {
+        return switches(inv, request);
     }
     assert!(cold_isolated(inv).is_err());
     let a = resolve(inv, &d, request()).unwrap();
-    assert_eq!(a.policy().internal.len(), 5);
+    assert_eq!(a.policy().internal.len(), 6);
     assert_eq!(a.policy().wan, ["wan", "tunnel"]);
     assert!(a.policy().bypass.is_empty());
     assert_eq!(
@@ -271,6 +268,40 @@ fn policy_test(inv: &Inventory, stage: &str) {
         .unwrap()
         .prepare(inv, transit::Inventory::default(), true)
         .is_err());
+    d.acls[0].selector.bridge = Some("containers".into());
+    d.acls[0].selector.sources.clear();
+    resolve(inv, &d, request())
+        .unwrap()
+        .prepare(inv, transit::Inventory::default(), true)
+        .unwrap();
+    for bridge in [Some("containers".into()), None] {
+        d.acls[0].selector.bridge = bridge;
+        d.acls[0].selector.sources = vec![Source::Ip("192.0.2.4/30".into())];
+        resolve(inv, &d, request())
+            .unwrap()
+            .prepare(inv, transit::Inventory::default(), true)
+            .unwrap();
+        for target in [
+            "192.0.2.6",
+            "192.0.2.6/32",
+            "192.0.2.6/31",
+            "2001:db8:2::2",
+            "2001:db8:2::2/128",
+            "2001:db8:2::/80",
+        ] {
+            d.acls[0].selector.sources = vec![Source::Ip(target.into())];
+            assert!(resolve(inv, &d, request()).is_err());
+        }
+    }
+    d.acls[0].action = Access::Protect {
+        profile: d.default_profile.clone(),
+        dns: d.default_dns.clone(),
+    };
+    d.acls[0].selector.sources = vec![Source::Ip("192.0.2.6".into())];
+    resolve(inv, &d, request())
+        .unwrap()
+        .prepare(inv, transit::Inventory::default(), true)
+        .unwrap();
     d.acls.clear();
     for bind in ["0.0.0.0", "::", "198.51.100.1", "192.0.2.2"] {
         d.listeners[0].bind = bind.parse().unwrap();
@@ -285,4 +316,70 @@ fn policy_test(inv: &Inventory, stage: &str) {
         .unwrap();
     d.listeners[0].bind = "192.0.2.1".parse().unwrap();
     resolve(inv, &d, request()).unwrap();
+}
+
+fn switches(inv: &Inventory, request: impl Fn() -> Intent) {
+    use minos_core::{
+        dispatch::Settings,
+        xray::{Origin, Transparent},
+    };
+    for flags in 0..8 {
+        let client = flags & 1 != 0;
+        let router = flags & 2 != 0;
+        let kill = flags & 4 != 0;
+        let mut d = Document {
+            client_vpn: client,
+            router_vpn: router,
+            kill_switch: kill,
+            ..Document::default()
+        };
+        d.listeners.clear();
+        d.dns
+            .iter_mut()
+            .find(|dns| dns.id == d.default_dns)
+            .unwrap()
+            .intercept_53 = true;
+        let mut r = request();
+        r.policy.kill_switch = !kill;
+        let a = resolve(inv, &d, r).unwrap();
+        assert_eq!(a.policy().kill_switch, kill);
+        let mut transparent = vec![];
+        if client {
+            transparent.push(Transparent {
+                origin: Origin::Client,
+                port: 17991,
+            });
+        }
+        if router {
+            transparent.push(Transparent {
+                origin: Origin::Router,
+                port: 17992,
+            });
+        }
+        let settings = Settings {
+            loopback_isolated: true,
+            transparent,
+            resolver: "127.0.0.1:21553".parse().unwrap(),
+            transit_fake: None,
+            local_fake: None,
+            first_private: 23000,
+            probe_ip: "127.0.0.1".parse().unwrap(),
+            transit_probe: 24000,
+            local_probe: 25000,
+            dual_stack: &[],
+        };
+        let ready = client != router;
+        let live = a
+            .prepare(inv, transit::Inventory::default(), ready)
+            .unwrap()
+            .bind(settings, |_| None, &[])
+            .unwrap();
+        let nft = &live.plan().nft_batch;
+        assert_eq!(nft.contains("chain inet minos guard"), kill);
+        assert_eq!(nft.contains("redirect"), ready);
+        for family in ["ip to 127.0.0.1:", "ip6 to [::1]:"] {
+            assert_eq!(nft.contains(&format!("tproxy {family}17991")), client);
+            assert_eq!(nft.contains(&format!("tproxy {family}17992")), router);
+        }
+    }
 }
