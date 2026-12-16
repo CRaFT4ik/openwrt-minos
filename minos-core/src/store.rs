@@ -405,8 +405,26 @@ impl Store {
         Ok(bytes)
     }
 
+    /// Verify the same locked selector and exact file bytes while runtime
+    /// code borrows it. A staged source also requires the pinned fallback.
+    pub(crate) fn check_activation(&self, pending: Option<[u8; 32]>) -> Result<()> {
+        if self.state.pending != pending.is_some() {
+            return Err(StoreError::Conflict);
+        }
+        self.check_selection()?;
+        if let Some(expected) = pending {
+            let bytes = self.slot_bytes(self.state.high, self.state.active_slot())?;
+            if digest(bytes.as_deref()) != expected {
+                return Err(StoreError::Invalid);
+            }
+        } else {
+            self.confirmed_bytes()?;
+        }
+        Ok(())
+    }
+
     pub(crate) fn confirmed_disarm(&self, revision: u64) -> bool {
-        !self.state.pending
+        self.check_confirmed().is_ok()
             && revision != 0
             && self.state.confirmed == revision
             && self

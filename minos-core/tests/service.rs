@@ -75,7 +75,7 @@ const B: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
 fn submit(r: &Value) -> Value {
     json!({"version":1,"base_revision":r["base_revision"],"edit_id":r["edit_id"],"acknowledge_disarm":true})
 }
-struct Lab(Outcome);
+struct Lab(Prepared);
 impl Runtime for Lab {
     fn ready(&mut self, _: &Document) -> bool {
         true
@@ -83,16 +83,19 @@ impl Runtime for Lab {
     fn observe(&mut self, d: &Document) -> Option<Observation> {
         Observation::now(d.revision, Some(Route::Blocked), None, None).ok()
     }
-    fn apply(&mut self, d: &Document, staged: &Document) -> Outcome {
-        assert!(staged.revision > d.revision);
+    fn prepare(&mut self, phase: Preparation<'_>) -> Prepared {
+        assert!(phase.staged().revision > phase.confirmed().revision);
         self.0
+    }
+    fn complete(&mut self, _: Completion<'_>) -> Outcome {
+        Outcome::Verified
     }
 }
 
 #[test]
 fn scoped_consumable_disarm_revision_and_restart() {
     let t = Temp::new();
-    let g = t.start(Lab(Outcome::Verified));
+    let g = t.start(Lab(Prepared::Guarded));
     let s = t.status().unwrap();
     assert_eq!(s["runtime"]["client_vpn"], "blocked");
     assert_eq!(s["runtime"]["kill_switch"], Value::Null);
@@ -127,7 +130,7 @@ fn scoped_consumable_disarm_revision_and_restart() {
         Err(Error::ExpiredEdit)
     );
     drop(g);
-    let g = t.start(Lab(Outcome::Verified));
+    let g = t.start(Lab(Prepared::Guarded));
     assert_eq!(
         t.invoke(Method::Submit, A, A, submit(&last)),
         Err(Error::ExpiredEdit)
@@ -164,14 +167,14 @@ fn denied_pending_uncertain_and_rejected() {
         Err(Error::Unavailable)
     );
     drop(g);
-    let g = t.start(Lab(Outcome::Rejected));
+    let g = t.start(Lab(Prepared::Rejected));
     assert_eq!(
         t.invoke(Method::Submit, A, A, submit(&t.review(A))),
         Err(Error::Rejected)
     );
     assert_eq!(t.status().unwrap()["revision"], "0");
     drop(g);
-    let g = t.start(Lab(Outcome::Uncertain));
+    let g = t.start(Lab(Prepared::Uncertain));
     assert_eq!(
         t.invoke(Method::Submit, A, A, submit(&t.review(A))),
         Err(Error::Uncertain)
@@ -214,7 +217,7 @@ fn strict_payload_redaction_precision_and_endpoint() {
         }
         fs::write(p, v.to_string()).unwrap();
     }
-    let _g = t.start(Lab(Outcome::Verified));
+    let _g = t.start(Lab(Prepared::Guarded));
     let s = t.status().unwrap();
     assert_eq!(s["revision"], "9007199254740993");
     assert!(!s.to_string().contains("marker"));
@@ -267,12 +270,12 @@ fn no_old_observations_and_no_queue_behind_apply() {
             }
             self.old
         }
-        fn apply(&mut self, _: &Document, _: &Document) -> Outcome {
+        fn prepare(&mut self, _: Preparation<'_>) -> Prepared {
             self.entered.store(true, Ordering::Release);
             while !self.release.load(Ordering::Acquire) {
                 thread::sleep(Duration::from_millis(5))
             }
-            Outcome::Rejected
+            Prepared::Rejected
         }
     }
     let t = Temp::new();
@@ -304,7 +307,7 @@ fn no_old_observations_and_no_queue_behind_apply() {
 fn stalled_oversized_disconnected_clients_and_shutdown() {
     use socket2::{Domain, SockAddr, Socket, Type};
     let t = Temp::new();
-    let g = t.start(Lab(Outcome::Verified));
+    let g = t.start(Lab(Prepared::Guarded));
     let connect = || {
         let s = Socket::new(Domain::UNIX, Type::SEQPACKET, None).unwrap();
         s.connect(&SockAddr::unix(t.0.join("control")).unwrap())
@@ -330,12 +333,12 @@ fn switched_pending_content_never_confirms() {
         fn ready(&mut self, _: &Document) -> bool {
             true
         }
-        fn apply(&mut self, _: &Document, _: &Document) -> Outcome {
+        fn prepare(&mut self, _: Preparation<'_>) -> Prepared {
             let path = self.0.join("data/generation-b");
             let mut d: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
             d["kill_switch"] = json!(true);
             fs::write(path, d.to_string()).unwrap();
-            Outcome::Verified
+            Prepared::Guarded
         }
     }
     let t = Temp::new();
@@ -447,9 +450,9 @@ fn uncertain_durable_selector_during_runtime_latches_writes() {
         fn ready(&mut self, _: &Document) -> bool {
             true
         }
-        fn apply(&mut self, _: &Document, _: &Document) -> Outcome {
+        fn prepare(&mut self, _: Preparation<'_>) -> Prepared {
             fs::remove_file(self.0.join("data/state")).unwrap();
-            Outcome::Verified
+            Prepared::Guarded
         }
     }
     let t = Temp::new();
@@ -466,7 +469,7 @@ fn interrupted_client_cannot_replay_completed_apply() {
     use sha2::{Digest, Sha256};
     use socket2::{Domain, SockAddr, Socket, Type};
     let t = Temp::new();
-    let _g = t.start(Lab(Outcome::Verified));
+    let _g = t.start(Lab(Prepared::Guarded));
     let r = t.review(A);
     let packet = submit(&r).to_string();
     let socket = Socket::new(Domain::UNIX, Type::SEQPACKET, None).unwrap();
@@ -502,8 +505,8 @@ fn ready_cannot_authorize_substituted_source() {
             fs::write(path, d.to_string()).unwrap();
             true
         }
-        fn apply(&mut self, _: &Document, _: &Document) -> Outcome {
-            Outcome::Verified
+        fn prepare(&mut self, _: Preparation<'_>) -> Prepared {
+            Prepared::Guarded
         }
     }
     let t = Temp::new();
@@ -534,7 +537,7 @@ fn rejected_change_checks_original_private_bytes_across_restart() {
         fn ready(&mut self, _: &Document) -> bool {
             true
         }
-        fn apply(&mut self, _: &Document, _: &Document) -> Outcome {
+        fn prepare(&mut self, _: Preparation<'_>) -> Prepared {
             if self.1 != 0 {
                 let p = self.0.join("data/generation-b");
                 let text = fs::read_to_string(&p).unwrap();
@@ -548,7 +551,7 @@ fn rejected_change_checks_original_private_bytes_across_restart() {
                 doc.validate().unwrap();
                 fs::write(p, new).unwrap();
             }
-            Outcome::Rejected
+            Prepared::Rejected
         }
     }
     for mode in 0..4 {
@@ -586,4 +589,217 @@ fn rejected_change_checks_original_private_bytes_across_restart() {
             assert!(root.join("generation-a").is_file());
         }
     }
+}
+
+#[test]
+fn guarded_trial_only_activates_after_durable_commit_or_rollback() {
+    struct Gate {
+        root: PathBuf,
+        prepare: Prepared,
+        verified: bool,
+        finished: Arc<AtomicBool>,
+    }
+    impl Gate {
+        fn state(&self) -> Value {
+            serde_json::from_slice(&fs::read(self.root.join("state")).unwrap()).unwrap()
+        }
+    }
+    impl Runtime for Gate {
+        fn ready(&mut self, _: &Document) -> bool {
+            true
+        }
+        fn prepare(&mut self, phase: Preparation<'_>) -> Prepared {
+            phase.check().unwrap();
+            assert!(phase.remaining().unwrap() > Duration::ZERO);
+            assert!(Store::open_for_test(&self.root).is_err());
+            assert_eq!(self.state()["pending"], true);
+            assert_eq!(self.state()["confirmed"], 0);
+            assert_eq!(phase.confirmed().revision, 0);
+            assert_eq!(phase.staged().revision, 1);
+            assert!(phase.guarded().kill_switch);
+            assert!(!phase.staged().kill_switch);
+            self.prepare
+        }
+        fn complete(&mut self, phase: Completion<'_>) -> Outcome {
+            phase.check().unwrap();
+            assert!(phase.remaining().unwrap() > Duration::ZERO);
+            let committed = matches!(self.prepare, Prepared::Guarded);
+            assert_eq!(phase.committed(), committed);
+            assert_eq!(self.state()["pending"], false);
+            assert_eq!(self.state()["confirmed"], u64::from(committed));
+            assert_eq!(phase.selected().kill_switch, !committed);
+            self.finished.store(true, Ordering::Release);
+            if self.verified {
+                Outcome::Verified
+            } else {
+                Outcome::Uncertain
+            }
+        }
+    }
+    for prepare in [
+        Prepared::Guarded,
+        Prepared::Rejected,
+        Prepared::Restore,
+        Prepared::Uncertain,
+    ] {
+        for verified in [true, false] {
+            let t = Temp::new();
+            let finished = Arc::new(AtomicBool::new(false));
+            let g = t.start(Gate {
+                root: t.0.join("data"),
+                prepare,
+                verified,
+                finished: finished.clone(),
+            });
+            let failed = matches!(prepare, Prepared::Uncertain)
+                || (!verified && !matches!(prepare, Prepared::Rejected));
+            let stale = t.review(B);
+            let result = t.invoke(Method::Submit, A, A, submit(&t.review(A)));
+            assert_eq!(
+                finished.load(Ordering::Acquire),
+                matches!(prepare, Prepared::Guarded | Prepared::Restore)
+            );
+            if failed {
+                assert_eq!(result, Err(Error::Uncertain));
+                assert_eq!(t.status(), Err(Error::Uncertain));
+                assert_eq!(
+                    t.invoke(Method::Submit, A, B, submit(&stale)),
+                    Err(Error::Uncertain)
+                );
+            } else if matches!(prepare, Prepared::Guarded) {
+                assert_eq!(result, Ok(json!({"revision":"1"})));
+            } else {
+                assert_eq!(result, Err(Error::Rejected));
+            }
+            drop(g);
+            let _g = t.start(Unavailable);
+            let status = t.status().unwrap();
+            assert_eq!(
+                status["revision"],
+                if matches!(prepare, Prepared::Guarded) {
+                    "1"
+                } else {
+                    "0"
+                }
+            );
+            assert_eq!(status["runtime"], Value::Null);
+        }
+    }
+}
+
+#[test]
+fn completion_rechecks_private_bytes_and_discards_observations() {
+    struct Gate(PathBuf);
+    impl Runtime for Gate {
+        fn ready(&mut self, _: &Document) -> bool {
+            true
+        }
+        fn prepare(&mut self, _: Preparation<'_>) -> Prepared {
+            Prepared::Guarded
+        }
+        fn complete(&mut self, phase: Completion<'_>) -> Outcome {
+            phase.check().unwrap();
+            let p = self.0.join("data/generation-b");
+            let mut bytes = fs::read(&p).unwrap();
+            bytes.push(b' ');
+            fs::write(p, bytes).unwrap();
+            assert!(phase.check().is_err());
+            Outcome::Verified
+        }
+    }
+    let t = Temp::new();
+    let _g = t.start(Gate(t.0.clone()));
+    assert_eq!(
+        t.invoke(Method::Submit, A, A, submit(&t.review(A))),
+        Err(Error::Uncertain)
+    );
+    assert_eq!(t.status(), Err(Error::Uncertain));
+}
+
+#[test]
+fn restored_opt_out_invalidates_approvals_and_phase_observations() {
+    struct Rollback(Option<Observation>);
+    impl Runtime for Rollback {
+        fn ready(&mut self, _: &Document) -> bool {
+            true
+        }
+        fn observe(&mut self, _: &Document) -> Option<Observation> {
+            self.0
+        }
+        fn prepare(&mut self, p: Preparation<'_>) -> Prepared {
+            assert!(!p.confirmed().kill_switch && !p.staged().kill_switch);
+            assert!(p.guarded().kill_switch);
+            assert!(p.guarded().router_vpn);
+            Prepared::Restore
+        }
+        fn complete(&mut self, c: Completion<'_>) -> Outcome {
+            c.check().unwrap();
+            assert!(!c.committed());
+            assert!(!c.selected().kill_switch && !c.selected().router_vpn);
+            self.0 =
+                Observation::now(c.selected().revision, None, None, Some(Protection::Off)).ok();
+            Outcome::Verified
+        }
+    }
+    let t = Temp::new();
+    let mut store = t.store();
+    store
+        .stage(
+            Document {
+                kill_switch: false,
+                ..Document::default()
+            },
+            0,
+        )
+        .unwrap();
+    store.confirm(1).unwrap();
+    drop(store);
+    let _g = t.start(Rollback(None));
+    let review = |tab| {
+        t.invoke(
+            Method::Review,
+            A,
+            tab,
+            json!({"version":1,"base_revision":"1","patch":{"router_vpn":true}}),
+        )
+        .unwrap()
+    };
+    let approve = |tab, id: Value| {
+        t.invoke(
+            Method::Submit,
+            A,
+            tab,
+            json!({"version":1,"base_revision":"1","edit_id":id["edit_id"]}),
+        )
+    };
+    let other = review(B);
+    assert_eq!(approve(A, review(A)), Err(Error::Rejected));
+    let status = t.status().unwrap();
+    assert_eq!(status["runtime"], Value::Null);
+    assert_eq!(status["policy"]["kill_switch"], false);
+    assert_eq!(approve(B, other), Err(Error::ExpiredEdit));
+}
+
+#[test]
+fn status_rechecks_the_durable_authority_after_observation() {
+    struct Lost(PathBuf);
+    impl Runtime for Lost {
+        fn ready(&mut self, _: &Document) -> bool {
+            true
+        }
+        fn observe(&mut self, d: &Document) -> Option<Observation> {
+            fs::remove_file(self.0.join("data/state")).unwrap();
+            Observation::now(d.revision, None, None, Some(Protection::Active)).ok()
+        }
+        fn prepare(&mut self, _: Preparation<'_>) -> Prepared {
+            Prepared::Rejected
+        }
+    }
+    let t = Temp::new();
+    let _g = t.start(Lost(t.0.clone()));
+    assert_eq!(t.status(), Err(Error::Uncertain));
+    assert_eq!(
+        t.invoke(Method::Review, A, A, json!({})),
+        Err(Error::Uncertain)
+    );
 }

@@ -132,6 +132,8 @@ fn opt_out() {
     store.confirm(second).unwrap();
     assert!(store.confirmed_disarm(second));
     assert!(!store.confirmed_disarm(first));
+    fs::remove_file(path.join("state")).unwrap();
+    assert!(!store.confirmed_disarm(second));
     fs::remove_dir_all(path).unwrap();
 }
 use super::super::recover::*;

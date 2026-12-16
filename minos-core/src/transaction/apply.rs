@@ -10,6 +10,7 @@ use crate::{
     firewall::{self, Controller, Receipt, RetirementController, Scope},
     model::Document,
     rpdb,
+    service::{Authority, Completion, Preparation},
     store::Store,
     topology::{
         self, groups,
@@ -69,19 +70,22 @@ struct Running {
     engines: [Supervisor; 2],
     needed: [bool; 2],
 }
+#[derive(Clone, Copy)]
+struct Transition<'a> {
+    authority: Authority<'a>,
+    doc: &'a Document,
+}
 struct Machine {
     log: Log,
-    store: Store,
     pool: groups::Pool,
     live: Option<Live>,
     running: Option<Running>,
 }
 impl Machine {
-    fn new(mut log: Log, store: Store) -> Result<Self> {
+    fn new(mut log: Log) -> Result<Self> {
         let pool = log.burn()?;
         Ok(Self {
             log,
-            store,
             pool,
             live: None,
             running: None,
@@ -100,10 +104,49 @@ impl Machine {
         s.quiesce()?;
         s.rescue(self.log.state())
     }
-    fn apply(&mut self, s: &impl Safety, launch: bool) -> Result<()> {
-        let doc = verified(self.store.load())?;
-        require(doc.kill_switch || self.store.confirmed_disarm(doc.revision))?;
-        let result = self.transition(s, &doc, launch);
+    // Cold start or reapplication accepts only a durable confirmation.
+    fn apply(&mut self, store: &Store, s: &impl Safety, launch: bool) -> Result<()> {
+        let authority = verified(Authority::current(store))?;
+        let doc = verified(store.load())?;
+        self.execute(
+            s,
+            Transition {
+                authority,
+                doc: &doc,
+            },
+            launch,
+        )
+    }
+
+    fn prepare(&mut self, phase: &Preparation<'_>, s: &impl Safety, launch: bool) -> Result<()> {
+        verified(phase.check())?;
+        let doc = phase.guarded();
+        self.execute(
+            s,
+            Transition {
+                authority: phase.authority(),
+                doc: &doc,
+            },
+            launch,
+        )
+    }
+
+    fn complete(&mut self, phase: &Completion<'_>, s: &impl Safety, launch: bool) -> Result<()> {
+        verified(phase.check())?;
+        self.execute(
+            s,
+            Transition {
+                authority: phase.authority(),
+                doc: phase.selected(),
+            },
+            launch,
+        )
+    }
+
+    fn execute(&mut self, s: &impl Safety, request: Transition<'_>, launch: bool) -> Result<()> {
+        let doc = request.doc;
+        require(doc.kill_switch || request.authority.store().confirmed_disarm(doc.revision))?;
+        let result = self.transition(s, request, launch);
         if result.is_err() {
             self.live = None;
             // Stop our own children even on journal poison. The independent
@@ -117,7 +160,9 @@ impl Machine {
         }
         result
     }
-    fn transition(&mut self, s: &impl Safety, doc: &Document, launch: bool) -> Result<()> {
+    fn transition(&mut self, s: &impl Safety, request: Transition<'_>, launch: bool) -> Result<()> {
+        let doc = request.doc;
+        verified(request.authority.check())?;
         self.stop(s)?;
         let state = self.log.state();
         require(
@@ -130,22 +175,31 @@ impl Machine {
         if !doc.kill_switch && state.incumbent.is_none() {
             let mut baseline = doc.clone();
             baseline.kill_switch = true;
-            self.stage(s, &baseline, Stage::Guard)?;
+            self.stage(
+                s,
+                Transition {
+                    doc: &baseline,
+                    ..request
+                },
+                Stage::Guard,
+            )?;
         }
         if launch {
             let settings = s.settings()?;
-            self.stage(s, doc, Stage::Prepare(settings.clone()))?;
-            self.stage(s, doc, Stage::Launch(settings))
+            self.stage(s, request, Stage::Prepare(settings.clone()))?;
+            self.stage(s, request, Stage::Launch(settings))
         } else {
-            self.stage(s, doc, Stage::Guard)
+            self.stage(s, request, Stage::Guard)
         }
     }
 
-    fn stage(&mut self, s: &impl Safety, doc: &Document, stage: Stage) -> Result<()> {
+    fn stage(&mut self, s: &impl Safety, request: Transition<'_>, stage: Stage) -> Result<()> {
+        let doc = request.doc;
+        verified(request.authority.check())?;
         s.rescue(self.log.state())?;
         s.services(doc, false)?;
         let mut e = match self.live.take() {
-            Some(live) => return self.replace(s, doc, stage, live, false),
+            Some(live) => return self.replace(s, request, stage, live, false),
             None => verified(verified(Watch::subscribe())?.acquire())?,
         };
         let i = s.intent(&mut e, doc, None)?;
@@ -181,7 +235,7 @@ impl Machine {
             policy: p.clone(),
             links: observed.links,
             revision: doc.revision,
-            store: Some(&self.store),
+            store: Some(request.authority.store()),
         })?;
         let (e, admission) = verified(r.assign(e, |writes| {
             for w in writes {
@@ -199,6 +253,7 @@ impl Machine {
                     .map_err(guard)?;
                 s.rescue(self.log.state()).map_err(guard)?;
                 groups::consumers(p.mask(), None)?;
+                request.authority.check().map_err(|_| rpdb::Error::Guard)?;
                 self.log.writer.assign(w)?;
                 self.log
                     .change(Change::Observed(Outcome::Applied))
@@ -208,7 +263,7 @@ impl Machine {
         }))?;
         self.replace(
             s,
-            doc,
+            request,
             stage,
             Live {
                 e,
@@ -222,11 +277,13 @@ impl Machine {
     fn replace(
         &mut self,
         s: &impl Safety,
-        doc: &Document,
+        request: Transition<'_>,
         stage: Stage,
         mut live: Live,
         cold: bool,
     ) -> Result<()> {
+        let doc = request.doc;
+        verified(request.authority.check())?;
         let old = if cold { Candidate } else { Incumbent };
         let inv = live.inventory(&self.log, old)?;
         let i = s.intent(
@@ -248,7 +305,7 @@ impl Machine {
                 policy: p,
                 links: verified(rpdb::observe())?.links,
                 revision: doc.revision,
-                store: Some(&self.store),
+                store: Some(request.authority.store()),
             })?;
         }
         let scope = scope(&self.log, Candidate)?;
@@ -268,7 +325,8 @@ impl Machine {
                     a,
                     b,
                     || {
-                        s.rescue(self.log.state()).is_ok()
+                        request.authority.check().is_ok()
+                            && s.rescue(self.log.state()).is_ok()
                             && live.inventory(&self.log, Incumbent).is_ok()
                     },
                     || s.synced(),
@@ -290,7 +348,8 @@ impl Machine {
             previous,
         ))?;
         if !cold {
-            self.log.change(Change::Transfer(Some(&self.store)))?;
+            self.log
+                .change(Change::Transfer(Some(request.authority.store())))?;
         }
         for (command, inverse) in plan.rpdb.iter().zip(&plan.undo) {
             let (t, index, add) =
@@ -308,7 +367,7 @@ impl Machine {
             self.log.change(Change::Intent(
                 t,
                 Effect::Route { index, add },
-                Some(&self.store),
+                Some(request.authority.store()),
             ))?;
             self.ready(s, doc)?;
             verified(Receipt::check_pinned(
@@ -318,15 +377,17 @@ impl Machine {
                 &mut live.e,
                 previous,
             ))?;
+            verified(request.authority.check())?;
             self.route(&mut live.e, t, index, add)?;
         }
         self.log.change(Change::Intent(
             Candidate,
             Effect::Install,
-            Some(&self.store),
+            Some(request.authority.store()),
         ))?;
         self.ready(s, doc)?;
         complete(&self.log, Candidate)?;
+        verified(request.authority.check())?;
         let (receipt, wire) = verified(Receipt::install_pinned(
             plan,
             scope,
@@ -349,7 +410,9 @@ impl Machine {
         s.rescue(self.log.state())?;
         self.check_engines(s)?;
         verified(live.e.check())?;
-        self.log.change(Change::Activate(Some(&self.store)))?;
+        verified(request.authority.check())?;
+        self.log
+            .change(Change::Activate(Some(request.authority.store())))?;
         self.live = Some(live);
         Ok(())
     }

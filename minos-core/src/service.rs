@@ -1,5 +1,8 @@
 //! Private controller for the overview. No path, session token, document or
 //! invocation of a program is part of the end-user protocol.
+mod activation;
+pub(crate) use activation::Authority;
+pub use activation::{Completion, Outcome, Preparation, Prepared};
 mod transport;
 use crate::{
     draft::{decode, Draft, DraftError, Review},
@@ -125,22 +128,12 @@ impl Observation {
             .then_some(self.facts)
     }
 }
-#[derive(Clone, Copy, Debug)]
-pub enum Outcome {
-    /// The adapter independently verified activation of this staged generation.
-    Verified,
-    /// Prior runtime intact or fully restored, including its protection.
-    Rejected,
-    /// A change may have escaped. Keep pending evidence and stop all writes.
-    Uncertain,
-}
-
 /// Trusted, private-to-controller code. All methods run on the single writer
 /// thread. Use bounded operations, no background mutations and no recursive
 /// calls. The transport never waits on clients while a transition is owned.
 /// A client timeout cannot cancel an already started durable transaction.
 pub trait Runtime: Send + 'static {
-    /// Certify independent reconciliation of the actual system with the
+    /// Read-only gate for status and submit. Certify independent reconciliation with the
     /// confirmed document before any activation, including after process death.
     /// Store::open can already have discarded an interrupted pending document.
     /// A production adapter must maintain and reconcile its own runtime journal.
@@ -152,13 +145,20 @@ pub trait Runtime: Send + 'static {
     fn observe(&mut self, _confirmed: &Document) -> Option<Observation> {
         None
     }
-    /// Both snapshots include secrets. Never log or retain them.
-    fn apply(&mut self, confirmed: &Document, staged: &Document) -> Outcome;
+    /// Establish and verify the guarded candidate beneath independent rescue.
+    /// Both private snapshots are ephemeral. Never log or retain them.
+    fn prepare(&mut self, phase: Preparation<'_>) -> Prepared;
+    /// Finish activation or restore after durable selection. Bound all work
+    /// by the phase budget, revalidate before releasing independent rescue,
+    /// and never infer success from a timeout or a persisted revision.
+    fn complete(&mut self, _phase: Completion<'_>) -> Outcome {
+        Outcome::Uncertain
+    }
 }
 pub struct Unavailable;
 impl Runtime for Unavailable {
-    fn apply(&mut self, _: &Document, _: &Document) -> Outcome {
-        Outcome::Rejected
+    fn prepare(&mut self, _: Preparation<'_>) -> Prepared {
+        Prepared::Rejected
     }
 }
 
@@ -247,6 +247,63 @@ impl Controller {
         }
         result
     }
+    fn activate(
+        &mut self,
+        confirmed: &Document,
+        fallback: [u8; 32],
+        revision: u64,
+        digest: [u8; 32],
+        deadline: Duration,
+    ) -> Result<(), Error> {
+        let candidate = self.staged(digest)?;
+        let start = now().map_err(|_| Uncertain)?;
+        let end = start + activation::BUDGET;
+        let phase = Preparation::new(&self.store, confirmed, &candidate, digest, end);
+        let authority = phase.authority();
+        phase.check()?;
+        let prepared = if now().map_err(|_| Uncertain)? < deadline {
+            self.runtime.prepare(phase)
+        } else {
+            Prepared::Rejected
+        };
+        authority.check()?;
+        let committed = match prepared {
+            Prepared::Uncertain => return Err(Uncertain),
+            Prepared::Guarded => true,
+            Prepared::Restore | Prepared::Rejected => false,
+        };
+        let result = if committed {
+            self.store.confirm(revision)
+        } else {
+            self.store.rollback(revision)
+        };
+        if !matches!(result, Ok(()) | Err(StoreError::CleanupAfterCommit)) {
+            return Err(Uncertain);
+        }
+        let selected = self.store.load().map_err(|_| Uncertain)?;
+        let expected = if committed { digest } else { fallback };
+        if source(&selected).map_err(|_| Uncertain)? != expected {
+            return Err(Uncertain);
+        }
+        let completion = Completion::new(&self.store, &selected, committed, end);
+        let authority = completion.authority();
+        completion.check()?;
+        if !matches!(prepared, Prepared::Rejected)
+            && !matches!(self.runtime.complete(completion), Outcome::Verified)
+        {
+            return Err(Uncertain);
+        }
+        authority.check()?;
+        self.since = now().map_err(|_| Uncertain)?;
+        if !committed {
+            // The old revision is current again. Its earlier approvals
+            // must not cross this intervening runtime generation.
+            self.edits.clear();
+            return Err(Rejected);
+        }
+        Ok(())
+    }
+
     fn execute(
         &mut self,
         method: Method,
@@ -285,7 +342,12 @@ impl Controller {
         match method {
             Method::Status => {
                 let _: Empty = decode(payload)?;
-                let obs = self.runtime.observe(&d);
+                let obs = if self.runtime.ready(&d) {
+                    self.runtime.observe(&d)
+                } else {
+                    None
+                };
+                self.store.check_activation(None).map_err(|_| Uncertain)?;
                 let runtime = obs.and_then(|o| o.fresh(d.revision, self.since, now().ok()?));
                 Ok(Reply::Status {
                     revision: d.revision.to_string(),
@@ -351,37 +413,7 @@ impl Controller {
                         StoreError::Invalid | StoreError::TooLarge => Rejected,
                         _ => Uncertain,
                     })?;
-                let candidate = self.staged(digest)?;
-                let outcome = if now().is_ok_and(|t| t < deadline) {
-                    self.runtime.apply(&d, &candidate)
-                } else {
-                    Outcome::Rejected
-                };
-                // Runtime confirmation attests to this exact private snapshot.
-                // Recheck the staged slot after crossing the apply boundary.
-                self.staged(digest)?;
-                let result = match outcome {
-                    Outcome::Uncertain => return Err(Uncertain),
-                    Outcome::Verified => self.store.confirm(revision),
-                    Outcome::Rejected => self.store.rollback(revision),
-                };
-                if !matches!(result, Ok(()) | Err(StoreError::CleanupAfterCommit)) {
-                    return Err(Uncertain);
-                }
-                self.since = now().map_err(|_| Uncertain)?;
-                self.store.check_confirmed().map_err(|_| Uncertain)?;
-                let selected = self.store.load().map_err(|_| Uncertain)?;
-                let expected = if matches!(outcome, Outcome::Rejected) {
-                    edit.source
-                } else {
-                    digest
-                };
-                if source(&selected).map_err(|_| Uncertain)? != expected {
-                    return Err(Uncertain);
-                }
-                if matches!(outcome, Outcome::Rejected) {
-                    return Err(Rejected);
-                }
+                self.activate(&d, edit.source, revision, digest, deadline)?;
                 Ok(Reply::Submitted {
                     revision: revision.to_string(),
                 })

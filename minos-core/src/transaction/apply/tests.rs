@@ -189,7 +189,7 @@ fn kernel() {
         _ => panic!(),
     };
     let path = std::env::temp_dir().join(format!("minos-apply-{}", std::process::id()));
-    let store = if guest {
+    let mut store = if guest {
         Store::open(Path::new("/etc/minos")).unwrap()
     } else {
         fs::DirBuilder::new().mode(0o700).create(&path).unwrap();
@@ -206,7 +206,7 @@ fn kernel() {
         )
         .unwrap()
     };
-    let mut m = Machine::new(open(true), store).unwrap();
+    let mut m = Machine::new(open(true)).unwrap();
     let mut lab = Lab {
         guest,
         safe: true,
@@ -227,51 +227,51 @@ fn kernel() {
     }
     if !guest && std::env::var_os("MINOS_ENGINES").is_some() {
         lab.fail_launch = true;
-        assert!(m.apply(&lab, true).is_err());
+        assert!(m.apply(&store, &lab, true).is_err());
         assert!(m.running.is_none());
         assert!(std::net::TcpListener::bind("127.0.0.1:10800").is_ok());
         m.retire(&lab).unwrap();
         lab.fail_launch = false;
-        m.apply(&lab, true).unwrap();
+        m.apply(&store, &lab, true).unwrap();
         assert!(m.running.is_some());
-        m.apply(&lab, false).unwrap();
+        m.apply(&store, &lab, false).unwrap();
         assert!(m.running.is_none());
         m.retire(&lab).unwrap();
         fs::remove_dir_all(path).unwrap();
         return;
     }
-    m.apply(&lab, false).unwrap();
+    m.apply(&store, &lab, false).unwrap();
     let generation = |m: &Machine| m.log.state().incumbent.as_ref().unwrap().id;
     let first = generation(&m);
     if !guest && std::env::var_os("MINOS_FAULTS").is_some() {
         lab.lose_barrier.set(3);
-        assert!(m.apply(&lab, false).is_err());
+        assert!(m.apply(&store, &lab, false).is_err());
         assert!(m.log.state().degraded);
         m.retire(&lab).unwrap();
         lab.dns = false;
-        assert!(m.apply(&lab, false).is_err());
+        assert!(m.apply(&store, &lab, false).is_err());
         lab.dns = true;
         m.retire(&lab).unwrap();
-        m.apply(&lab, false).unwrap();
+        m.apply(&store, &lab, false).unwrap();
         lab.fail_install = true;
-        assert!(m.apply(&lab, false).is_err());
+        assert!(m.apply(&store, &lab, false).is_err());
         assert!(matches!(m.log.state().pending, Some((_, Effect::Install))));
         lab.fail_install = false;
         drop(m.log);
-        m = Machine::new(open(false), m.store).unwrap();
+        m = Machine::new(open(false)).unwrap();
         assert!(std::process::Command::new("nft")
             .args(["flush", "ruleset"])
             .status()
             .unwrap()
             .success());
         m.retire(&lab).unwrap();
-        m.apply(&lab, false).unwrap();
-        let mut doc = m.store.load().unwrap();
+        m.apply(&store, &lab, false).unwrap();
+        let mut doc = store.load().unwrap();
         doc.kill_switch = false;
-        let rev = m.store.stage(doc, 0).unwrap();
-        m.store.confirm(rev).unwrap();
+        let rev = store.stage(doc, 0).unwrap();
+        store.confirm(rev).unwrap();
         lab.fail_disarm = true;
-        assert!(m.apply(&lab, false).is_err());
+        assert!(m.apply(&store, &lab, false).is_err());
         assert_eq!(m.log.state().get(Incumbent).unwrap().owned, [5]);
         lab.fail_disarm = false;
         lab.fail_retirement = true;
@@ -286,20 +286,20 @@ fn kernel() {
         return;
     }
     checkpoint(guest, "guarded");
-    let mut doc = m.store.load().unwrap();
+    let mut doc = store.load().unwrap();
     doc.kill_switch = false;
-    let revision = m.store.stage(doc, 0).unwrap();
-    assert!(m.apply(&lab, false).is_err());
+    let revision = store.stage(doc, 0).unwrap();
+    assert!(m.apply(&store, &lab, false).is_err());
     assert_eq!(generation(&m), first);
-    m.store.confirm(revision).unwrap();
-    m.apply(&lab, false).unwrap();
+    store.confirm(revision).unwrap();
+    m.apply(&store, &lab, false).unwrap();
     assert!(!m.log.state().incumbent.as_ref().unwrap().policy.kill_switch);
     checkpoint(guest, "opted-out");
-    let mut doc = m.store.load().unwrap();
+    let mut doc = store.load().unwrap();
     doc.kill_switch = true;
-    let revision = m.store.stage(doc, revision).unwrap();
-    m.store.confirm(revision).unwrap();
-    m.apply(&lab, false).unwrap();
+    let revision = store.stage(doc, revision).unwrap();
+    store.confirm(revision).unwrap();
+    m.apply(&store, &lab, false).unwrap();
     let old = m.log.state().incumbent.as_ref().unwrap().groups.clone();
     checkpoint(guest, "rearmed");
     if !guest {
@@ -312,7 +312,7 @@ fn kernel() {
         }
     }
     drop(m.log);
-    let mut m = Machine::new(open(false), m.store).unwrap();
+    let mut m = Machine::new(open(false)).unwrap();
     lab.safe = false;
     assert!(m.retire(&lab).is_err());
     lab.safe = true;
@@ -321,27 +321,27 @@ fn kernel() {
     lab.stopped = true;
     m.retire(&lab).unwrap();
     checkpoint(guest, "cleared");
-    m.apply(&lab, false).unwrap();
+    m.apply(&store, &lab, false).unwrap();
     assert_ne!(old, m.log.state().incumbent.as_ref().unwrap().groups);
     checkpoint(guest, "recovered");
     if guest && std::env::var_os("MINOS_TOOLS").is_some() {
-        m.apply(&lab, true).unwrap();
+        m.apply(&store, &lab, true).unwrap();
         assert!(m.running.is_some());
         checkpoint(guest, "launched");
-        m.apply(&lab, false).unwrap();
+        m.apply(&store, &lab, false).unwrap();
         assert!(m.running.is_none());
         checkpoint(guest, "stopped");
     }
     if !guest {
         lab.unavailable = true;
         let before = generation(&m);
-        assert!(m.apply(&lab, true).is_err());
+        assert!(m.apply(&store, &lab, true).is_err());
         assert_eq!(generation(&m), before + 1);
         assert!(m.log.state().degraded);
         lab.unavailable = false;
         m.retire(&lab).unwrap();
         lab.fail_route = true;
-        assert!(m.apply(&lab, false).is_err());
+        assert!(m.apply(&store, &lab, false).is_err());
         assert_eq!(m.log.state().candidate.as_ref().unwrap().owned, [0, 1, 2]);
         lab.fail_route = false;
         assert!(std::process::Command::new("ip")
@@ -427,7 +427,7 @@ fn renamed_group(mut m: Machine, lab: &Lab, phase: &str, open: impl Fn(bool) -> 
     link(&["wan", "group", "55555"]);
     link(&["tunnel", "down"]);
     link(&["tunnel", "name", "renamed"]);
-    let mut m = Machine::new(open(false), m.store).unwrap();
+    let mut m = Machine::new(open(false)).unwrap();
     let ambiguous = |m: &mut Machine| {
         let before = topology::observe().unwrap();
         assert!(m.retire(lab).is_err());

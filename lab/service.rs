@@ -3,7 +3,9 @@
 fn main() -> std::process::ExitCode {
     use minos_core::{
         model::Document,
-        service::{Observation, Outcome, Protection, Route, Runtime},
+        service::{
+            Completion, Observation, Outcome, Preparation, Prepared, Protection, Route, Runtime,
+        },
     };
     struct Lab;
     impl Runtime for Lab {
@@ -30,11 +32,19 @@ fn main() -> std::process::ExitCode {
             };
             Observation::now(d.revision, Some(client), Some(router), Some(guard)).ok()
         }
-        fn apply(&mut self, _: &Document, staged: &Document) -> Outcome {
-            if staged.router_vpn && !staged.client_vpn {
-                Outcome::Rejected
-            } else {
+        fn complete(&mut self, phase: Completion<'_>) -> Outcome {
+            if phase.check().is_ok() {
                 Outcome::Verified
+            } else {
+                Outcome::Uncertain
+            }
+        }
+        fn prepare(&mut self, phase: Preparation<'_>) -> Prepared {
+            let staged = phase.guarded();
+            if staged.router_vpn && !staged.client_vpn {
+                Prepared::Rejected
+            } else {
+                Prepared::Guarded
             }
         }
     }
