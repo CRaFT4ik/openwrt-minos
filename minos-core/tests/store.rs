@@ -33,6 +33,99 @@ impl Drop for Temp {
     }
 }
 
+mod factory_dns {
+    use super::*;
+    use std::{io::Write, os::unix::fs::OpenOptionsExt};
+
+    fn replace(root: &Temp, selection: &str) {
+        let next = root.0.join("next-grant");
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&next)
+            .unwrap();
+        write!(
+            file,
+            r#"{{"profile":"static-bridge-v1","xray_sha256":"{}","exclusive":true,"local_doh":{selection}}}"#,
+            "ab".repeat(32)
+        )
+        .unwrap();
+        fs::rename(next, root.0.join("runtime.json")).unwrap();
+    }
+
+    fn check(store: &Store, revision: u64, port: u16) {
+        let doc = store.load().unwrap();
+        assert_eq!(doc.revision, revision);
+        let Resolver::Dnsmasq { local_doh } = &doc.dns[0].resolver else {
+            panic!("expected the selected loopback resolver")
+        };
+        assert_eq!(
+            local_doh,
+            &[std::net::SocketAddr::from(([127, 0, 0, 1], port))]
+        );
+    }
+
+    #[test]
+    fn invalid_selection_cannot_load_or_stage_system_defaults() {
+        for invalid in ["null", "[]", "[", r#"["127.0.0.1:5053","invalid"]"#] {
+            let root = Temp::new();
+            replace(&root, invalid);
+            let mut store = root.open();
+            assert!(matches!(store.load(), Err(StoreError::Invalid)));
+            assert!(matches!(
+                store.stage(Document::default(), 0),
+                Err(StoreError::Invalid)
+            ));
+        }
+    }
+
+    #[test]
+    fn missing_or_identically_replaced_grant_invalidates_only_its_open_root() {
+        let first = Temp::new();
+        let second = Temp::new();
+        let selection = r#"["127.0.0.1:5053"]"#;
+        replace(&first, selection);
+        replace(&second, r#"["127.0.0.1:5054"]"#);
+        let mut a = first.open();
+        let mut b = second.open();
+        check(&a, 0, 5053);
+        check(&b, 0, 5054);
+        let mut edit = a.load().unwrap();
+        edit.router_vpn = true;
+        replace(&first, selection);
+        assert!(matches!(a.load(), Err(StoreError::Unsafe)));
+        assert!(matches!(a.stage(edit, 0), Err(StoreError::Unsafe)));
+        check(&b, 0, 5054);
+        drop(a);
+        let reopened = first.open();
+        check(&reopened, 0, 5053);
+        let mut edit = b.load().unwrap();
+        edit.router_vpn = true;
+        fs::remove_file(second.0.join("runtime.json")).unwrap();
+        assert!(matches!(b.load(), Err(StoreError::Unsafe)));
+        assert!(matches!(b.stage(edit, 0), Err(StoreError::Unsafe)));
+        check(&reopened, 0, 5053);
+    }
+
+    #[test]
+    fn confirmed_slot_keeps_its_own_selection_even_if_grant_becomes_malformed() {
+        let root = Temp::new();
+        replace(&root, r#"["127.0.0.1:5053"]"#);
+        let mut store = root.open();
+        let mut doc = store.load().unwrap();
+        doc.dns[0].resolver = Resolver::Dnsmasq {
+            local_doh: vec!["127.0.0.1:5055".parse().unwrap()],
+        };
+        let revision = store.stage(doc, 0).unwrap();
+        store.confirm(revision).unwrap();
+        replace(&root, "[");
+        check(&store, revision, 5055);
+        drop(store);
+        check(&root.open(), revision, 5055);
+    }
+}
+
 fn candidate() -> Document {
     let mut d = Document {
         kill_switch: false,
