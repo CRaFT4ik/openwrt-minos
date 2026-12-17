@@ -2,6 +2,28 @@
 mod tests {
     use super::*;
     #[test]
+    fn native_forwarding_needs_exact_confirmed_disarm_for_each_recovery() {
+        let path = std::env::temp_dir().join(format!("minos-retry-{}", std::process::id()));
+        let mut store = Store::open_for_test(&path).unwrap();
+        let mut doc = store.load().unwrap();
+        assert!(native_authority(&store, &doc).is_err());
+        doc.kill_switch = false;
+        doc.revision = store.stage(doc.clone(), 0).unwrap();
+        assert!(native_authority(&store, &doc).is_err());
+        store.confirm(doc.revision).unwrap();
+        assert!(native_authority(&store, &doc).is_ok());
+        let mut forged = doc.clone();
+        forged.router_vpn = !forged.router_vpn;
+        assert!(native_authority(&store, &forged).is_err());
+        let mut rearmed = doc.clone();
+        rearmed.kill_switch = true;
+        let next = store.stage(rearmed, doc.revision).unwrap();
+        assert!(native_authority(&store, &doc).is_err());
+        store.confirm(next).unwrap();
+        assert!(native_authority(&store, &doc).is_err());
+        std::fs::remove_dir_all(path).unwrap();
+    }
+    #[test]
     fn bounded_backoff_across_flapping_paths() {
         let mut backoff = Backoff::default();
         let mut now = Instant::now();
@@ -89,6 +111,7 @@ mod tests {
                     },
                 },
                 generation: 1,
+                path: PeerPath::Tunnel,
             },
             action: Action::Queued {
                 expires: start + Duration::from_secs(10),
@@ -121,6 +144,7 @@ mod tests {
 mod operator;
 use super::*;
 use crate::xray::runtime::{PathLoss, Transient};
+use dispatch::PeerPath;
 use operator::{Action, WINDOW};
 use std::time::{Duration, Instant};
 
@@ -198,7 +222,80 @@ fn stage<T>(label: &'static str, result: Result<T>) -> Result<T> {
     result.inspect_err(|_| eprintln!("minos: recovery stopped during {label}"))
 }
 
+fn native_authority(store: &Store, d: &Document) -> Result<()> {
+    require(
+        !d.kill_switch
+            && store.confirmed_disarm(d.revision)
+            && verified(source(&verified(store.load())?))? == verified(source(d))?,
+    )
+}
+
 impl<S: Environment> Adapter<S> {
+    // No VPN status is issued from this measurement. Its deadline bounds
+    // release only after checking listener vacancy and the new receipt.
+    pub(super) fn verify_native(
+        &mut self,
+        doc: &Document,
+        ticket: Ticket,
+        withdrawing: Option<&crate::rescue::Held>,
+    ) -> Result<Observation> {
+        require(!doc.kill_switch && self.safety.native_forwarding(doc))?;
+        let direct = self.parked(doc)?;
+        self.safety.services(doc, direct)?;
+        let stamp = verified(Observation::now(doc.revision, None, None, None))?;
+        self.inventory(doc, withdrawing)?;
+        require(self.parked(doc)? == direct)?;
+        self.current(doc, ticket)?;
+        require(stamp.timely())?;
+        Ok(stamp)
+    }
+
+    fn forward(
+        &mut self,
+        authority: Authority<'_>,
+        doc: &Document,
+        ticket: Ticket,
+        path: PeerPath,
+    ) -> Result<Ticket> {
+        native_authority(authority.store(), doc)?;
+        require(
+            path != ticket.path
+                && self.safety.native_forwarding(doc)
+                && self.machine.log.writer.shield.is_some(),
+        )?;
+        self.current(doc, ticket)?;
+        self.rescue()?;
+        let parked = path == PeerPath::Native;
+        if parked {
+            self.parked(doc)?;
+        } else {
+            self.machine.check_engines(&self.safety)?;
+        }
+        let settings = self.safety.settings(doc)?;
+        let m = &mut self.machine;
+        let r = m.running.as_mut().ok_or_else(invalid)?;
+        require(r.needed == [true, true])?;
+        // Both tunnel engines are deliberately parked and their sockets
+        // vacant. Keep checking any independent Direct engine in stage().
+        if parked {
+            r.needed = [false, false];
+        }
+        let result = m.stage(
+            &self.safety,
+            Transition { authority, doc },
+            Stage::Peer(settings, path),
+        );
+        m.running.as_mut().ok_or_else(invalid)?.needed = [true, true];
+        result?;
+        let next = Ticket {
+            path,
+            ..self.ticket(ticket.binding)?
+        };
+        require(next.generation != ticket.generation)?;
+        self.publish(doc, next, authority)?;
+        Ok(next)
+    }
+
     // Renew only by matching a full snapshot on the original uninterrupted
     // watch. An expired or invalid watch can never recover here.
     fn continuity(&mut self, doc: &Document, ticket: Ticket) -> Result<()> {
@@ -208,7 +305,7 @@ impl<S: Environment> Adapter<S> {
         verified(live.e.reobserve())?;
         self.current(doc, ticket)
     }
-    fn parked(&mut self, doc: &Document) -> Result<bool> {
+    pub(super) fn parked(&mut self, doc: &Document) -> Result<bool> {
         let before = self.machine.direct_pid(&self.safety)?;
         if before.is_some() {
             self.safety.parked_direct(doc)?;
@@ -222,7 +319,7 @@ impl<S: Environment> Adapter<S> {
     fn intact(&mut self, doc: &Document, ticket: Ticket) -> Result<()> {
         require(
             self.safety.allow_recovery()
-                && doc.kill_switch
+                && (doc.kill_switch || self.safety.native_forwarding(doc))
                 && self.pending.is_none()
                 && self.safety.synced(),
         )?;
@@ -274,7 +371,11 @@ impl<S: Environment> Adapter<S> {
         // remains installed if the last attempt reached the relaunch boundary.
         let live = self.machine.live.as_mut().ok_or_else(invalid)?;
         verified(live.e.reobserve())?;
-        self.machine.log.writer.shield = None;
+        // A failed attempt under native forwarding must prove the same
+        // fallback again before removing a temporarily acquired rescue.
+        if ticket.path == PeerPath::Tunnel {
+            self.machine.log.writer.shield = None;
+        }
         let action = self.retry.next(Instant::now())?;
         self.retry.waiting = Some(Waiting {
             ticket,
@@ -283,7 +384,7 @@ impl<S: Environment> Adapter<S> {
             direct,
         });
         if matches!(action, Action::Exhausted { .. }) {
-            eprintln!("minos: automatic retries exhausted, maintaining guard");
+            eprintln!("minos: automatic retries exhausted, maintaining verified policy");
         } else if loss == PathLoss::Exit {
             eprintln!("minos: owned engine exited, waiting for recovery")
         } else {
@@ -302,12 +403,45 @@ impl<S: Environment> Adapter<S> {
         require(self.active.is_none())?;
         verified(authority.check())?;
         let doc = verified(authority.store().load())?;
+        if !doc.kill_switch {
+            native_authority(authority.store(), &doc)?;
+            require(self.safety.native_forwarding(&doc))?;
+        } else {
+            require(ticket.path == PeerPath::Tunnel)?;
+        }
         let ready = stage(
             "backoff continuity",
             retry_due(Instant::now(), due, || self.continuity(&doc, ticket)),
         )?;
         let retained = self.machine.direct_pid(&self.safety)?.is_some();
         require(retained == expected)?;
+        if !doc.kill_switch {
+            // The first timer tick after classified loss replaces only the
+            // client jump. No guard is acquired on idle or disconnected ticks.
+            self.intact(&doc, ticket)?;
+            require(self.parked(&doc)? == retained)?;
+            verified(authority.check())?;
+            if ticket.path == PeerPath::Tunnel {
+                attach(&mut self.machine.log, &self.safety)?;
+                let next = self.forward(authority, &doc, ticket, PeerPath::Native)?;
+                self.retry.waiting.as_mut().ok_or_else(invalid)?.ticket = next;
+                return Ok(());
+            }
+            if !ready {
+                self.retry
+                    .waiting
+                    .as_mut()
+                    .ok_or_else(invalid)?
+                    .action
+                    .refresh(Instant::now())?;
+                return Ok(());
+            }
+            let mark = self.machine.log.state().get(Incumbent)?.policy.socket;
+            if still_down(loss, || self.safety.peer_disconnected(&doc, mark))? {
+                verified(authority.check())?;
+                return self.wait(ticket, loss, retained);
+            }
+        }
         if !ready && !retained && due.is_some() {
             return Ok(());
         }
@@ -319,7 +453,8 @@ impl<S: Environment> Adapter<S> {
             attach(&mut self.machine.log, &self.safety),
         )?;
         // Relaunch only under the real independent guard and the original
-        // kernel selection. No allocator, policy install or journal advance.
+        // kernel selection. Guarded recovery reuses the unchanged generation.
+        // Opt-out needs a fresh journalled dispatch after requalification.
         require(self.machine.log.writer.shield.is_some())?;
         stage("guard check", self.rescue())?;
         stage("policy verification", self.intact(&doc, ticket))?;
@@ -347,10 +482,12 @@ impl<S: Environment> Adapter<S> {
         // A peer that returns during a failed TLS attempt can no longer be
         // proven disconnected. Avoid that attempt while refusal persists.
         // TCP success only permits the usual full authenticated qualification.
-        if stage(
-            "endpoint check",
-            still_down(loss, || self.safety.peer_disconnected(&doc, mark)),
-        )? {
+        if doc.kill_switch
+            && stage(
+                "endpoint check",
+                still_down(loss, || self.safety.peer_disconnected(&doc, mark)),
+            )?
+        {
             self.rescue()?;
             verified(authority.check())?;
             return stage("retry scheduling", self.wait(ticket, loss, direct));
@@ -364,13 +501,21 @@ impl<S: Environment> Adapter<S> {
                 eprintln!("minos: engine requalification failed ({fault:?})");
                 self.rescue()?;
                 verified(authority.check())?;
-                return stage("loss confirmation", self.suspend(&doc, ticket));
+                stage("loss confirmation", self.suspend(&doc, ticket))?;
+                if ticket.path == PeerPath::Native {
+                    self.publish(&doc, ticket, authority)?;
+                }
+                return Ok(());
             }
         }
         self.rescue()?;
         verified(authority.check())?;
         stage("publication continuity", self.continuity(&doc, ticket))?;
-        stage("publication", self.publish(&doc, ticket, authority))?;
+        if ticket.path == PeerPath::Native {
+            self.forward(authority, &doc, ticket, PeerPath::Tunnel)?;
+        } else {
+            stage("publication", self.publish(&doc, ticket, authority))?;
+        }
         let now = Instant::now();
         self.retry.finish(now);
         self.retry.backoff.success(now);

@@ -256,54 +256,53 @@ impl<'a> Prepared<'a> {
                     crate::model::ListenerKind::Http | crate::model::ListenerKind::Mixed
                 )
         };
-        let local_doc =
-            if qualification.is_some() && doc.kill_switch && doc.listeners.iter().any(separate) {
-                if !s.loopback_isolated || s.local_fake.is_some() || local_peer.is_some() {
-                    return Err(Error::Unsupported);
-                }
-                protected = doc.clone();
-                protected.listeners.retain(|l| !separate(l));
-                // No peer credentials, probes, profile rules or fallback routes.
-                // Copy complete approved listener records (including auth).
-                let isolated = Document {
-                    revision: doc.revision,
-                    listeners: doc
-                        .listeners
-                        .iter()
-                        .filter(|l| separate(l))
-                        .cloned()
-                        .collect(),
-                    default_dns: doc.default_dns.clone(),
-                    dns: doc.dns.clone(),
-                    ..Document::default()
-                };
-                let inputs = Inputs {
-                    resolver: s.resolver,
-                    transparent: vec![],
-                    fake: None,
-                    peer_fake: None,
-                };
-                direct = Some(
-                    Local {
-                        inputs: &inputs,
-                        health: &isolated.health,
-                        first_private: s.first_private,
-                        probe_ip: s.probe_ip,
-                        first_probe: s.local_probe,
-                        dual_stack: s.dual_stack,
-                    }
-                    .candidate(
-                        &isolated,
-                        &self.policy,
-                        &self.inventory,
-                        |_| None,
-                        &[],
-                    )?,
-                );
-                &protected
-            } else {
-                doc
+        let local_doc = if qualification.is_some() && doc.listeners.iter().any(separate) {
+            if !s.loopback_isolated || s.local_fake.is_some() || local_peer.is_some() {
+                return Err(Error::Unsupported);
+            }
+            protected = doc.clone();
+            protected.listeners.retain(|l| !separate(l));
+            // No peer credentials, probes, profile rules or fallback routes.
+            // Copy complete approved listener records (including auth).
+            let isolated = Document {
+                revision: doc.revision,
+                listeners: doc
+                    .listeners
+                    .iter()
+                    .filter(|l| separate(l))
+                    .cloned()
+                    .collect(),
+                default_dns: doc.default_dns.clone(),
+                dns: doc.dns.clone(),
+                ..Document::default()
             };
+            let inputs = Inputs {
+                resolver: s.resolver,
+                transparent: vec![],
+                fake: None,
+                peer_fake: None,
+            };
+            direct = Some(
+                Local {
+                    inputs: &inputs,
+                    health: &isolated.health,
+                    first_private: s.first_private,
+                    probe_ip: s.probe_ip,
+                    first_probe: s.local_probe,
+                    dual_stack: s.dual_stack,
+                }
+                .candidate(
+                    &isolated,
+                    &self.policy,
+                    &self.inventory,
+                    |_| None,
+                    &[],
+                )?,
+            );
+            &protected
+        } else {
+            doc
+        };
         let local = if local_doc.listeners.iter().any(|l| l.enabled) {
             let inputs = Inputs {
                 resolver: s.resolver,
@@ -380,6 +379,64 @@ impl<'a> Prepared<'a> {
             local,
             direct,
         })
+    }
+}
+
+/// Only a confirmed, single-peer dispatch may change client diversion
+/// during recovery. No routing allocation, new bind or policy expansion.
+#[cfg(target_os = "linux")]
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PeerPath {
+    Tunnel,
+    Native,
+}
+
+#[cfg(target_os = "linux")]
+impl Prepared<'_> {
+    pub(crate) fn peer_path(
+        mut self,
+        settings: Settings<'_>,
+        path: PeerPath,
+    ) -> Result<Plan, Error> {
+        let d = self.doc;
+        let ([node], [profile]) = (d.nodes.as_slice(), d.profiles.as_slice()) else {
+            return Err(Error::Unsupported);
+        };
+        if d.kill_switch
+            || !d.client_vpn
+            || !settings.loopback_isolated
+            || !d.acls.is_empty()
+            || !d.rules.is_empty()
+            || !profile.bindings.is_empty()
+            || node.subscription.is_some()
+            || !matches!(&profile.fallback,crate::model::Route::Node(id) if id==&node.id)
+            || !matches!(self.inventory.nft, transit::Nft::Owned)
+        {
+            return Err(Error::Unsupported);
+        }
+        self.policy.router_vpn = d.router_vpn;
+        let mut dispatch =
+            transit::acl::Dispatch::bind(&self.policy, &self.ordered, true, &settings.transparent)
+                .map_err(|_| Error::Listener)?;
+        if path == PeerPath::Native {
+            // Keep the private port reservation, DNS handling and outbound
+            // interception for the router even while all peers are parked.
+            dispatch.client = None;
+        }
+        let plan = self
+            .bindings
+            .compile_inner(
+                &self.policy,
+                &self.inventory,
+                self.capture.as_ref(),
+                Some(&self.ordered),
+                Some(dispatch),
+            )
+            .map_err(|_| Error::Transit)?;
+        if !plan.rpdb.is_empty() {
+            return Err(Error::Transit);
+        }
+        Ok(plan)
     }
 }
 

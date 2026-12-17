@@ -45,6 +45,10 @@ pub(super) trait Environment: Safety + Send + 'static {
     fn parked_direct(&self, _: &Document) -> Result<()> {
         Err(invalid())
     }
+    // Only commissioned single-peer policies can opt into this path.
+    fn native_forwarding(&self, _: &Document) -> bool {
+        false
+    }
     fn allow_recovery(&self) -> bool {
         false
     }
@@ -73,6 +77,7 @@ struct Binding {
 }
 #[derive(Clone, Copy)]
 struct Ticket {
+    path: dispatch::PeerPath,
     binding: Binding,
     generation: u64,
 }
@@ -176,6 +181,7 @@ impl<S: Environment> Adapter<S> {
     }
     fn ticket(&self, binding: Binding) -> Result<Ticket> {
         Ok(Ticket {
+            path: dispatch::PeerPath::Tunnel,
             binding,
             generation: self.machine.log.state().get(Incumbent)?.id,
         })
@@ -205,6 +211,9 @@ impl<S: Environment> Adapter<S> {
         withdrawing: Option<&crate::rescue::Held>,
     ) -> Result<Observation> {
         self.current(doc, ticket)?;
+        if ticket.path == dispatch::PeerPath::Native {
+            return self.verify_native(doc, ticket, withdrawing);
+        }
         let m = &mut self.machine;
         let s = &self.safety;
         if let Some(r) = &mut m.running {
@@ -352,7 +361,11 @@ impl<S: Environment> Adapter<S> {
                             && (selected.kill_switch || store.confirmed_disarm(selected.revision)),
                     )?;
                     self.safety.custody(self.machine.log.state(), &selected)?;
-                    self.machine.check_engines(&self.safety)?;
+                    if ticket.path == dispatch::PeerPath::Native {
+                        self.parked(doc)?;
+                    } else {
+                        self.machine.check_engines(&self.safety)?;
+                    }
                     self.current(doc, ticket)?;
                     if !sample.timely() {
                         eprintln!("handoff stale measurement");
@@ -365,7 +378,10 @@ impl<S: Environment> Adapter<S> {
             })?;
         }
         trace("published", authority);
-        self.active = Some(ticket);
+        // Native forwarding is a recovery state, not a healthy proxy.
+        if ticket.path == dispatch::PeerPath::Tunnel {
+            self.active = Some(ticket);
+        }
         Ok(())
     }
 }

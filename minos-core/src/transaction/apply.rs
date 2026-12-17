@@ -469,6 +469,8 @@ impl Machine {
                 Stage::Guard => "guard",
                 Stage::Prepare(_) => "prepare",
                 Stage::Launch(_) => "launch",
+                Stage::Peer(_, dispatch::PeerPath::Native) => "native-forwarding",
+                Stage::Peer(_, dispatch::PeerPath::Tunnel) => "resume-tunnel",
             },
             request.authority,
         );
@@ -480,7 +482,10 @@ impl Machine {
             live.receipt.as_ref().map(|(r, s)| (r, *s)),
             self.log.writer.shield.as_deref(),
         )?;
-        if let Stage::Prepare(ref settings) | Stage::Launch(ref settings) = stage {
+        if let Stage::Prepare(ref settings)
+        | Stage::Launch(ref settings)
+        | Stage::Peer(ref settings, _) = stage
+        {
             require(settings.dual_stack == i.verified.fw4_dual_stack)?;
         }
         let prepared = verified(live.e.prepare(&live.admission, doc, i, inv, true))?;
@@ -502,6 +507,16 @@ impl Machine {
         let active;
         let plan = match stage {
             Stage::Guard => prepared.guarded(),
+            Stage::Peer(settings, path) => {
+                require(
+                    !cold
+                        && !doc.kill_switch
+                        && self.log.writer.shield.is_some()
+                        && request.authority.store().confirmed_disarm(doc.revision),
+                )?;
+                active = verified(prepared.peer_path(settings, path))?;
+                &active
+            }
             Stage::Prepare(settings) => {
                 bound = verified(prepared.bind_controller(
                     settings,
@@ -911,6 +926,7 @@ enum Stage<'a> {
     Guard,
     Prepare(dispatch::Settings<'a>),
     Launch(dispatch::Settings<'a>),
+    Peer(dispatch::Settings<'a>, dispatch::PeerPath),
 }
 fn scope(log: &Log, t: Target) -> Result<Scope> {
     Ok(Scope {

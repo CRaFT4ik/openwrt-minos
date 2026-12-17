@@ -318,6 +318,101 @@ mod tests {
         ));
     }
     #[test]
+    fn outage_only_restores_default_client_forwarding_for_a_single_disarmed_peer() {
+        use crate::dispatch::{PeerPath, Prepared};
+        use crate::transit::{Inventory, Link, Nft, Policy};
+        let plan = |d: &Document, path, complete: bool| {
+            let policy = Policy {
+                internal: vec![Link {
+                    dev: "br-lan".into(),
+                    network: "192.168.1.0".parse().unwrap(),
+                    prefix: 24,
+                }],
+                ..Policy::default()
+            };
+            let mut inv = Inventory {
+                nft: Nft::Owned,
+                ..Default::default()
+            };
+            if complete {
+                let mut live = policy.clone();
+                live.kill_switch = false;
+                inv.owned = crate::transit::compile(&live, &Inventory::default())
+                    .unwrap()
+                    .rpdb;
+            }
+            Prepared::new(d, policy, inv, vec![], true)
+                .unwrap()
+                .peer_path(settings(d, "209.0.0.4".parse().unwrap()), path)
+        };
+        let mut d = node();
+        d.profiles[0].fallback = crate::model::Route::Node("peer".into());
+        assert!(plan(&d, PeerPath::Native, true).is_err());
+        d.kill_switch = false;
+        assert!(plan(&d, PeerPath::Native, false).is_err());
+        for router in [false, true] {
+            d.router_vpn = router;
+            let tunnel = plan(&d, PeerPath::Tunnel, true).unwrap().nft_batch;
+            let native = plan(&d, PeerPath::Native, true).unwrap().nft_batch;
+            assert!(tunnel.contains("jump deliver_17991"));
+            assert!(!native.contains("deliver_17991"));
+            assert!(native.contains("dport { 17991"));
+            assert_eq!(native.contains("jump deliver_17992"), router);
+            assert_eq!(native.contains("chain inet minos out "), router);
+            assert_eq!(
+                native
+                    .lines()
+                    .filter(|l| l.contains("dport 53"))
+                    .collect::<Vec<_>>(),
+                tunnel
+                    .lines()
+                    .filter(|l| l.contains("dport 53"))
+                    .collect::<Vec<_>>()
+            );
+        }
+        d.profiles[0].fallback = crate::model::Route::Block;
+        assert!(plan(&d, PeerPath::Native, true).is_err());
+    }
+    #[test]
+    fn separate_direct_stays_independent_of_kill_switch() {
+        let mut d = node();
+        d.profiles[0].fallback = crate::model::Route::Node("peer".into());
+        let mut l = d.listeners[0].clone();
+        l.kind = ListenerKind::Http;
+        l.port = 10802;
+        l.route = crate::model::Route::Direct;
+        l.id = "ddns".into();
+        d.listeners.push(l);
+        for guard in [true, false] {
+            d.kill_switch = guard;
+            let prepared = dispatch::Prepared::new(
+                &d,
+                transit::Policy::default(),
+                transit::Inventory::default(),
+                vec![],
+                true,
+            )
+            .unwrap();
+            let health = crate::model::Health {
+                enabled: true,
+                probe: Some("https://209.0.0.4:9443/health".into()),
+                interval_secs: 60,
+                ..d.health.clone()
+            };
+            let bound = prepared
+                .bind_controller(
+                    settings(&d, "209.0.0.4".parse().unwrap()),
+                    &[],
+                    |_| None,
+                    &[],
+                    Some(&health),
+                )
+                .unwrap();
+            assert!(bound.direct().unwrap().ports().any(|port| port == 10802));
+            assert!(!bound.local().unwrap().ports().any(|port| port == 10802));
+        }
+    }
+    #[test]
     fn commissioned_probe_required_for_manual_peer() {
         let mut d = node();
         assert!(endpoint(&d, false).is_err());
