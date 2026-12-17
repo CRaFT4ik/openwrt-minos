@@ -425,3 +425,18 @@ fn previous_private_ports_must_not_overlap_candidate_services() {
         .contains("17990, 17991, 17992"));
     assert!(!bound.plan().nft_batch.contains("17990"));
 }
+
+#[test]
+fn active_probe_interval_must_cover_the_controller_window() {
+    let mut d = imported();
+    d.health.timeout_secs = 1;
+    for interval in [2, 4, 9] {
+        d.health.interval_secs = interval;
+        assert!(matches!(
+            compile(&d, imported_settings()),
+            Err(Error::Unsupported)
+        ));
+    }
+    d.health.interval_secs = 10;
+    compile(&d, imported_settings()).unwrap();
+}

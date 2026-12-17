@@ -138,7 +138,11 @@ fn renew_pair<T: Send>(
         })?;
     }
     let oldest = [stamp(transit)?, stamp(local)?].into_iter().flatten().min();
-    require(oldest.is_none_or(|at| at.elapsed() < Duration::from_secs(10)))
+    require(
+        oldest.is_none_or(|at| {
+            at.elapsed() < Duration::from_secs(dispatch::ACTIVE_WINDOW_SECS.into())
+        }),
+    )
 }
 #[cfg(test)]
 mod renewal_tests {
