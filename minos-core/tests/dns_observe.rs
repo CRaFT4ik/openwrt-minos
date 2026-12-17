@@ -310,3 +310,23 @@ fn primary_bindings_include_lan_sockets_but_exclude_proxy() {
         .into()
     );
 }
+#[test]
+fn tcp_only_read_excludes_connections_and_never_opens_udp_tables() {
+    let lab = Lab::new();
+    lab.put("proc/net/udp", "not a socket table");
+    lab.put("proc/net/udp6", "not a socket table");
+    lab.put(
+        "proc/net/tcp6",
+        "sl local_address rem_address st inode\n\
+        0: 00000000000000000000000000000000:2A30 00000000:0000 0A 0:0 0:0 0 0 0 31\n\
+        1: 00000000000000000000000000000000:2A30 00000000:0000 01 0:0 0:0 0 0 0 32\n",
+    );
+    let rows = observe::tcp_listeners(&lab.0.join("proc")).unwrap();
+    assert!(rows.iter().all(|row| row.listening && !row.udp));
+    assert_eq!(
+        rows.iter().map(|row| row.inode).collect::<Vec<_>>(),
+        [11, 21, 31]
+    );
+    assert!(rows[2].addr.is_ipv6());
+    assert_eq!(rows[2].addr.port(), 10800);
+}
