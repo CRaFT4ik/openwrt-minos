@@ -62,6 +62,40 @@ fn verified() -> Attestation {
     }
 }
 #[test]
+fn notrack_requires_exact_running_ports_only_when_enabled() {
+    let mut v = manual();
+    let mut processes = running();
+    for port in ["5055", "5054"] {
+        let mut row = v["proxy"][1].clone();
+        row["listen_port"] = json!(port);
+        v["proxy"].as_array_mut().unwrap().push(row);
+        let mut process = running().pop().unwrap();
+        process.listener.set_port(port.parse().unwrap());
+        process.argv[4] = port.to_owned();
+        processes.push(process);
+    }
+    let ports = |v, p: &[ProxyProcess]| inspect(v, p, verified())?.resolver_ports();
+    assert_eq!(ports(v.clone(), &processes).unwrap(), [5053, 5054, 5055]);
+    for enabled in ["0", "1"] {
+        v["proxy"][0]["notrack_dns"] = json!(enabled);
+        let expected = if enabled == "1" {
+            vec![5053, 5054, 5055]
+        } else {
+            vec![]
+        };
+        assert_eq!(ports(v.clone(), &processes).unwrap(), expected);
+        assert_eq!(ports(v.clone(), &[]).is_err(), enabled == "1");
+        assert!(ports(v.clone(), &processes[..1]).is_err());
+    }
+    for invalid in [json!("2"), json!(null), json!(1), json!(["1"])] {
+        v["proxy"][0]["notrack_dns"] = invalid;
+        assert!(ports(v.clone(), &processes).is_err());
+    }
+    v["proxy"] = json!([]);
+    assert!(ports(v, &[]).unwrap().is_empty());
+}
+
+#[test]
 fn gated_manual_with_includes() {
     let r = inspect(manual(), &running(), verified()).unwrap();
     assert!(r.inventory.complete && !r.inventory.automatic && !r.inventory.force_dns);

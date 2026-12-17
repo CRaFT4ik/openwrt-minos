@@ -214,6 +214,40 @@ impl Manifest {
         self.expected()?.compare(&inv, held)
     }
 
+    /// Read-only comparison under the installed controller's lease. Never
+    /// grants publication, resolver restart or firewall write authority.
+    pub(crate) fn audit_dns(
+        &self,
+        evidence: &mut Evidence,
+        d: &Document,
+        policy: &Policy,
+        active: Option<(&Receipt, Scope)>,
+        held: Option<&crate::rescue::Held>,
+    ) -> Result<()> {
+        self.validate(d)?;
+        policy.validate_policy().map_err(|_| Error::Invalid)?;
+        require(
+            self.services.is_empty()
+                && self.docker_masquerade.is_empty()
+                && self.dns_redirect.is_none()
+                && self.wan_masquerade
+                && policy.published.is_empty()
+                && policy.wan == [self.wan.as_str()],
+        )?;
+        let active = match active {
+            Some((receipt, scope)) => Some((receipt.pinned_digest(evidence)?, scope)),
+            None => {
+                evidence.reobserve().map_err(|_| Error::Changed)?;
+                None
+            }
+        };
+        let inv = extensions::observe()?;
+        super::foreign::inspect_entries(policy.mask(), active, inv.objects().to_vec())?;
+        dns_hooks(inv.objects(), !self.resolver_ports.is_empty())?;
+        self.expected()?.compare(&inv, held)?;
+        evidence.reobserve().map_err(|_| Error::Changed)
+    }
+
     /// For the controller's trusted intent provider only. Pass the result
     /// unchanged to Evidence::prepare within this same monitored epoch.
     /// Renew on each observation, discard on any event or lost exclusion.
@@ -489,20 +523,62 @@ fn hook(table: (&str, &str), chain: &str, v: &Value) -> Result<()> {
     };
     require(v["type"] == kind && v["hook"] == hook && v["prio"] == prio && v["policy"] == "accept")
 }
+// An empty redirect list is not proof of an installed fw4 prerouting hook.
+// The shared comparison checks the hook attributes and complete rule sets.
+fn dns_hooks(objects: &[Value], notrack: bool) -> Result<()> {
+    let mut table = false;
+    let mut dst = false;
+    let mut src = false;
+    let mut package = false;
+    let mut raw = false;
+    for obj in objects {
+        let (kind, v) = single(obj)?;
+        if v[if kind == "table" { "name" } else { "table" }] == DNS.1 {
+            require(notrack && v["family"] == DNS.0)?;
+            match kind {
+                "table" => package = true,
+                "chain" if v["name"] == "raw_output" => raw = true,
+                "rule" if v["chain"] == "raw_output" => (),
+                _ => return Err(Error::Invalid),
+            }
+        }
+        if v["family"] != FW.0 {
+            continue;
+        }
+        match kind {
+            "table" if v["name"] == FW.1 => table = true,
+            "chain" if v["table"] == FW.1 => {
+                dst |= v["name"] == "dstnat";
+                src |= v["name"] == "srcnat";
+            }
+            _ => {}
+        }
+    }
+    require(table && dst && src && package == notrack && raw == notrack)
+}
+
 impl Expected {
     fn compare(
         self,
         inv: &extensions::Inventory,
         held: Option<&crate::rescue::Held>,
     ) -> Result<()> {
+        self.compare_rows(inv.objects(), inv.extensions(), held)
+    }
+    fn compare_rows(
+        self,
+        objects: &[Value],
+        extensions: &BTreeMap<(usize, usize), Extension>,
+        held: Option<&crate::rescue::Held>,
+    ) -> Result<()> {
         let rescue = held
-            .map(|h| h.chain(inv.objects()))
+            .map(|h| h.chain(objects))
             .transpose()
             .map_err(|_| Error::Conflict)?;
         // Keys borrow the listing during this call.
         let mut chains: BTreeMap<(&str, &str, &str), _> = self.chains;
         let mut present = BTreeSet::new();
-        for (index, obj) in inv.objects().iter().enumerate().skip(1) {
+        for (index, obj) in objects.iter().enumerate().skip(1) {
             let (kind, v) = single(obj)?;
             if kind == "table" || rescue.is_some_and(|chain| std::ptr::eq(obj, chain)) {
                 continue;
@@ -546,7 +622,7 @@ impl Expected {
                     require(!affects_nat)?;
                 } else if op == "counter" {
                     *stmt = json!({"counter":null});
-                } else if let Some(Extension::Dnat(backend)) = inv.extensions().get(&(index, j)) {
+                } else if let Some(Extension::Dnat(backend)) = extensions.get(&(index, j)) {
                     *stmt = json!({"backend":[backend.ip(),backend.port()]});
                 }
             }
@@ -563,5 +639,100 @@ impl Expected {
                 .iter()
                 .all(|(k, rules)| rules.is_empty() && present.contains(k)),
         )
+    }
+}
+
+#[cfg(test)]
+mod dns_tests {
+    use super::*;
+
+    fn fw4() -> Vec<Value> {
+        vec![
+            json!({"metainfo":{"version":"1","release_name":"test","json_schema_version":1}}),
+            json!({"table":{"family":"inet","name":"fw4","handle":1}}),
+            json!({"chain":{"family":"inet","table":"fw4","name":"dstnat","handle":1,
+                "type":"nat","hook":"prerouting","prio":-100,"policy":"accept"}}),
+            json!({"chain":{"family":"inet","table":"fw4","name":"srcnat","handle":2,
+                "type":"nat","hook":"postrouting","prio":100,"policy":"accept"}}),
+            json!({"chain":{"family":"inet","table":"fw4","name":"srcnat_wan","handle":3}}),
+            json!({"rule":{"family":"inet","table":"fw4","chain":"srcnat","handle":4,
+                "expr":[meta("oifname","==","eth1"),{"jump":{"target":"srcnat_wan"}}]}}),
+            json!({"rule":{"family":"inet","table":"fw4","chain":"srcnat_wan","handle":5,
+                "expr":[nfproto(true),{"masquerade":null}]}}),
+        ]
+    }
+
+    fn audit(rows: &[Value], resolver_ports: Vec<u16>) -> Result<()> {
+        let m = Manifest {
+            wan: "eth1".into(),
+            wan_masquerade: true,
+            resolver_ports,
+            ..Default::default()
+        };
+        crate::firewall::foreign::inspect_entries(Policy::default().mask(), None, rows.to_vec())?;
+        dns_hooks(rows, !m.resolver_ports.is_empty())?;
+        m.expected()?.compare_rows(rows, &BTreeMap::new(), None)
+    }
+
+    #[test]
+    fn require_fw4_hooks_and_reject_even_a_second_redirect_to_primary() {
+        let rows = fw4();
+        audit(&rows, vec![]).unwrap();
+        for i in 1..rows.len() {
+            let mut bad = rows.clone();
+            bad.remove(i);
+            assert!(audit(&bad, vec![]).is_err());
+        }
+        let mut bad = rows.clone();
+        bad[2]["chain"]["prio"] = json!(-101);
+        assert!(audit(&bad, vec![]).is_err());
+        for port in [53, 2004] {
+            let mut bad = rows.clone();
+            bad.push(
+                json!({"rule":{"family":"inet","table":"fw4","chain":"dstnat",
+                "handle":6,"expr":[field("udp","dport","==",53),{"redirect":{"port":port}}]}}),
+            );
+            assert!(audit(&bad, vec![]).is_err());
+        }
+    }
+
+    #[test]
+    fn only_exact_package_raw_output_pair_is_allowed() {
+        let mut rows = fw4();
+        let ports = || vec![5053, 5054, 5055];
+        audit(&rows, vec![]).unwrap();
+        assert!(audit(&rows, ports()).is_err());
+        rows.push(json!({"table":{"family":"inet","name":DNS.1,"handle":2}}));
+        assert!(audit(&rows, vec![]).is_err());
+        assert!(audit(&rows, ports()).is_err());
+        rows.push(
+            json!({"chain":{"family":"inet","table":DNS.1,"name":"raw_output","handle":1,
+            "type":"filter","hook":"output","prio":-300,"policy":"accept"}}),
+        );
+        assert!(audit(&rows, vec![]).is_err());
+        assert!(audit(&rows, ports()).is_err());
+        for (handle, port, addr) in [(2, "dport", "daddr"), (3, "sport", "saddr")] {
+            rows.push(
+                json!({"rule":{"family":"inet","table":DNS.1,"chain":"raw_output",
+                "handle":handle,"expr":[meta("l4proto","==",json!({"set":[6,17]})),
+                field("th",port,"==",json!({"set":[5053,5054,5055]})),
+                field("ip",addr,"==",json!({"prefix":{"addr":"127.0.0.0","len":8}})),
+                {"notrack":null}]}}),
+            );
+        }
+        audit(&rows, ports()).unwrap();
+        let mut extra_chain = rows.clone();
+        extra_chain
+            .push(json!({"chain":{"family":"inet","table":DNS.1,"name":"stale","handle":4}}));
+        assert!(audit(&extra_chain, ports()).is_err());
+        assert!(audit(&rows, vec![]).is_err());
+        assert!(audit(&rows, vec![5053, 5054, 2004]).is_err());
+        let mut extra = rows.last().unwrap().clone();
+        extra["rule"]["handle"] = json!(4);
+        rows.push(extra);
+        assert!(audit(&rows, ports()).is_err());
+        rows.pop();
+        rows.pop();
+        assert!(audit(&rows, ports()).is_err());
     }
 }

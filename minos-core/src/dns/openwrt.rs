@@ -50,9 +50,25 @@ pub struct Endpoint {
 }
 pub struct Report {
     pub inventory: Inventory,
+    /// Package intent only. Verify the actual nft table independently.
+    pub notrack_dns: bool,
     /// Configured in package order. Only inventory.proxy.listeners records
     /// confirmed running bindings.
     pub endpoints: Vec<Endpoint>,
+}
+impl Report {
+    pub(crate) fn resolver_ports(&self) -> Check<Vec<u16>> {
+        if !self.notrack_dns {
+            return Ok(vec![]);
+        }
+        let proxy = self.inventory.proxy.as_ref().ok_or(Ownership)?;
+        if !proxy.running || proxy.listeners.is_empty() {
+            return Err(Ownership);
+        }
+        let mut ports: Vec<_> = proxy.listeners.iter().map(SocketAddr::port).collect();
+        ports.sort_unstable();
+        Ok(ports)
+    }
 }
 
 pub(super) struct Live<'a> {
@@ -93,11 +109,17 @@ struct Dns {
 struct Main {
     dnsmasq_config_update: String,
     force_dns: String,
+    #[serde(default = "default_notrack")]
+    notrack_dns: String,
     force_http1: Option<String>,
     ca_certs_file: Option<String>,
     listen_addr: Option<String>,
     user: Option<String>,
     group: Option<String>,
+}
+// /etc/init.d/https-dns-proxy uses config_get_bool with default 1.
+fn default_notrack() -> String {
+    "1".into()
 }
 #[derive(Deserialize)]
 struct Instance {
@@ -262,6 +284,7 @@ fn endpoint(main: &Main, i: Instance, running: &[ProxyProcess]) -> Check<Endpoin
 struct Package {
     automatic: bool,
     force: bool,
+    notrack_dns: bool,
     endpoints: Vec<Endpoint>,
 }
 
@@ -273,6 +296,7 @@ fn package(rows: Vec<Value>, running: &[ProxyProcess]) -> Check<Package> {
         return Ok(Package {
             automatic: false,
             force: false,
+            notrack_dns: false,
             endpoints: vec![],
         });
     }
@@ -340,6 +364,7 @@ fn package(rows: Vec<Value>, running: &[ProxyProcess]) -> Check<Package> {
     Ok(Package {
         automatic,
         force: flag(&main.force_dns)?,
+        notrack_dns: flag(&main.notrack_dns)?,
         endpoints,
     })
 }
@@ -402,6 +427,7 @@ pub(super) fn assemble(bytes: &[u8], live: Live<'_>, a: Attestation) -> Check<Re
     let Package {
         automatic,
         force,
+        notrack_dns,
         endpoints,
     } = package(data.proxy, live.proxies)?;
     let listeners: Vec<_> = endpoints.iter().map(|e| e.listener).collect();
@@ -482,6 +508,7 @@ pub(super) fn assemble(bytes: &[u8], live: Live<'_>, a: Attestation) -> Check<Re
     };
     Ok(Report {
         inventory,
+        notrack_dns,
         endpoints,
     })
 }
@@ -628,6 +655,11 @@ pub(super) fn capture_while(live: &impl Fn() -> bool) -> Check<Capture> {
 }
 
 impl Capture {
+    /// Expected loopback notrack ports from this capture's verified bindings.
+    pub fn resolver_ports(&self) -> Check<Vec<u16>> {
+        self.report(Attestation::default())?.resolver_ports()
+    }
+
     /// Revalidate after external verification and again after packet probes.
     pub fn unchanged(&self) -> Check<()> {
         if self != &capture()? {
