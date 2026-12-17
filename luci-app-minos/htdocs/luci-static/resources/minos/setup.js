@@ -225,6 +225,19 @@ return baseclass.extend({
 			}
 			catch (error) {
 				if (current !== job) return;
+				// The controller reserves this refusal for checks before
+				// the writer starts, even on the final confirmation call.
+				if (error === 'unsupported_dns' && method !== 'setup_cancel') {
+					clear();
+					if (job.local) {
+						dns.value = 'local_doh';
+						ports.value = job.local.map(s => s.split(':')[1]).join(', ');
+					}
+					message.textContent = 'План не сохранён. Проверьте DNS. ' + (job.local ?
+						'Убедитесь, что https-dns-proxy работает на всех указанных портах, а dnsmasq использует только эти порты без резервного DNS. Отключите автоматическую перезапись серверов и принудительное перенаправление DNS в настройках https-dns-proxy.' :
+						'Убедитесь, что dnsmasq использует доступные внешние серверы. Если работает локальный https-dns-proxy, выберите его и укажите порты.');
+					return;
+				}
 				if (job.finishing) return reset();
 				clear();
 				denied = error === 'denied';

@@ -261,8 +261,24 @@ impl<S: Source + Send + Sync + 'static> Reviews<S> {
             if now()? >= deadline {
                 return Err(ExpiredEdit);
             }
-            stage(expected, candidate, deadline)
+            Ok((expected, candidate, deadline))
         })();
+        let result = match result {
+            // A known failed read cannot leave a durable receipt. The old
+            // operation stays spent but the owner may review a fresh choice.
+            Err(UnsupportedDns) => {
+                self.clear();
+                return Err(UnsupportedDns);
+            }
+            Err(error) => Err(error),
+            Ok((expected, candidate, deadline)) => {
+                match stage(expected, candidate, deadline) {
+                    // This code is reserved for refusal before the writer.
+                    Err(UnsupportedDns) => Err(Uncertain),
+                    other => other,
+                }
+            }
+        };
         p.slot.clear();
         // Keep only an expiring receipt. No second call to the writer,
         // including after ambiguous failures or a dropped response.
@@ -563,8 +579,30 @@ mod tests {
     }
 
     #[test]
+    fn dns_refusal_before_staging_ends_review_without_a_write_receipt() {
+        let (mut s, id) = ready();
+        confirm(&mut s, &id);
+        s.check.take().unwrap().join().unwrap().unwrap();
+        s.check = Some(std::thread::spawn(|| Err(UnsupportedDns)));
+        wait(&s);
+        assert!(matches!(
+            s.confirm_request(
+                Method::SetupFinish,
+                OWNER,
+                &key(&id),
+                end(),
+                |_, _, _| panic!()
+            ),
+            Err(UnsupportedDns)
+        ));
+        assert!(matches!(start(&mut s, OWNER, OP), Err(ExpiredEdit)));
+        start(&mut s, OWNER, NEXT).unwrap();
+        join(&mut s);
+    }
+
+    #[test]
     fn only_fresh_finish_may_stage_and_repeats_recover_the_same_outcome() {
-        for outcome in [Ok(()), Err(Uncertain)] {
+        for outcome in [Ok(()), Err(Uncertain), Err(UnsupportedDns)] {
             let (mut s, id) = ready();
             for (m, scope, data) in [
                 (Method::SetupFinish, OWNER, key(&id)),
