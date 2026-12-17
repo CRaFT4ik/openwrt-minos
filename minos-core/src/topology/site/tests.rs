@@ -539,3 +539,35 @@ fn unclaimed_bridge_does_not_imply_engine_ownership() {
     assert!(report.valid());
     assert_eq!(report.docker.state, DockerState::Unsupported);
 }
+
+#[test]
+fn watched_roles_require_live_static_binding_and_consistent_layout() {
+    for case in ["matching", "unbound", "roles", "master", "event"] {
+        let (mut inv, dump, devices) = fixture();
+        let net = Net::read(dump.to_string().as_bytes(), devices.to_string().as_bytes()).unwrap();
+        let roles = approved(&inv, &net, &[], false).unwrap();
+        if case == "master" {
+            inv.links.get_mut(&3).unwrap().master = None;
+        }
+        let (mut live, events) = super::super::Evidence::sampled_watch(inv);
+        if case != "unbound" {
+            live.openwrt = Some(Binding {
+                net,
+                roles: roles.clone(),
+            });
+        }
+        if case == "roles" {
+            live.openwrt.as_mut().unwrap().roles.reverse();
+        }
+        if case == "event" {
+            events.send(&[1, 2, 3]).unwrap();
+        }
+        if case == "matching" {
+            assert!(watched_roles(&mut live).unwrap() == roles);
+            assert!(live.check().is_ok());
+        } else {
+            assert!(watched_roles(&mut live).is_err());
+            assert!(live.check().is_err());
+        }
+    }
+}

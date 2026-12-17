@@ -501,6 +501,28 @@ impl Binding {
         self.roles == roles
     }
 }
+/// Historical roles only. The installed writer calls this solely between
+/// Live::inventory and Evidence::prepare for an existing receipt. Both
+/// boundaries independently resample netifd, offload and the kernel. A
+/// successful read here cannot renew the watch or authorize a write.
+pub(crate) fn watched_roles(live: &mut super::Evidence) -> super::Result<Vec<policy::Assignment>> {
+    live.check()?;
+    let read = || {
+        let binding = live.openwrt.as_ref().ok_or(super::Error::Changed)?;
+        if live.docker.is_some() {
+            return Err(super::Error::Conflict);
+        }
+        let roles = approved(live.inventory(), &binding.net, &[], false)?;
+        if !binding.accepts(&roles) {
+            return Err(super::Error::Changed);
+        }
+        Ok(roles)
+    };
+    let roles = read().inspect_err(|_| live.invalidate())?;
+    live.check()?;
+    Ok(roles)
+}
+
 pub(super) fn bind(
     live: &mut super::Evidence,
     docker: &[u32],

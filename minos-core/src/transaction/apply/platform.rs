@@ -490,7 +490,7 @@ impl Safety for Platform {
         &self,
         e: &mut Evidence,
         doc: &Document,
-        _: Option<(&Receipt, Scope)>,
+        active: Option<(&Receipt, Scope)>,
         _: Option<&Held>,
     ) -> Result<Intent> {
         self.lease.check()?;
@@ -540,12 +540,23 @@ impl Safety for Platform {
         if self.lease.installation.is_none() {
             return Ok(intent);
         }
-        let live = verified(policy::openwrt_intent(
-            e,
-            intent.policy,
-            intent.verified,
-            &[],
-        ))?;
+        // No other caller may reuse a previous role layout for initial
+        // admission. With a receipt, the transaction already runs a fresh
+        // full scan on each side of this pure role comparison.
+        let live = if active.is_some() {
+            Intent {
+                assignments: verified(topology::site::watched_roles(e))?,
+                policy: intent.policy,
+                verified: intent.verified,
+            }
+        } else {
+            verified(policy::openwrt_intent(
+                e,
+                intent.policy,
+                intent.verified,
+                &[],
+            ))?
+        };
         require(
             live.assignments.len() == intent.assignments.len()
                 && intent

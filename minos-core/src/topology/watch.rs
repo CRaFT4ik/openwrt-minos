@@ -334,8 +334,11 @@ mod tests {
             (live, events, epoch)
         }
         pub(in crate::topology) fn isolated_watch() -> (Self, UnixDatagram) {
+            Self::sampled_watch(Inventory::default())
+        }
+        pub(in crate::topology) fn sampled_watch(inventory: Inventory) -> (Self, UnixDatagram) {
             let (watch, events) = fixture();
-            (watch.sample(|| Ok(Inventory::default())).unwrap(), events)
+            (watch.sample(|| Ok(inventory)).unwrap(), events)
         }
     }
 
