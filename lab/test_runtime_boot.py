@@ -1,12 +1,13 @@
 """Exercise the signed controller on a disposable static dual-stack ARM guest.
 
 Arguments: kernel, raw image, signed package directory, public key, optional --reboot.
+For images without curl set CURL_REPO to a signed native index and curl APK.
 All network and owner settings below are synthetic guest prerequisites.
 """
 import sys
 
 from arm_guest import guest
-from test_runtime_apk import INSTALL, inputs
+from test_runtime_apk import INSTALL, PREREQUISITES, inputs
 
 
 # Let the fixture finish its own DNS writes before taking the pre-install
@@ -32,7 +33,7 @@ uci set dhcp.@dnsmasq[0].resolvfile='/tmp/resolv.conf.d/resolv.conf.auto'
 uci commit dhcp
 """
 
-PREPARE = SYSTEM_DNS + INSTALL + r"""
+STATIC_STANDBY = PREREQUISITES + SYSTEM_DNS + INSTALL + r"""
 test -d /usr/share/xray
 cat >/etc/config/network <<'CONFIG'
 config interface 'loopback'
@@ -57,6 +58,9 @@ config interface 'wan'
  option ip6addr '2001:db8:4::1/64'
  list dns '198.51.100.2'
 CONFIG
+"""
+
+PREPARE = STATIC_STANDBY + r"""
 umask 077
 printf '{"profile":"static-bridge-v1","exclusive":true,"xray_sha256":"%s"}\n' "$(cat /usr/share/minos/xray.sha256)" >/etc/minos/runtime.json
 uci set minos_rescue.main.enabled=1

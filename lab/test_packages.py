@@ -153,8 +153,15 @@ class Feed(unittest.TestCase):
                 "-I", "name:platform", "-I", "version:1-r1", "-I", "arch:" + ARCH,
                 "-I", "provides:libc libgcc1 rpcd luci-base firewall4 ip-full kmod-nft-socket kmod-nft-tproxy ca-bundle ucode-mod-uci ucode-mod-ubus",
                 "-o", providers)
-            run(*db, "--initdb", "--repository", home / "one/packages.adb",
-                "add", providers, "minos-cli", "luci-app-minos")
+            install = [*db, "--initdb", "--repository", home / "one/packages.adb",
+                       "add", providers, "minos-cli", "luci-app-minos"]
+            # The health probe executes curl. libcurl alone cannot satisfy it.
+            run(*install, fail=True)
+            curl = home / "curl-1-r1.apk"
+            run(APK, "mkpkg", "--sign-key", key, "--files", empty,
+                "-I", "name:curl", "-I", "version:1-r1", "-I", "arch:" + ARCH,
+                "-o", curl)
+            run(*install, curl)
             cfg = root / "etc/config/minos"
             keep = root / "lib/upgrade/keep.d/minos"
             self.assertEqual(keep.read_text().splitlines(), ["/etc/config/minos", "/etc/config/minos_rescue", "/etc/minos/"])
@@ -204,7 +211,9 @@ class Feed(unittest.TestCase):
             run(*old_db, "--initdb", "add", providers, old_core)
             installed = old_root / "etc/config/minos"
             self.assertEqual(installed.read_bytes(), previous_cfg.read_bytes())
-            run(*old_db, "add", home / "two/minos-core-0.1.0-r2.apk")
+            run(*old_db, "add", home / "two/minos-core-0.1.0-r2.apk", fail=True)
+            self.assertEqual(installed.read_bytes(), previous_cfg.read_bytes())
+            run(*old_db, "add", curl, home / "two/minos-core-0.1.0-r2.apk")
             self.assertEqual(installed.read_bytes(), previous_cfg.read_bytes())
             self.assertFalse((old_root / "etc/minos/runtime-new").exists())
 

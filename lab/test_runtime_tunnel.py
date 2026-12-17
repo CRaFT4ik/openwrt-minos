@@ -107,6 +107,50 @@ test "$(jsonfilter -i /tmp/status -e '@.result.runtime.kill_switch')" = """ + pr
 """
 
 
+RETAINED = r"""
+pair() {
+ netstat -lnpt >/tmp/minos-listeners || return 1
+ parent=$(pidof minosd) || return 1
+ case "$parent" in ''|*[!0-9]*) return 1 ;; esac
+ previous=
+ for port in 17991 10800; do
+  pid=$(awk -v port="$port" '$4 ~ (":" port "$") {split($7,a,"/");print a[1]}' /tmp/minos-listeners | sort -u)
+  case "$pid" in ''|*[!0-9]*) return 1 ;; esac
+  test "$pid" != "$previous" || return 1
+  previous=$pid
+  test "$(readlink "/proc/$pid/exe")" = /usr/bin/xray || return 1
+  awk -v owner="$parent" '$4 == owner && $22 > 0 { print $1, $22; ok=1 } END { exit !ok }' "/proc/$pid/stat" || return 1
+ done
+}
+generation() {
+ tail -c +41 /tmp/run/minos/network-v1 >/tmp/minos-record || return 1
+ jsonfilter -i /tmp/minos-record -e '@.state.incumbent.id'
+}
+barriers() {
+ for family in -4 -6; do
+  ip "$family" rule show >/tmp/minos-rules || return 1
+  awk -v expected="$1" '$1=="15:" { total++; if ($0 ~ /from all prohibit proto 242$/) match_count++ }
+       END {exit total+0 != expected || match_count+0 != expected}' /tmp/minos-rules || return 1
+ done
+}
+before_pair=$(pair)
+before_generation=$(generation)
+test "$before_generation" -gt 0
+barriers 1
+"""
+
+CONFIRMED = r"""
+after_pair=$(pair)
+after_generation=$(generation)
+test "$before_pair" = "$after_pair"
+test "$after_generation" -gt "$before_generation"
+barriers 0
+logread >/tmp/minos-disarm-log
+grep -q 'minos: handoff retained-disarm ' /tmp/minos-disarm-log
+echo 'SAMPLE disarmed with unchanged engines and a fresh routing generation'
+"""
+
+
 def connected(peer, disarm=False):
     session = """
 session=$(ubus call session create '{"timeout":900}' | jsonfilter -e '@.ubus_rpc_session')
@@ -116,7 +160,9 @@ test "${#session}" = 32
     node, route = proposals(peer)
     boot = VERIFY + session + edit(node, tab, 'blocked') + edit(route, tab, 'vpn')
     if disarm:
+        boot += RETAINED
         boot += edit(dict(version=1, base_revision="2", patch=dict(kill_switch=False)), tab, 'vpn')
+        boot += CONFIRMED
     return boot + """
 test "$(curl -sS --max-time 5 -o /dev/null -w '%{http_code}' http://198.51.100.2:18090/)" = 204
 test "$(curl -g -sS --max-time 5 -o /dev/null -w '%{http_code}' 'http://[2001:db8:4::2]:18090/')" = 204
@@ -167,11 +213,7 @@ def blocked(lan, wan):
 def main(kernel, image, feed, key, repo, mode=None):
     if mode not in (None, "--disarm"):
         raise SystemExit("unknown mode")
-    repo = Path(repo)
-    packages = inputs(feed, key)
-    curl, = repo.glob('curl-*.apk')
-    packages.extend([(repo / 'packages.adb', 'native/packages.adb'),
-                     (curl, 'native/' + curl.name)])
+    packages = inputs(feed, key, repo)
     with tempfile.TemporaryDirectory() as d, Segment('lan', d) as lan, Segment('wan', d) as wan:
         root = Path(d)
         peer = json.loads((root / 'client.json').read_text())
@@ -187,10 +229,7 @@ def main(kernel, image, feed, key, repo, mode=None):
         packages.append((stop, 'stop-transit'))
         if peer['health'] != 'https://209.0.0.4:9443/health':
             raise ValueError('unexpected probe URL')
-        prepare = """set -e
-apk --no-network --repositories-file /dev/null --repository /tmp/native/packages.adb add curl
-/usr/bin/curl --version >/dev/null
-""" + PREPARE.replace('test -d /usr/share/xray', '''test -d /usr/share/xray
+        prepare = PREPARE.replace('test -d /usr/share/xray', '''test -d /usr/share/xray
 cat /tmp/ca.pem >> /etc/ssl/certs/ca-certificates.crt''').replace(
             '"exclusive":true,', '"exclusive":true,"probe":{"url":"' + peer['health'] + '"},')
         # Permit only the synthetic WAN endpoint on this private copy.

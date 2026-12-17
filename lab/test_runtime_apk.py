@@ -1,8 +1,19 @@
-"""Install signed product APKs on a disposable offline ARM OpenWrt disk."""
+"""Install signed product APKs on a disposable offline ARM OpenWrt disk.
+
+For images without curl set CURL_REPO to a signed native index and curl APK.
+"""
+import os
 from pathlib import Path
 import sys
 from arm_guest import guest
 
+
+PREREQUISITES = r"""set -e
+if ! test -x /usr/bin/curl; then
+ apk --no-network --repositories-file /dev/null --repository /tmp/native/packages.adb add curl
+fi
+/usr/bin/curl --version >/dev/null
+"""
 
 INSTALL = r"""set -e
 ubus wait_for network
@@ -35,13 +46,20 @@ echo 'TEST=> installed standby'
 """
 
 
-def inputs(feed, key):
+def inputs(feed, key, repo=None):
     files = sorted(Path(feed).glob("*.apk"))
     if len(files) != 3:
         raise ValueError("need exactly three signed packages")
-    return [(key, "runtime.pem"), *((f, f.name) for f in files)]
+    packages = [(key, "runtime.pem"), *((f, f.name) for f in files)]
+    repo = repo or os.environ.get("CURL_REPO")
+    if repo:
+        directory = Path(repo)
+        curl, = directory.glob("curl-*.apk")
+        packages.extend([(directory / "packages.adb", "native/packages.adb"),
+                         (curl, "native/" + curl.name)])
+    return packages
 
 
 if __name__ == "__main__":
     kernel, disk, feed, key = sys.argv[1:]
-    guest(kernel, disk, INSTALL, b"TEST=> installed standby", inputs(feed, key))
+    guest(kernel, disk, PREREQUISITES + INSTALL, b"TEST=> installed standby", inputs(feed, key))
