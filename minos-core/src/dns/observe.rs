@@ -507,9 +507,15 @@ pub(crate) struct Socket {
     pub(crate) inode: u64,
 }
 
-pub(crate) fn sockets(proc: &Path) -> Check<Vec<Socket>> {
+fn sockets(proc: &Path) -> Check<Vec<Socket>> {
+    tables(proc, ["udp", "tcp", "udp6", "tcp6"])
+}
+pub(crate) fn tcp_listeners(proc: &Path) -> Check<Vec<Socket>> {
+    tables(proc, ["tcp", "tcp6"])
+}
+fn tables(proc: &Path, names: impl IntoIterator<Item = &'static str>) -> Check<Vec<Socket>> {
     let mut rows = vec![];
-    for table in ["udp", "tcp", "udp6", "tcp6"] {
+    for table in names {
         let text = bounded(File::open(proc.join("net").join(table))?, 2 * 1024 * 1024)?;
         let mut lines = text.lines();
         if !lines

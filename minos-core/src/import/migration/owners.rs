@@ -1,7 +1,8 @@
-//! Passive point-in-time ownership of enabled imported listeners only.
+//! Passive point-in-time TCP ownership of enabled imported listeners only.
+//! SOCKS UDP ASSOCIATE uses ephemeral ports unrelated to the TCP listener.
 //! A command line is evidence of selected arguments, not loaded file bytes.
 use super::{Document, ListenerKind, Sockets};
-use crate::dns::observe::{bounded, descriptors, sockets, Socket};
+use crate::dns::observe::{bounded, descriptors, tcp_listeners, Socket};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs::{self, File, Metadata},
@@ -19,7 +20,7 @@ struct Expected {
     group: u16,
 }
 pub(super) struct Plan {
-    expected: BTreeMap<(u16, bool), Expected>,
+    expected: BTreeMap<u16, Expected>,
     paths: BTreeMap<String, u16>,
 }
 impl Plan {
@@ -46,13 +47,12 @@ impl Plan {
             if paths.insert(path, l.port).is_some() {
                 return Err(Unavailable);
             }
-            for (port, bind, udp) in [(l.port, l.bind, false), (l.port, l.bind, true)]
-                .into_iter()
-                .chain(http.map(|h| (h.port, h.bind, false)))
+            for (port, bind) in
+                std::iter::once((l.port, l.bind)).chain(http.map(|h| (h.port, h.bind)))
             {
                 if expected
                     .insert(
-                        (port, udp),
+                        port,
                         Expected {
                             bind,
                             group: l.port,
@@ -91,7 +91,10 @@ impl Plan {
         let mut groups = BTreeMap::new();
         let mut result = Sockets::Observed;
         for row in &s.rows {
-            let key = (row.addr.port(), row.udp);
+            if row.udp {
+                continue;
+            }
+            let key = row.addr.port();
             let Some(want) = self.expected.get(&key) else {
                 return Different;
             };
@@ -171,8 +174,8 @@ fn sample(p: &Plan) -> Check<Sample> {
         ..Sample::default()
     };
     let mut inodes = BTreeSet::new();
-    for row in io(sockets(proc))? {
-        if p.expected.contains_key(&(row.addr.port(), false)) {
+    for row in io(tcp_listeners(proc))? {
+        if p.expected.contains_key(&row.addr.port()) {
             if row.inode == 0 {
                 return Err(Unavailable);
             }

@@ -80,7 +80,7 @@ fn exact_profile_invocations() {
     assert!(matches!(Plan::new(&d), Err(Sockets::Disabled)));
 }
 #[test]
-fn paired_listeners_must_have_one_exclusive_holder_and_all_expected_protocols() {
+fn paired_tcp_listeners_must_have_one_exclusive_holder_and_ignore_udp() {
     let p = Plan::new(&doc()).unwrap();
     let mut s = sample();
     assert_eq!(p.classify(&s), Sockets::Observed);
@@ -92,23 +92,29 @@ fn paired_listeners_must_have_one_exclusive_holder_and_all_expected_protocols() 
     assert_eq!(p.classify(&s), Sockets::Different);
     let mut s = sample();
     s.rows[1].listening = false;
-    assert_eq!(p.classify(&s), Sockets::Different);
+    s.owners.remove(&2);
+    s.claim(2, 100, 11, 12000).unwrap();
+    assert_eq!(p.classify(&s), Sockets::Observed);
     s.rows.remove(1);
+    assert_eq!(p.classify(&s), Sockets::Observed);
+    s.rows.retain(|row| !row.udp);
+    assert_eq!(p.classify(&s), Sockets::Observed);
+    s.rows.remove(0);
     assert_eq!(p.classify(&s), Sockets::Missing);
     let mut s = sample();
-    s.rows.push(s.rows[1].clone());
+    s.rows.push(s.rows[2].clone());
     assert_eq!(p.classify(&s), Sockets::Different);
     let mut s = sample();
     s.rows[4].udp = true;
-    assert_eq!(p.classify(&s), Sockets::Different);
+    assert_eq!(p.classify(&s), Sockets::Missing);
     let mut s = sample();
     s.owners.remove(&5);
     assert_eq!(p.classify(&s), Sockets::Unavailable);
     s.claim(5, 15, 99, 10801).unwrap();
     assert_eq!(p.classify(&s), Sockets::Different);
     let mut s = sample();
-    s.owners.remove(&4);
-    s.claim(4, 11, 9, 10800).unwrap();
+    s.owners.remove(&3);
+    s.claim(3, 11, 9, 10800).unwrap();
     assert_eq!(p.classify(&s), Sockets::Different);
 }
 #[test]
