@@ -659,7 +659,7 @@ fn verify(
     Ok(())
 }
 
-fn collect(root: &Path) -> Check<Snapshot> {
+pub(super) fn collect(root: &Path) -> Check<Snapshot> {
     let mut generation = Generation::default();
     let Services {
         primary: dns,

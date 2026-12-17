@@ -146,6 +146,23 @@ impl Exclusion for Lease {
         self.commission.check()
     }
 }
+fn route_probe<T>(
+    pin: &mut Option<T>,
+    full: impl FnOnce() -> Result<T>,
+    mut sample: impl FnMut(&T) -> Result<()>,
+    probe: impl FnOnce() -> Result<()>,
+) -> Result<()> {
+    if let Some(baseline) = pin.as_ref() {
+        sample(baseline)?;
+        probe()?;
+        sample(baseline)
+    } else {
+        // Publish the baseline only after the original full proof succeeds.
+        *pin = Some(full()?);
+        Ok(())
+    }
+}
+
 struct Platform {
     probe: Option<installation::Probe>,
     #[cfg(feature = "isolated-rescue")]
@@ -262,9 +279,9 @@ impl Platform {
         }
         Ok(())
     }
-    fn resolver(&self, doc: &Document, mode: DnsRead) -> Result<()> {
+    fn resolver_source(&self, doc: &Document, mode: DnsRead) -> Result<()> {
         self.lease.check()?;
-        let snapshot = if self.lease.installation.is_some() {
+        if self.lease.installation.is_some() {
             let selected = &doc
                 .dns
                 .iter()
@@ -274,15 +291,26 @@ impl Platform {
             if matches!(selected, crate::model::Resolver::Dnsmasq { .. }) {
                 crate::rescue::startup::verify_router_dns(mode)?;
             }
-            Some(installed::dns_snapshot(doc, mode)?)
-        } else {
-            None
-        };
-        dns().inspect_err(|_| eprintln!("minos: DNS localhost probe"))?;
-        if let Some(snapshot) = snapshot {
-            verified(snapshot.unchanged())?;
         }
         Ok(())
+    }
+    fn resolver_proof(
+        &self,
+        doc: &Document,
+        mode: DnsRead,
+    ) -> Result<crate::dns::openwrt::Capture> {
+        let snapshot = installed::dns_snapshot(doc, mode)?;
+        dns().inspect_err(|_| eprintln!("minos: DNS localhost probe"))?;
+        verified(snapshot.unchanged())?;
+        Ok(snapshot)
+    }
+    fn resolver(&self, doc: &Document, mode: DnsRead) -> Result<()> {
+        self.resolver_source(doc, mode)?;
+        if self.lease.installation.is_some() {
+            self.resolver_proof(doc, mode).map(drop)
+        } else {
+            dns().inspect_err(|_| eprintln!("minos: DNS localhost probe"))
+        }
     }
 
     #[cfg(feature = "isolated-rescue")]
@@ -590,6 +618,19 @@ impl Safety for Platform {
         self.lease.check()?;
         self.resolver(doc, mode)
     }
+    fn route_services(&self, checks: &mut RouteChecks<'_>, launched: bool) -> Result<()> {
+        if self.lease.installation.is_none() {
+            return self.services(checks.doc, launched, DnsRead::Admission);
+        }
+        self.lease.check()?;
+        self.resolver_source(checks.doc, DnsRead::Admission)?;
+        route_probe(
+            &mut checks.dns,
+            || self.resolver_proof(checks.doc, DnsRead::Admission),
+            |baseline| verified(baseline.route_sample()),
+            || dns().inspect_err(|_| eprintln!("minos: DNS localhost probe")),
+        )
+    }
     fn intent(
         &self,
         e: &mut Evidence,
@@ -748,6 +789,76 @@ pub(crate) fn open() -> Result<(Store, impl Runtime)> {
 mod tests {
     use super::*;
     use crate::model::{ListenerKind, Route};
+    #[test]
+    fn route_phase_pins_once_and_blocks_drift_around_each_probe() {
+        use std::cell::Cell;
+        let full = Cell::new(0);
+        let samples = Cell::new(0);
+        let probes = Cell::new(0);
+        let current = Cell::new(1);
+        let run = |pin: &mut Option<u32>, drift: bool| {
+            route_probe(
+                pin,
+                || {
+                    full.set(full.get() + 1);
+                    probes.set(probes.get() + 1);
+                    Ok(current.get())
+                },
+                |baseline| {
+                    samples.set(samples.get() + 1);
+                    require(*baseline == current.get())
+                },
+                || {
+                    probes.set(probes.get() + 1);
+                    if drift {
+                        current.set(2);
+                    }
+                    Ok(())
+                },
+            )
+        };
+        let mut pin = None;
+        for _ in 0..18 {
+            run(&mut pin, false).unwrap();
+        }
+        assert_eq!((full.get(), samples.get(), probes.get()), (1, 34, 18));
+        assert!(run(&mut pin, true).is_err());
+        assert_eq!(probes.get(), 19);
+        assert!(run(&mut pin, false).is_err());
+        assert_eq!((full.get(), probes.get(), pin), (1, 19, Some(1)));
+        let mut next = None;
+        run(&mut next, false).unwrap();
+        assert_eq!((full.get(), probes.get(), next), (2, 20, Some(2)));
+    }
+
+    #[test]
+    fn route_phase_rejects_pending_before_or_during_probe() {
+        use std::{cell::Cell, os::unix::fs::MetadataExt};
+        let root = std::env::temp_dir().join(format!("minos-route-dns-{}", std::process::id()));
+        fs::create_dir(&root).unwrap();
+        let uid = fs::metadata(&root).unwrap().uid();
+        fs::create_dir_all(root.join("tmp/.uci")).unwrap();
+        let delta = root.join("tmp/.uci/dhcp");
+        let probes = Cell::new(0);
+        let mut pin = Some(());
+        let mut run = || {
+            route_probe(
+                &mut pin,
+                || panic!("cannot replace baseline"),
+                |_| verified(crate::dns::openwrt::clean_inputs_at(&root, uid)),
+                || {
+                    probes.set(probes.get() + 1);
+                    fs::write(&delta, b"+dhcp.cfg01=host\n")
+                },
+            )
+        };
+        assert!(run().is_err());
+        assert_eq!(probes.get(), 1);
+        assert!(run().is_err());
+        assert_eq!(probes.get(), 1);
+        fs::remove_dir_all(root).unwrap();
+    }
+
     #[test]
     fn port_conflict_diagnostics_only_consider_new_ports() {
         let socket = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();

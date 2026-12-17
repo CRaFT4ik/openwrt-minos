@@ -55,6 +55,13 @@ fn verified<T, E>(v: std::result::Result<T, E>) -> Result<T> {
     v.map_err(|_| invalid())
 }
 
+// One immutable document, one RPDB loop. No proof survives into the
+// firewall, handoff, retry or a subsequent generation.
+struct RouteChecks<'a> {
+    doc: &'a Document,
+    dns: Option<crate::dns::openwrt::Capture>,
+}
+
 /// Trusted, continuously held controller lease. Rescue must independently
 /// deny forwarding (both families), alternate access to private listeners
 /// and unsafe resolver paths, including on process death or nft loss.
@@ -74,6 +81,9 @@ trait Safety {
     /// Prove DNS path and health, ports, ACL and session isolation. Require
     /// exact candidate service readiness if launched, no engines otherwise.
     fn services(&self, doc: &Document, launched: bool, mode: DnsRead) -> Result<()>;
+    fn route_services(&self, checks: &mut RouteChecks<'_>, launched: bool) -> Result<()> {
+        self.services(checks.doc, launched, DnsRead::Admission)
+    }
     /// Renew publication evidence through Manifest::attest using this live
     /// subscription and receipt. Persisted retirement bytes cannot substitute.
     fn intent(
@@ -729,6 +739,7 @@ impl Machine {
                 .change(Change::Transfer(Some(request.authority.store())))?;
         }
         trace("routing", request.authority);
+        let mut checks = RouteChecks { doc, dns: None };
         for (command, inverse) in plan.rpdb.iter().zip(&plan.undo) {
             let (t, index, add) =
                 if let Some(index) = lookup(self.log.state().get(Candidate)?, command) {
@@ -747,7 +758,8 @@ impl Machine {
                 Effect::Route { index, add },
                 Some(request.authority.store()),
             ))?;
-            self.ready(s, doc)?;
+            self.ready_checks(s)?;
+            s.route_services(&mut checks, self.running.is_some())?;
             let postflight = Receipt::route_postflight(
                 plan,
                 scope,
@@ -758,6 +770,7 @@ impl Machine {
             verified(request.authority.check())?;
             self.route(postflight, t, index, add)?;
         }
+        drop(checks);
         trace("firewall", request.authority);
         self.log.change(Change::Intent(
             Candidate,
@@ -797,9 +810,12 @@ impl Machine {
         Ok(())
     }
     fn ready(&mut self, s: &impl Safety, doc: &Document) -> Result<()> {
-        fenced(&self.log, s)?;
-        self.check_engines(s)?;
+        self.ready_checks(s)?;
         s.services(doc, self.running.is_some(), DnsRead::Admission)
+    }
+    fn ready_checks(&mut self, s: &impl Safety) -> Result<()> {
+        fenced(&self.log, s)?;
+        self.check_engines(s)
     }
     fn stop_owned(&mut self) {
         if let Some(mut r) = self.running.take() {

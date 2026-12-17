@@ -882,10 +882,26 @@ impl Capture {
 
     /// Revalidate after external verification and again after packet probes.
     pub fn unchanged(&self) -> Check<()> {
+        self.check_live(observe::snapshot)
+    }
+
+    /// One half of the RPDB loop's paired check. Always sample on both
+    /// sides of the actual probe against the same fully attested baseline.
+    pub(crate) fn route_sample(&self) -> Check<()> {
+        if self.inputs.mode != DnsRead::Admission {
+            return Err(Drift);
+        }
+        self.check_live(|| observe::collect(Path::new("/")))
+    }
+
+    fn check_live(
+        &self,
+        read: impl FnOnce() -> Result<observe::Snapshot, observe::ObserveError>,
+    ) -> Check<()> {
         if Inputs::current(self.inputs.mode)? != self.inputs {
             return Err(Drift);
         }
-        let fresh = observe::snapshot().map_err(Failure::Observation)?;
+        let fresh = read().map_err(Failure::Observation)?;
         if Inputs::current(self.inputs.mode)? != self.inputs || fresh != self.snapshot {
             return Err(Drift);
         }
