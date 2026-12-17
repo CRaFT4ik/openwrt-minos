@@ -442,7 +442,7 @@ fn subscription(
     Ok((group.into(), s.id.clone()))
 }
 
-fn acl(s: &mut Section, active: bool, r: &Runtime, p: &mut Preview) -> Parsed<Acl> {
+fn acl(s: &mut Section, active: bool, r: Option<&Runtime>, p: &mut Preview) -> Parsed<Acl> {
     let enabled = s.flag("enabled")? && active;
     let bridge = s.optional("interface")?;
     let sources = s
@@ -464,10 +464,14 @@ fn acl(s: &mut Section, active: bool, r: &Runtime, p: &mut Preview) -> Parsed<Ac
     }
     match tcp.as_str() {
         "1:65535" => {}
-        "53" if enabled && bridge.as_ref().is_some_and(|b| r.bypasses.contains(b)) => {
+        "53" if enabled
+            && bridge
+                .as_ref()
+                .is_some_and(|b| r.is_some_and(|r| r.bypasses.contains(b))) =>
+        {
             p.difference("bridge_override")
         }
-        "53" if !enabled => ports.push(Range { start: 53, end: 53 }),
+        "53" if !enabled || r.is_none() => ports.push(Range { start: 53, end: 53 }),
         _ => return Err(Unsupported),
     }
     match s.get("dns_hosts_mode")?.as_str() {
@@ -492,7 +496,7 @@ fn acl(s: &mut Section, active: bool, r: &Runtime, p: &mut Preview) -> Parsed<Ac
 fn ip(v: &str) -> Parsed<IpAddr> {
     v.parse().map_err(|_| Malformed)
 }
-fn dns(g: &mut Section, r: &Runtime, p: &mut Preview) -> Parsed<Vec<DnsProfile>> {
+fn dns(g: &mut Section, r: Option<&Runtime>, p: &mut Preview) -> Parsed<Vec<DnsProfile>> {
     g.expect("direct_dns_protocol", "tcp")?;
     g.expect("direct_dns_query_strategy", "UseIP")?;
     g.expect("remote_dns_protocol", "doh")?;
@@ -521,10 +525,11 @@ fn dns(g: &mut Section, r: &Runtime, p: &mut Preview) -> Parsed<Vec<DnsProfile>>
     if edns_subnet.is_some() {
         p.difference("edns_privacy")
     }
-    let local = DnsProfile {
-        id: "local".into(),
-        resolver: Resolver::Dnsmasq {
-            local_doh: r.local_doh.clone(),
+    let legacy = DnsProfile {
+        id: "legacy".into(),
+        resolver: Resolver::Doh {
+            endpoint: url.into(),
+            route: Route::Direct,
         },
         intercept_53: g.flag("dns_redirect")?,
         block_853: true,
@@ -533,13 +538,15 @@ fn dns(g: &mut Section, r: &Runtime, p: &mut Preview) -> Parsed<Vec<DnsProfile>>
         hosts,
         fake_dns: false,
     };
-    let legacy = DnsProfile {
-        id: "legacy".into(),
-        resolver: Resolver::Doh {
-            endpoint: url.into(),
-            route: Route::Direct,
+    let Some(r) = r else {
+        return Ok(vec![legacy]);
+    };
+    let local = DnsProfile {
+        id: "local".into(),
+        resolver: Resolver::Dnsmasq {
+            local_doh: r.local_doh.clone(),
         },
-        ..local.clone()
+        ..legacy.clone()
     };
     Ok(vec![local, legacy])
 }
@@ -594,6 +601,16 @@ pub(super) fn convert(
     runtime: &Runtime,
     p: &mut Preview,
 ) -> Parsed<Document> {
+    parse(rows, Some(runtime), p)
+}
+
+/// No generated runtime, bridge grants or local DoH destinations. Discard
+/// the temporary model here, even when every UCI section is recognized.
+#[cfg(target_os = "linux")]
+pub(super) fn inspect(rows: &mut [Section], p: &mut Preview) -> Parsed<()> {
+    parse(rows, None, p)?.validate().map_err(|_| InvalidPolicy)
+}
+fn parse(rows: &mut [Section], runtime: Option<&Runtime>, p: &mut Preview) -> Parsed<Document> {
     let g = global(rows, "global")?;
     g.expect("enabled", "1")?;
     let acl_enable = g.flag("acl_enable")?;
@@ -603,6 +620,7 @@ pub(super) fn convert(
         router_vpn: g.flag("localhost_proxy")?,
         default_profile: g.get("node")?,
         profiles: vec![],
+        default_dns: if runtime.is_some() { "local" } else { "legacy" }.into(),
         dns: dns(g, runtime, p)?,
         listeners: vec![],
         ..Document::default()

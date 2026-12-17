@@ -152,6 +152,7 @@ pub fn call(
         Method::Site => 7,
         Method::Resolver => 8,
         Method::Recovery => 9,
+        Method::Migration => 11,
         Method::Reconnect => 10,
     });
     if !matches!(
@@ -163,6 +164,7 @@ pub fn call(
             | Method::Site
             | Method::Resolver
             | Method::Recovery
+            | Method::Migration
     ) {
         let digest = Sha256::new()
             .chain_update(token(editor)?.as_bytes())
@@ -242,6 +244,7 @@ fn decode_reply(method: Method, bytes: &[u8]) -> Result<Reply, Error> {
         (Method::Site, Reply::Site(report)) => report.valid(),
         (Method::Resolver, Reply::Resolver(report)) => report.valid(),
         (Method::Recovery, Reply::Recovery(state)) => state.valid(),
+        (Method::Migration, Reply::Migration(report)) => report.valid(),
         (Method::Reconnect, Reply::Queued { queued }) => *queued,
         (Method::Review, Reply::Review(review)) => review.valid(),
         (Method::Cancel, Reply::Cancelled {}) => true,
@@ -271,6 +274,7 @@ impl Job {
             [7, body @ ..] => (Method::Site, None, body),
             [8, body @ ..] => (Method::Resolver, None, body),
             [9, body @ ..] => (Method::Recovery, None, body),
+            [11, body @ ..] => (Method::Migration, None, body),
             [4, body @ ..] => (Method::Events, None, body),
             [id @ (1..=3 | 10), rest @ ..] if rest.len() >= 32 => {
                 let method = match id {

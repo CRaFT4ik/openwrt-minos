@@ -41,6 +41,7 @@ pub enum Method {
     Site,
     Resolver,
     Recovery,
+    Migration,
     Reconnect,
     Jobs,
     Catalog,
@@ -254,6 +255,7 @@ pub enum Reply {
     Site(crate::topology::site::Report),
     Resolver(crate::dns::path::Report),
     Recovery(RecoveryStatus),
+    Migration(crate::import::migration::Report),
     Queued {
         queued: bool,
     },
@@ -281,6 +283,7 @@ struct Controller {
     runner: runner::Runner,
     site: crate::topology::site::Cache,
     resolver: crate::dns::path::Cache,
+    migration: crate::import::migration::Cache,
     store: Store,
     runtime: Box<dyn Runtime>,
     edits: HashMap<Scope, Entry>,
@@ -315,6 +318,7 @@ impl Controller {
             runner: runner::Runner::default(),
             site: Default::default(),
             resolver: Default::default(),
+            migration: Default::default(),
         })
     }
     fn prune(&mut self, at: Duration) {
@@ -486,6 +490,10 @@ impl Controller {
         self.store.check_confirmed().map_err(|_| Uncertain)?;
         let d = self.store.load().map_err(|_| Uncertain)?;
         match method {
+            Method::Migration => {
+                let _: Empty = decode(payload)?;
+                Ok(Reply::Migration(self.migration.read(d.revision)))
+            }
             Method::Recovery => {
                 let _: Empty = decode(payload)?;
                 Ok(Reply::Recovery(self.recovery_status(&d)?))

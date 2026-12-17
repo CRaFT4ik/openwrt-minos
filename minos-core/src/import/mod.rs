@@ -1,6 +1,9 @@
 //! Read-only import from a bounded, structured local export.
-//! No commands, filesystem reads, or generated configuration are accepted.
+//! Only the Linux migration observer reads a fixed local UCI package.
+//! Conversion never executes commands or accepts generated configuration.
 mod compare;
+#[cfg(target_os = "linux")]
+pub mod migration;
 mod passwall;
 mod uci;
 use crate::model::*;

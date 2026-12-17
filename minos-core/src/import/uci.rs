@@ -17,14 +17,14 @@ struct Export {
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Row {
+pub(super) struct Row {
     kind: String,
     id: String,
     options: Vec<(String, Value)>,
 }
-#[derive(Deserialize)]
+#[derive(Deserialize, PartialEq, Eq)]
 #[serde(untagged)]
-enum Value {
+pub(super) enum Value {
     Scalar(String),
     List(Vec<String>),
 }
@@ -32,7 +32,7 @@ pub(super) struct Section {
     pub index: usize,
     pub kind: String,
     pub id: String,
-    options: BTreeMap<String, Value>,
+    pub(super) options: BTreeMap<String, Value>,
 }
 impl Snapshot {
     pub fn decode(bytes: &[u8]) -> Parsed<Self> {
@@ -40,13 +40,19 @@ impl Snapshot {
             return Err(Limit);
         }
         let export: Export = serde_json::from_slice(bytes).map_err(|_| Malformed)?;
-        if export.sections.len() > 4096 {
+        Ok(Self {
+            sections: Self::sections(export.sections)?,
+            runtime: export.runtime,
+        })
+    }
+    pub(super) fn sections(rows: Vec<Row>) -> Parsed<Vec<Section>> {
+        if rows.len() > 4096 {
             return Err(Limit);
         }
         let mut sections = Vec::new();
         let mut ids = HashSet::new();
         let mut globals = HashSet::new();
-        for (index, row) in export.sections.into_iter().enumerate() {
+        for (index, row) in rows.into_iter().enumerate() {
             if row.options.len() > 2048 {
                 return Err(Limit);
             }
@@ -87,10 +93,7 @@ impl Snapshot {
                 options,
             });
         }
-        Ok(Self {
-            sections,
-            runtime: export.runtime,
-        })
+        Ok(sections)
     }
 }
 impl Section {

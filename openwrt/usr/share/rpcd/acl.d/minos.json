@@ -1,6 +1,6 @@
 {
 	"minos-read": {
-		"description": "Read Minos overview, events, site, resolver, recovery, jobs and access catalog",
+		"description": "Read Minos overview, events, site, resolver, recovery, migration, jobs and access catalog",
 		"read": {
 			"ubus": {
 				"minos": [
@@ -9,6 +9,7 @@
 					"site",
 					"resolver",
 					"recovery",
+					"migration",
 					"jobs",
 					"catalog"
 				]

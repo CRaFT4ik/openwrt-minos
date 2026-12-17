@@ -1630,3 +1630,24 @@ fn retry_consent_cannot_outlive_authority() {
     );
     assert!(!queued.load(Ordering::Acquire));
 }
+#[test]
+fn migration_cannot_select_source_or_supply_credentials() {
+    let t = Temp::new();
+    let _handle = t.start(Unavailable);
+    assert_eq!(
+        call(
+            &t.0,
+            Method::Migration,
+            None,
+            None,
+            r#"{"source":"/alternate"}"#
+        )
+        .unwrap_err(),
+        Error::Malformed
+    );
+    assert_eq!(
+        call(&t.0, Method::Migration, Some(A), Some(B), "{}").unwrap_err(),
+        Error::Malformed
+    );
+    assert_eq!(t.status().unwrap()["revision"], "0");
+}

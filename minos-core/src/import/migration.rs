@@ -1,0 +1,214 @@
+//! On-demand fixed-source UCI inventory. No runtime, preview or candidate
+//! is returned. Only the aggregate report survives the worker.
+mod source;
+#[cfg(test)]
+mod tests;
+use super::*;
+use crate::service::now;
+use serde::Deserialize;
+use std::{
+    collections::BTreeSet,
+    thread::{Builder, JoinHandle},
+    time::{Duration, Instant},
+};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum State {
+    Checking,
+    Unavailable,
+    Missing,
+    Pending,
+    Invalid,
+    Unsupported,
+    Observed,
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum Reason {
+    None,
+    Source,
+    Stale,
+    Limit,
+    Duplicate,
+    Syntax,
+    Policy,
+    Unknown,
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Report {
+    revision: String,
+    state: State,
+    reason: Reason,
+    sections: usize,
+    nodes: usize,
+    profiles: usize,
+    rules: usize,
+    acls: usize,
+    listeners: usize,
+    subscriptions: usize,
+    mapped: usize,
+    unknown: usize,
+}
+impl Report {
+    fn empty(revision: u64, state: State, reason: Reason) -> Self {
+        Self {
+            revision: revision.to_string(),
+            state,
+            reason,
+            sections: 0,
+            nodes: 0,
+            profiles: 0,
+            rules: 0,
+            acls: 0,
+            listeners: 0,
+            subscriptions: 0,
+            mapped: 0,
+            unknown: 0,
+        }
+    }
+    fn failed(&mut self, err: ImportError) {
+        self.state = State::Invalid;
+        self.reason = match err {
+            Malformed => Reason::Syntax,
+            Limit => Reason::Limit,
+            Unsupported => {
+                self.state = State::Unsupported;
+                Reason::Unknown
+            }
+            Duplicate => Reason::Duplicate,
+            InvalidPolicy => Reason::Policy,
+        }
+    }
+    fn inspect(revision: u64, mut rows: Vec<Section>) -> Self {
+        let mut r = Self::empty(revision, State::Observed, Reason::None);
+        r.sections = rows.len();
+        for row in &rows {
+            match row.kind.as_str() {
+                "nodes" if row.is("protocol", "_shunt") => r.profiles += 1,
+                "nodes" => r.nodes += 1,
+                "shunt_rules" => r.rules += 1,
+                "acl_rule" => r.acls += 1,
+                "socks" => r.listeners += 1,
+                "subscribe_list" => r.subscriptions += 1,
+                _ => (),
+            }
+        }
+        let mut checks = Preview::default();
+        let result = passwall::inspect(&mut rows, &mut checks);
+        r.mapped = checks.mapped.len();
+        r.unknown = checks
+            .unsupported
+            .iter()
+            .filter(|f| f.blocking)
+            .filter_map(|f| f.section)
+            .collect::<BTreeSet<_>>()
+            .len();
+        if let Err(e) = result {
+            r.failed(e)
+        } else if r.unknown != 0 || r.mapped != r.sections {
+            r.failed(Unsupported);
+        }
+        r
+    }
+    pub(crate) fn valid(&self) -> bool {
+        if !self
+            .revision
+            .parse::<u64>()
+            .is_ok_and(|r| r.to_string() == self.revision)
+            || self.sections > 4096
+            || self.mapped > self.sections
+            || self.unknown > self.sections - self.mapped
+        {
+            return false;
+        }
+        let counts = [
+            self.nodes,
+            self.profiles,
+            self.rules,
+            self.acls,
+            self.listeners,
+            self.subscriptions,
+        ];
+        if counts.iter().any(|&v| v > self.sections) || counts.iter().sum::<usize>() > self.sections
+        {
+            return false;
+        }
+        match self.state {
+            State::Checking | State::Pending | State::Missing => {
+                self.sections == 0 && self.reason == Reason::None
+            }
+            State::Unavailable => {
+                self.sections == 0 && matches!(self.reason, Reason::Source | Reason::Stale)
+            }
+            State::Invalid => matches!(
+                self.reason,
+                Reason::Limit | Reason::Duplicate | Reason::Syntax | Reason::Policy
+            ),
+            State::Unsupported => self.reason == Reason::Unknown && self.sections > 0,
+            State::Observed => {
+                self.reason == Reason::None && self.sections > 0 && self.sections == self.mapped
+            }
+        }
+    }
+}
+struct Sample {
+    at: Duration,
+    report: Report,
+}
+impl Sample {
+    fn fresh(&self, revision: u64, t: Duration) -> bool {
+        self.report.revision == revision.to_string()
+            && t.checked_sub(self.at)
+                .is_some_and(|age| age < Duration::from_secs(9))
+    }
+}
+#[derive(Default)]
+pub(crate) struct Cache {
+    worker: Option<JoinHandle<Sample>>,
+    last: Option<Sample>,
+}
+impl Cache {
+    pub(crate) fn read(&mut self, revision: u64) -> Report {
+        let stale = || Report::empty(revision, State::Unavailable, Reason::Stale);
+        let checking = || Report::empty(revision, State::Checking, Reason::None);
+        let Ok(at) = now() else {
+            return stale();
+        };
+        if let Some(worker) = &self.worker {
+            if !worker.is_finished() {
+                return checking();
+            }
+            self.last = self.worker.take().and_then(|w| w.join().ok());
+        }
+        if let Some(last) = &self.last {
+            if last.fresh(revision, at) {
+                return last.report.clone();
+            }
+            self.last = None;
+        }
+        let until = Instant::now() + Duration::from_secs(7);
+        self.worker = Builder::new()
+            .spawn(move || {
+                let mut report = source::read(revision);
+                if !report.valid() || Instant::now() >= until {
+                    report = Report::empty(revision, State::Unavailable, Reason::Stale);
+                }
+                Sample { at, report }
+            })
+            .ok();
+        if self.worker.is_some() {
+            checking()
+        } else {
+            stale()
+        }
+    }
+}
+impl Drop for Cache {
+    fn drop(&mut self) {
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
+    }
+}
