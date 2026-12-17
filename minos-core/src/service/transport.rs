@@ -26,7 +26,10 @@ use Error::*;
 const RENEW: Duration = Duration::from_secs(4);
 const MAX: usize = 1 + 32 + MAX_EDIT;
 fn limit(method: Method) -> usize {
-    if matches!(method, Method::Review | Method::Propose) {
+    if matches!(
+        method,
+        Method::Review | Method::Propose | Method::SetupReview
+    ) {
         MAX_EDIT
     } else {
         1024
@@ -150,6 +153,9 @@ pub fn call(
         Method::Catalog => 5,
         Method::Jobs => 6,
         Method::Setup => 21,
+        Method::SetupReview => 22,
+        Method::SetupPoll => 23,
+        Method::SetupCancel => 24,
         Method::Site => 7,
         Method::Resolver => 8,
         Method::Recovery => 9,
@@ -238,6 +244,42 @@ fn events_transport_bound_and_exact_shape() {
     }
 }
 
+#[test]
+fn commissioning_wire_never_confuses_pending_and_reviewed() {
+    let op = "1".repeat(32);
+    let review = "2".repeat(32);
+    let packet = |operation: &str, id: Option<&str>, wan_change| {
+        serde_json::to_vec(&Ok::<Reply, Error>(Reply::SetupReview {
+            operation: operation.into(),
+            review: id.map(String::from),
+            wan_change,
+        }))
+        .unwrap()
+    };
+    let pending = packet(&op, None, None);
+    let ready = packet(&op, Some(&review), Some(false));
+    assert!(decode_reply(Method::SetupReview, &pending).is_ok());
+    assert!(decode_reply(Method::SetupPoll, &pending).is_ok());
+    assert!(decode_reply(Method::SetupPoll, &ready).is_ok());
+    for method in [
+        Method::SetupReview,
+        Method::SetupCancel,
+        Method::Setup,
+        Method::Review,
+    ] {
+        assert!(decode_reply(method, &ready).is_err());
+    }
+    for bad in [
+        packet(&op, Some(&review), None),
+        packet(&op, None, Some(false)),
+        packet(&op, Some("private"), Some(true)),
+        packet(&op, Some(&op), Some(true)),
+        packet(&"0".repeat(32), None, None),
+    ] {
+        assert!(decode_reply(Method::SetupPoll, &bad).is_err());
+    }
+}
+
 fn decode_reply(method: Method, bytes: &[u8]) -> Result<Reply, Error> {
     let result: Result<Reply, Error> = serde_json::from_slice(bytes).map_err(|_| Unavailable)?;
     // Accept only this protocol's exact encoding, including duplicate-free objects.
@@ -261,6 +303,24 @@ fn decode_reply(method: Method, bytes: &[u8]) -> Result<Reply, Error> {
         (Method::Catalog, Reply::Catalog(page)) => page.valid(),
         (Method::Jobs, Reply::Jobs(page)) => page.valid(),
         (Method::Setup, Reply::Setup { .. }) => true,
+        (
+            Method::SetupReview | Method::SetupPoll,
+            Reply::SetupReview {
+                operation,
+                review,
+                wan_change,
+            },
+        ) => {
+            token(Some(operation)).is_ok()
+                && match (review, wan_change) {
+                    (Some(id), Some(_)) => {
+                        method == Method::SetupPoll && id != operation && token(Some(id)).is_ok()
+                    }
+                    (None, None) => true,
+                    _ => false,
+                }
+        }
+        (Method::SetupCancel, Reply::Cancelled {}) => true,
         (Method::Site, Reply::Site(report)) => report.valid(),
         (Method::Resolver, Reply::Resolver(report)) => report.valid(),
         (Method::Recovery, Reply::Recovery(state)) => state.valid(),
@@ -300,7 +360,7 @@ impl Job {
             [9, body @ ..] => (Method::Recovery, None, body),
             [11, body @ ..] => (Method::Migration, None, body),
             [4, body @ ..] => (Method::Events, None, body),
-            [id @ (1..=3 | 10 | 12..=20), rest @ ..] if rest.len() >= 32 => {
+            [id @ (1..=3 | 10 | 12..=20 | 22..=24), rest @ ..] if rest.len() >= 32 => {
                 let method = match id {
                     1 => Method::Review,
                     2 => Method::Cancel,
@@ -314,6 +374,9 @@ impl Job {
                     18 => Method::TrialPoll,
                     19 => Method::TrialFinish,
                     20 => Method::TrialCancel,
+                    22 => Method::SetupReview,
+                    23 => Method::SetupPoll,
+                    24 => Method::SetupCancel,
                     _ => Method::Submit,
                 };
                 let scope: Scope = rest[..32].try_into().map_err(|_| Denied)?;

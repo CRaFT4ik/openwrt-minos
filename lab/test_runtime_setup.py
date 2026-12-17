@@ -1,9 +1,56 @@
 """Verify the read-only setup RPC on a disposable ARM OpenWrt installation."""
+import json
+import secrets
+import shlex
 import sys
 
 from arm_guest import guest
 from test_runtime_apk import inputs
 from test_runtime_boot import STATIC_STANDBY
+
+
+def review_checks():
+    tab, other, operation = (secrets.token_hex(16) for _ in range(3))
+
+    def call(method, scope=tab, **params):
+        body = json.dumps(dict(operation=operation, **params))
+        env = json.dumps(dict(tab=scope, payload=body, ubus_rpc_session='SESSION'))
+        return "ubus call minos setup_" + method + " " + shlex.quote(env).replace(
+            'SESSION', """'"$session"'""") + " >/tmp/proposal"
+
+    return f"""
+session=$(ubus call session create '{{"timeout":120}}' | jsonfilter -e '@.ubus_rpc_session')
+test "${{#session}}" = 32
+{call("review", url="https://209.0.0.4:9443/health", exclusive=True)}
+test "$(jsonfilter -i /tmp/proposal -e '@.result.operation')" = "{operation}"
+{call("poll", other)}
+test "$(jsonfilter -i /tmp/proposal -e '@.error')" = expired_edit
+owner=$session
+session=$(ubus call session create '{{"timeout":120}}' | jsonfilter -e '@.ubus_rpc_session')
+test "${{#session}}" = 32
+test "$session" != "$owner"
+{call("poll")}
+test "$(jsonfilter -i /tmp/proposal -e '@.error')" = expired_edit
+{call("cancel")}
+test "$(jsonfilter -i /tmp/proposal -e '@.error')" = expired_edit
+session=$owner
+for i in $(seq 1 30); do
+ {call("poll")}
+ test "$(jsonfilter -i /tmp/proposal -e '@.result.operation')" = "{operation}"
+ review=$(jsonfilter -i /tmp/proposal -e '@.result.review' || :)
+ test "${{#review}}" = 32 && break
+ sleep 1
+done
+test "${{#review}}" = 32
+test "$review" != "{operation}"
+test "$(jsonfilter -i /tmp/proposal -e '@.result.wan_change')" = false
+if grep -q '209.0.0.4' /tmp/proposal; then exit 1; fi
+{call("cancel")}
+grep -q 'result' /tmp/proposal
+{call("poll")}
+test "$(jsonfilter -i /tmp/proposal -e '@.error')" = expired_edit
+echo 'SAMPLE setup review isolated to one session and tab, then revoked'
+"""
 
 
 CHECK = r"""set -e
@@ -40,6 +87,7 @@ for i in $(seq 1 20); do
 done
 echo "SAMPLE setup $result"
 test "$result" = eligible
+""" + review_checks() + r"""
 snapshot >/tmp/after
 test "$(sha256sum </tmp/before)" = "$(sha256sum </tmp/after)"
 test "$(uci get minos_rescue.main.enabled)" = 0

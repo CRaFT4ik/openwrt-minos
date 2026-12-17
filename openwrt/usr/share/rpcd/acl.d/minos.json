@@ -17,6 +17,18 @@
 			}
 		}
 	},
+	"minos-owner": {
+		"description": "Prepare, inspect or cancel a first-install review in Minos",
+		"write": {
+			"ubus": {
+				"minos": [
+					"setup_review",
+					"setup_poll",
+					"setup_cancel"
+				]
+			}
+		}
+	},
 	"minos-edit": {
 		"description": "Review or cancel a Minos policy edit or prepare a migration proposal",
 		"write": {

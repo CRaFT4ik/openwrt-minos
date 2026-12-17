@@ -80,12 +80,15 @@ impl Drop for Check {
 }
 
 impl Controller {
+    pub(super) fn setup_available(&self, revision: u64) -> bool {
+        self.runtime.blocker() == ActivationBlocker::NotCommissioned
+            && revision == 0
+            && matches!(self.store.first_revision(), Ok(1))
+    }
+
     pub(super) fn setup_status(&mut self, payload: &[u8], revision: u64) -> Result<Reply, Error> {
         let _: Empty = decode(payload)?;
-        if self.runtime.blocker() != ActivationBlocker::NotCommissioned
-            || revision != 0
-            || !matches!(self.store.first_revision(), Ok(1))
-        {
+        if !self.setup_available(revision) {
             return Err(Error::Conflict);
         }
         Ok(Reply::Setup {

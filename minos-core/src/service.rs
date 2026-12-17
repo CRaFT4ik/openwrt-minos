@@ -5,6 +5,7 @@ mod adoption;
 // The private consent protocol precedes any RPC or mutating integration.
 #[allow(dead_code)]
 mod commission;
+mod commission_review;
 mod events;
 pub(crate) mod reconnect;
 pub(crate) mod trial;
@@ -45,6 +46,9 @@ const CAPACITY: usize = 32;
 pub enum Method {
     Status,
     Setup,
+    SetupReview,
+    SetupPoll,
+    SetupCancel,
     Events,
     Site,
     Resolver,
@@ -293,6 +297,11 @@ pub struct Policy {
 #[derive(Serialize, Deserialize, Debug)]
 #[serde(untagged, deny_unknown_fields)]
 pub enum Reply {
+    SetupReview {
+        operation: String,
+        review: Option<String>,
+        wan_change: Option<bool>,
+    },
     Setup {
         setup: SetupStatus,
     },
@@ -341,6 +350,7 @@ struct Controller {
     // Drop and join the cancellable worker before surrendering either owner.
     runner: runner::Runner,
     setup: setup::Check,
+    commissioning: commission_review::Reviews,
     site: crate::topology::site::Cache,
     resolver: crate::dns::path::Cache,
     migration: crate::import::migration::Cache,
@@ -387,6 +397,7 @@ impl Controller {
             history: events::Journal::new(),
             runner: runner::Runner::default(),
             setup: Default::default(),
+            commissioning: Default::default(),
             site: Default::default(),
             resolver: Default::default(),
             migration: Default::default(),
@@ -396,6 +407,7 @@ impl Controller {
     }
     fn prune(&mut self, at: Duration) {
         self.edits.retain(|_, r| at < r.expires);
+        self.commissioning.prune(at);
         self.proposals.prune(at);
         self.trials.prune(at);
     }
@@ -414,6 +426,7 @@ impl Controller {
             });
         if result.is_err() {
             self.uncertain = true;
+            self.commissioning.clear();
             self.proposals.clear();
             self.history.record(Code::Uncertain);
             self.runtime.quarantine()
@@ -477,6 +490,7 @@ impl Controller {
         }
         if matches!(result, Err(Uncertain)) {
             self.uncertain = true;
+            self.commissioning.clear();
             self.proposals.clear();
             self.runner.pause();
             self.runtime.quarantine();
@@ -493,6 +507,7 @@ impl Controller {
         deadline: Duration,
         recheck: impl Fn(&Self) -> Result<(), Error>,
     ) -> Result<(), Error> {
+        self.commissioning.clear();
         self.proposals.clear();
         let candidate = self.staged(digest)?;
         let start = now().map_err(|_| Uncertain)?;
@@ -586,6 +601,7 @@ impl Controller {
                 let next = match self.store.first_revision() {
                     Ok(generation) => generation,
                     Err(StoreError::Conflict) => {
+                        self.commissioning.clear();
                         self.proposals.clear();
                         return Err(Conflict);
                     }
@@ -605,6 +621,14 @@ impl Controller {
             Method::Resolver => {
                 let _: Empty = decode(payload)?;
                 Ok(Reply::Resolver(self.resolver.read(&d)))
+            }
+            Method::SetupReview | Method::SetupPoll | Method::SetupCancel => {
+                let owner = scope.ok_or(Denied)?;
+                if !self.setup_available(d.revision) {
+                    self.commissioning.clear();
+                    return Err(Conflict);
+                }
+                self.commissioning.request(method, owner, payload, end)
             }
             Method::Setup => self.setup_status(payload, d.revision),
             Method::Site => {

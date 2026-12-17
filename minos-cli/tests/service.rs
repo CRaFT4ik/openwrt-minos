@@ -36,13 +36,13 @@ fn rpcd_methods_are_fixed_and_acl_is_separate() {
     let list = invoke(&["list"], b"", true);
     assert_eq!(
         list,
-        json!({"status":{},"setup":{},"events":{},"site":{},"resolver":{},"recovery":{},"migration":{},"jobs":{"payload":"String"},"catalog":{"payload":"String"},"review":write,"submit":write,"reconnect":write,"cancel":write,"propose":write,"proposal":write,"approve":write,"discard":write,"trial_ready":write,"trial_start":write,"trial_poll":write,"trial_finish":write,"trial_cancel":write})
+        json!({"status":{},"setup":{},"setup_review":write,"setup_poll":write,"setup_cancel":write,"events":{},"site":{},"resolver":{},"recovery":{},"migration":{},"jobs":{"payload":"String"},"catalog":{"payload":"String"},"review":write,"submit":write,"reconnect":write,"cancel":write,"propose":write,"proposal":write,"approve":write,"discard":write,"trial_ready":write,"trial_start":write,"trial_poll":write,"trial_finish":write,"trial_cancel":write})
     );
     let acl: Value = serde_json::from_str(include_str!(
         "../../openwrt/usr/share/rpcd/acl.d/minos.json"
     ))
     .unwrap();
-    assert_eq!(acl.as_object().unwrap().len(), 3);
+    assert_eq!(acl.as_object().unwrap().len(), 4);
     for (group, section, methods) in [
         (
             "minos-read",
@@ -58,6 +58,11 @@ fn rpcd_methods_are_fixed_and_acl_is_separate() {
                 "jobs",
                 "catalog",
             ],
+        ),
+        (
+            "minos-owner",
+            "write",
+            vec!["setup_review", "setup_poll", "setup_cancel"],
         ),
         (
             "minos-edit",
@@ -90,6 +95,7 @@ fn rpcd_methods_are_fixed_and_acl_is_separate() {
         vec!["call", "shell"],
         vec!["call", "review", "private"],
         vec!["call", "prepare"],
+        vec!["call", "setup_confirm"],
     ] {
         invoke(&args, b"", false);
     }
@@ -152,6 +158,9 @@ fn rpcd_rejects_spoofing_and_malformed_boundaries() {
         json!({"error":"malformed"})
     );
     for m in [
+        "setup_review",
+        "setup_poll",
+        "setup_cancel",
         "review",
         "submit",
         "cancel",
