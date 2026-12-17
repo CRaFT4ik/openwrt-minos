@@ -1,7 +1,7 @@
 //! Passive point-in-time TCP ownership of enabled imported listeners only.
 //! SOCKS UDP ASSOCIATE uses ephemeral ports unrelated to the TCP listener.
 //! A command line is evidence of selected arguments, not loaded file bytes.
-use super::{Document, ListenerKind, Sockets};
+use super::{proxy::Generated, Document, ListenerKind, Sockets};
 use crate::dns::observe::{bounded, descriptors, tcp_listeners, Socket};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -39,10 +39,12 @@ impl Plan {
                 if http.is_some() {
                     return Err(Unavailable);
                 }
-                "/tmp/etc/passwall2/acl/acl_default.json".to_string()
+                Generated::primary().path().to_owned()
             } else {
-                let suffix = if http.is_some() { "+http" } else { "" };
-                format!("/tmp/etc/passwall2/{}{suffix}.json", l.id)
+                Generated::side(&l.id, http.is_some())
+                    .ok_or(Unavailable)?
+                    .path()
+                    .to_owned()
             };
             if paths.insert(path, l.port).is_some() {
                 return Err(Unavailable);

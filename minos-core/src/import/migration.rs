@@ -9,6 +9,9 @@ mod owners_tests;
 mod parity;
 #[cfg(test)]
 mod parity_tests;
+mod proxy;
+#[cfg(test)]
+mod proxy_tests;
 mod source;
 #[cfg(test)]
 mod tests;
@@ -75,6 +78,17 @@ enum Bypass {
     Different,
     Matched,
 }
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum ProxyPaths {
+    Unchecked,
+    Disabled,
+    Matched,
+    Different,
+    Missing,
+    Unavailable,
+    Unsupported,
+}
 type Tags = std::collections::BTreeMap<String, String>;
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -84,6 +98,7 @@ pub struct Report {
     reason: Reason,
     routing: Routing,
     sockets: Sockets,
+    proxy_paths: ProxyPaths,
     bypass: Bypass,
     enabled: usize,
     expected_full: usize,
@@ -107,6 +122,7 @@ impl Report {
             reason,
             routing: Routing::Unchecked,
             sockets: Sockets::Unchecked,
+            proxy_paths: ProxyPaths::Unchecked,
             bypass: Bypass::Unchecked,
             enabled: 0,
             expected_full: 0,
@@ -150,12 +166,49 @@ impl Report {
     ) -> Self {
         Self::survey(revision, rows, compare, || None)
     }
+    #[cfg(test)]
     fn survey(
         revision: u64,
-        mut rows: Vec<Section>,
+        rows: Vec<Section>,
         compare: impl FnOnce(&Document, &Tags, Option<&Fragment>) -> (Routing, Sockets),
         table: impl FnOnce() -> Option<Vec<u8>>,
     ) -> Self {
+        Self::inspect_paths(
+            revision,
+            rows,
+            |doc, tags, fragment, _| {
+                let (r, s) = compare(doc, tags, fragment);
+                (
+                    r,
+                    s,
+                    if s == Sockets::Disabled {
+                        ProxyPaths::Disabled
+                    } else {
+                        ProxyPaths::Unavailable
+                    },
+                )
+            },
+            table,
+        )
+    }
+    fn inspect_paths(
+        revision: u64,
+        mut rows: Vec<Section>,
+        compare: impl FnOnce(
+            &Document,
+            &Tags,
+            Option<&Fragment>,
+            &Tags,
+        ) -> (Routing, Sockets, ProxyPaths),
+        table: impl FnOnce() -> Option<Vec<u8>>,
+    ) -> Self {
+        // The importer reduces an empty shunt alias to Direct. Preserve the
+        // actual section relationship privately for the generated file check.
+        let aliases = rows
+            .iter()
+            .filter(|s| s.kind == "socks")
+            .filter_map(|s| Some((s.id.clone(), s.peek("node").ok()?.to_owned())))
+            .collect();
         let tags = rows
             .iter()
             .filter(|s| s.kind == "shunt_rules")
@@ -188,7 +241,8 @@ impl Report {
             Err(e) => r.failed(e),
             Ok(_) if r.unknown != 0 || r.mapped != r.sections => r.failed(Unsupported),
             Ok((doc, fragment)) => {
-                (r.routing, r.sockets) = compare(&doc, &tags, fragment.as_ref());
+                (r.routing, r.sockets, r.proxy_paths) =
+                    compare(&doc, &tags, fragment.as_ref(), &aliases);
                 bypass::assess(&doc, &mut r, table);
             }
         }
@@ -201,6 +255,9 @@ impl Report {
             .is_ok_and(|r| r.to_string() == self.revision)
             || (self.state == State::Observed) == (self.routing == Routing::Unchecked)
             || (self.state == State::Observed) == (self.sockets == Sockets::Unchecked)
+            || (self.state == State::Observed) == (self.proxy_paths == ProxyPaths::Unchecked)
+            || (self.sockets == Sockets::Disabled) != (self.proxy_paths == ProxyPaths::Disabled)
+            || self.proxy_paths == ProxyPaths::Matched && self.routing != Routing::Matched
             || self.sections > 4096
             || !self.valid_bypass()
             || self.mapped > self.sections

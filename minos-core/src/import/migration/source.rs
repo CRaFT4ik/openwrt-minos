@@ -215,11 +215,11 @@ pub(super) fn sections(raw: Vec<Raw>, bytes: &[u8]) -> Parsed<Vec<Section>> {
 // Root-owned ordinary config and path only. Never follow a symlink,
 // block opening a pipe, or pass source data to a command argument.
 #[derive(PartialEq, Eq)]
-struct File {
-    bytes: Vec<u8>,
-    stamp: (u64, u64, i64, i64),
+pub(super) struct File {
+    pub(super) bytes: Vec<u8>,
+    pub(super) stamp: (u64, u64, i64, i64),
 }
-enum Fault {
+pub(super) enum Fault {
     Source,
     Stale,
     Missing,
@@ -272,9 +272,12 @@ fn regular(path: &str, limit: usize) -> Result<File, Fault> {
         stamp: (meta.dev(), meta.ino(), meta.ctime(), meta.ctime_nsec()),
     })
 }
-fn generated() -> Result<File, Fault> {
+fn generated(key: &proxy::Generated) -> Result<File, Fault> {
     let mut path = std::path::PathBuf::from("/");
-    for component in ["tmp", "etc", "passwall2", "acl"] {
+    for component in ["tmp", "etc", "passwall2"]
+        .into_iter()
+        .chain(key.is_primary().then_some("acl"))
+    {
         path.push(component);
         let m = fs::symlink_metadata(&path).map_err(|e| {
             if e.kind() == ErrorKind::NotFound {
@@ -290,20 +293,55 @@ fn generated() -> Result<File, Fault> {
             return Err(Fault::Source);
         }
     }
-    regular("/tmp/etc/passwall2/acl/acl_default.json", 2 << 20)
+    regular(
+        key.path(),
+        if key.is_primary() { 2 << 20 } else { 128 << 10 },
+    )
 }
-fn routing(doc: &Document, tags: &Tags, fragment: Option<&Fragment>) -> Routing {
-    let before = match generated() {
+pub(super) fn profiles(
+    doc: &Document,
+    tags: &Tags,
+    fragment: Option<&Fragment>,
+    aliases: &Tags,
+    mut read: impl FnMut(&proxy::Generated) -> Result<File, Fault>,
+) -> (Routing, ProxyPaths) {
+    use ProxyPaths as P;
+    let disabled = !doc.listeners.iter().any(|l| l.enabled);
+    let primary = proxy::Generated::primary();
+    let first = match read(&primary) {
         Ok(file) => file,
-        Err(Fault::Missing) => return Routing::Missing,
-        Err(Fault::Invalid(_)) => return Routing::Unsupported,
-        Err(_) => return Routing::Unavailable,
+        Err(err) => {
+            let (route, paths) = match err {
+                Fault::Missing => (Routing::Missing, P::Missing),
+                Fault::Invalid(_) => (Routing::Unsupported, P::Unsupported),
+                _ => (Routing::Unavailable, P::Unavailable),
+            };
+            return (route, if disabled { P::Disabled } else { paths });
+        }
     };
-    let result = parity::compare(doc, tags, fragment, &before.bytes);
-    if generated().is_ok_and(|after| after == before) {
-        result
+    let routing = parity::compare(doc, tags, fragment, &first.bytes);
+    let paths = if disabled {
+        P::Disabled
     } else {
-        Routing::Unavailable
+        match routing {
+            Routing::Matched => proxy::check(doc, aliases, &first.bytes, &mut read),
+            Routing::Different => P::Different,
+            _ => P::Unsupported,
+        }
+    };
+    // Bracket all secondary reads with the same primary snapshot used
+    // for the independent ordered route comparison.
+    if read(&primary).is_ok_and(|after| after == first) {
+        (routing, paths)
+    } else {
+        (
+            Routing::Unavailable,
+            if disabled {
+                P::Disabled
+            } else {
+                P::Unavailable
+            },
+        )
     }
 }
 fn capture(rev: u64) -> Result<Report, Fault> {
@@ -320,10 +358,13 @@ fn capture(rev: u64) -> Result<Report, Fault> {
         return Err(Fault::Pending);
     }
     let rows = sections(raw, &bytes).map_err(Fault::Invalid)?;
-    let report = Report::survey(
+    let report = Report::inspect_paths(
         rev,
         rows,
-        |doc, tags, fragment| (routing(doc, tags, fragment), owners::read(doc)),
+        |doc, tags, fragment, aliases| {
+            let (r, p) = profiles(doc, tags, fragment, aliases, generated);
+            (r, owners::read(doc), p)
+        },
         bypass::read,
     );
     if report.state == State::Observed && file()? != before {
