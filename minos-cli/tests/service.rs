@@ -36,7 +36,7 @@ fn rpcd_methods_are_fixed_and_acl_is_separate() {
     let list = invoke(&["list"], b"", true);
     assert_eq!(
         list,
-        json!({"status":{},"events":{},"site":{},"resolver":{},"recovery":{},"migration":{},"jobs":{"payload":"String"},"catalog":{"payload":"String"},"review":write,"submit":write,"reconnect":write,"cancel":write,"propose":write,"proposal":write,"approve":write,"discard":write,"trial_ready":write,"trial_start":write,"trial_poll":write,"trial_finish":write,"trial_cancel":write})
+        json!({"status":{},"setup":{},"events":{},"site":{},"resolver":{},"recovery":{},"migration":{},"jobs":{"payload":"String"},"catalog":{"payload":"String"},"review":write,"submit":write,"reconnect":write,"cancel":write,"propose":write,"proposal":write,"approve":write,"discard":write,"trial_ready":write,"trial_start":write,"trial_poll":write,"trial_finish":write,"trial_cancel":write})
     );
     let acl: Value = serde_json::from_str(include_str!(
         "../../openwrt/usr/share/rpcd/acl.d/minos.json"
@@ -49,6 +49,7 @@ fn rpcd_methods_are_fixed_and_acl_is_separate() {
             "read",
             vec![
                 "status",
+                "setup",
                 "events",
                 "site",
                 "resolver",
@@ -101,6 +102,9 @@ fn rpcd_rejects_spoofing_and_malformed_boundaries() {
         ("events", r#"{"payload":"{}"}"#),
         ("events", r#"{"tab":"private"}"#),
         ("events", r#"{"code":"private"}"#),
+        ("setup", r#"{"payload":"{}"}"#),
+        ("setup", r#"{"approve":true}"#),
+        ("setup", r#"{"tab":"private"}"#),
         ("site", r#"{"payload":"{}"}"#),
         ("site", r#"{"command":"private"}"#),
         ("site", r#"{"tab":"private"}"#),

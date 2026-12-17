@@ -10,6 +10,8 @@ pub(crate) mod runner;
 pub(crate) use activation::Authority;
 pub use activation::{ActivationBudget, Completion, Outcome, Preparation, Prepared};
 pub use events::{Code, Event};
+mod setup;
+pub use setup::SetupStatus;
 mod transport;
 use crate::{
     draft::{decode, Draft, DraftError, Review},
@@ -39,6 +41,7 @@ const CAPACITY: usize = 32;
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Method {
     Status,
+    Setup,
     Events,
     Site,
     Resolver,
@@ -287,6 +290,9 @@ pub struct Policy {
 #[derive(Serialize, Deserialize, Debug)]
 #[serde(untagged, deny_unknown_fields)]
 pub enum Reply {
+    Setup {
+        setup: SetupStatus,
+    },
     Status {
         revision: String,
         policy: Policy,
@@ -331,6 +337,7 @@ struct Entry {
 struct Controller {
     // Drop and join the cancellable worker before surrendering either owner.
     runner: runner::Runner,
+    setup: setup::Check,
     site: crate::topology::site::Cache,
     resolver: crate::dns::path::Cache,
     migration: crate::import::migration::Cache,
@@ -376,6 +383,7 @@ impl Controller {
             uncertain: false,
             history: events::Journal::new(),
             runner: runner::Runner::default(),
+            setup: Default::default(),
             site: Default::default(),
             resolver: Default::default(),
             migration: Default::default(),
@@ -595,6 +603,7 @@ impl Controller {
                 let _: Empty = decode(payload)?;
                 Ok(Reply::Resolver(self.resolver.read(&d)))
             }
+            Method::Setup => self.setup_status(payload, d.revision),
             Method::Site => {
                 let _: Empty = decode(payload)?;
                 Ok(Reply::Site(self.site.read(&d)))

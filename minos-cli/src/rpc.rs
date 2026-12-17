@@ -13,7 +13,7 @@ const MAX_INPUT: usize = 8192;
 
 fn methods() -> Value {
     let edit = json!({"tab":"String","payload":"String"});
-    json!({"status":{},"events":{},"site":{},"resolver":{},"recovery":{},"migration":{},"jobs":{"payload":"String"},"catalog":{"payload":"String"},"review":edit,"cancel":edit,"submit":edit,"reconnect":edit,"propose":edit,"proposal":edit,"approve":edit,"discard":edit,"trial_ready":edit,"trial_start":edit,"trial_poll":edit,"trial_finish":edit,"trial_cancel":edit})
+    json!({"status":{},"setup":{},"events":{},"site":{},"resolver":{},"recovery":{},"migration":{},"jobs":{"payload":"String"},"catalog":{"payload":"String"},"review":edit,"cancel":edit,"submit":edit,"reconnect":edit,"propose":edit,"proposal":edit,"approve":edit,"discard":edit,"trial_ready":edit,"trial_start":edit,"trial_poll":edit,"trial_finish":edit,"trial_cancel":edit})
 }
 
 // rpcd supplies the session as reserved metadata. It is never in the
@@ -40,6 +40,7 @@ fn forward(dir: &Path, method: Method, input: &[u8]) -> Result<Reply, Error> {
         method,
         Method::Status
             | Method::Events
+            | Method::Setup
             | Method::Site
             | Method::Resolver
             | Method::Recovery
@@ -112,6 +113,7 @@ pub fn rpcd() -> ExitCode {
                 Some("status") => Method::Status,
                 Some("events") => Method::Events,
                 Some("jobs") => Method::Jobs,
+                Some("setup") => Method::Setup,
                 Some("site") => Method::Site,
                 Some("resolver") => Method::Resolver,
                 Some("recovery") => Method::Recovery,

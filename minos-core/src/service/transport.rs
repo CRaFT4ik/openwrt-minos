@@ -149,6 +149,7 @@ pub fn call(
         Method::Events => 4,
         Method::Catalog => 5,
         Method::Jobs => 6,
+        Method::Setup => 21,
         Method::Site => 7,
         Method::Resolver => 8,
         Method::Recovery => 9,
@@ -170,6 +171,7 @@ pub fn call(
             | Method::Events
             | Method::Catalog
             | Method::Jobs
+            | Method::Setup
             | Method::Site
             | Method::Resolver
             | Method::Recovery
@@ -258,6 +260,7 @@ fn decode_reply(method: Method, bytes: &[u8]) -> Result<Reply, Error> {
             .is_ok_and(|v| v.to_string() == *revision),
         (Method::Catalog, Reply::Catalog(page)) => page.valid(),
         (Method::Jobs, Reply::Jobs(page)) => page.valid(),
+        (Method::Setup, Reply::Setup { .. }) => true,
         (Method::Site, Reply::Site(report)) => report.valid(),
         (Method::Resolver, Reply::Resolver(report)) => report.valid(),
         (Method::Recovery, Reply::Recovery(state)) => state.valid(),
@@ -291,6 +294,7 @@ impl Job {
             [0, body @ ..] => (Method::Status, None, body),
             [5, body @ ..] => (Method::Catalog, None, body),
             [6, body @ ..] => (Method::Jobs, None, body),
+            [21, body @ ..] => (Method::Setup, None, body),
             [7, body @ ..] => (Method::Site, None, body),
             [8, body @ ..] => (Method::Resolver, None, body),
             [9, body @ ..] => (Method::Recovery, None, body),

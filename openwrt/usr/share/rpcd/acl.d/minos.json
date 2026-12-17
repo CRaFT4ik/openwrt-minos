@@ -1,10 +1,11 @@
 {
 	"minos-read": {
-		"description": "Read Minos overview, events, site, resolver, recovery, migration, jobs and access catalog",
+		"description": "Read Minos overview, setup eligibility, events, site, resolver, recovery, migration, jobs and access catalog",
 		"read": {
 			"ubus": {
 				"minos": [
 					"status",
+					"setup",
 					"events",
 					"site",
 					"resolver",

@@ -26,6 +26,63 @@ const review = rpc.declare({ object: 'minos', method: 'review', params: ['tab', 
 const submit = rpc.declare({ object: 'minos', method: 'submit', params: ['tab', 'payload'], reject: true });
 const cancel = rpc.declare({ object: 'minos', method: 'cancel', params: ['tab', 'payload'], reject: true });
 
+const setup = rpc.declare({ object: 'minos', method: 'setup', reject: true });
+
+function setupPanel() {
+	const messages = new Map(Object.entries({
+		eligible: 'Предварительная проверка пройдена. Защита ещё не включена.',
+		wan_change: 'Перед включением защиты потребуется изменить автозапуск WAN.',
+		installation: 'Проверьте установку компонентов Minos.',
+		prior_state: 'Найдены данные предыдущего запуска Minos.',
+		files: 'Проверьте файлы настроек и права доступа к ним.',
+		pending: 'Сначала примените или отмените отложенные изменения в LuCI.',
+		profile: 'Текущая конфигурация пока не поддерживается.',
+		topology: 'Схема сети пока не поддерживается.',
+		offload: 'Проверьте настройки ускорения трафика в межсетевом экране.',
+		engine: 'Не удалось подтвердить версию Xray.'
+	}));
+	let generation = 0, timer;
+	const output = E('p', { role: 'status' });
+	const button = E('button', { type: 'button', class: 'btn cbi-button', click: check }, 'Проверить систему');
+	const node = E('section', { id: 'minos-setup' }, [
+		E('h3', {}, 'Первый запуск Minos'),
+		E('p', {}, 'Проверка сети и компонентов не меняет настройки и не включает защиту.'),
+		button, output
+	]);
+	function reset() {
+		generation++;
+		window.clearTimeout(timer);
+		button.disabled = false;
+		output.textContent = '';
+	}
+	function check() {
+		if (node.hidden || button.disabled || document.hidden) return;
+		reset();
+		button.disabled = true;
+		output.textContent = 'Проверяем систему…';
+		const ticket = generation, until = Date.now() + 15000;
+		async function read() {
+			let reply;
+			try { reply = await request(setup); }
+			catch (_) { reply = null; }
+			if (ticket !== generation || document.hidden) return;
+			const code = reply && Object.keys(reply).length === 1 && Date.now() < until && reply.setup;
+			if (code === 'checking') {
+				timer = window.setTimeout(read, 500);
+				return;
+			}
+			button.disabled = false;
+			output.textContent = messages.get(code) || 'Не удалось проверить систему. Повторите проверку.';
+			timer = window.setTimeout(reset, 5000);
+		}
+		read();
+	}
+	return { node, update(data) {
+		node.hidden = data?.blocker !== 'not_commissioned' || data.revision !== '0';
+		if (node.hidden) reset();
+	} };
+}
+
 async function verifyPermissions() {
 	let rights;
 	try {
@@ -605,6 +662,7 @@ return view.extend({
 		const log = journal();
 		const schedules = scheduledFeeds();
 		const outage = recoveryPanel();
+		const first = setupPanel();
 		const network = sitePanel(), dns = resolverPanel(), inventory = migrationPanel();
 		const api = {
 			edit: !!tab,
@@ -678,6 +736,7 @@ return view.extend({
 			try {
 				rows.suspend();
 				project.update(null);
+				first.update(null);
 				outage.update(null);
 				schedules.update(null); network.update(null); dns.update(null); inventory.update(null);
 				if (scope === rowTab)
@@ -695,14 +754,16 @@ return view.extend({
 			const remaining = Math.min(5000, expires - Date.now());
 			if (data && remaining > 0) {
 				panel.update(data);
+				first.update(data);
 				outage.update(data,expires);
 				rows.update(data,expires);
 				project.update(data,expires);
 				schedules.update(data); network.update(data); dns.update(data); inventory.update(data);
-				expiry = window.setTimeout(() => {panel.update(null); outage.update(null); rows.update(null,0); schedules.update(null); network.update(null); dns.update(null); inventory.update(null); project.update(null);}, remaining);
+				expiry = window.setTimeout(() => display({data:null}), remaining);
 			}
 			else {
 				panel.update(null, error);
+				first.update(null);
 				outage.update(null);
 				rows.update(null,0);
 				project.update(null);
@@ -725,7 +786,7 @@ return view.extend({
 			else
 				refresh();
 		});
-		const dashboard=E('div',{id:'minos-dashboard'},[panel.node,outage.node,network.node,dns.node,inventory.node,project.node,rows.node,schedules.node,log.node]);
+		const dashboard=E('div',{id:'minos-dashboard'},[panel.node,first.node,outage.node,network.node,dns.node,inventory.node,project.node,rows.node,schedules.node,log.node]);
 		display(initial);
 		poll.add(()=>switching?undefined:log.refresh(), 3);
 		poll.add(refresh, 3);

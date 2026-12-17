@@ -65,6 +65,7 @@ async function open(t, { width = 1100, missing = '', mode = '', secure = false }
 		window.rpcCall = async (options,args) => {
 			const { object,method,params } = options;
 			calls.push({object,method,params,args});
+			if (method === 'setup') return window.setupReply();
 			if (method === 'events') return window.eventReply();
 			if (method === 'jobs') return window.jobsReply(JSON.parse(args[0]));
 			if (method === 'site') return window.siteReply();
@@ -1781,4 +1782,37 @@ test('activation blocker suppresses contradictory runtime and expires on fresh o
 	await box(p,'VPN для роутера').click();
 	await button(p,'Проверить изменения').click();
 	assert.ok(await button(p,'Подтвердить').isEnabled());
+});
+
+test('first setup checks the system only on request, never starts protection or shows stale evidence', async t => {
+	const p = await open(t, { width: 320 });
+	await p.evaluate(() => {
+		snapshot.revision = '0';
+		snapshot.runtime = null;
+		snapshot.blocker = 'not_commissioned';
+		window.setupReply = () => ({result: {setup: 'topology'}});
+	});
+	await poll(p);
+	const panel = p.locator('#minos-setup');
+	const check = panel.getByRole('button', { name: 'Проверить систему' });
+	assert.ok(await check.isVisible());
+	assert.equal(await p.evaluate(() => calls.filter(c => c.method === 'setup').length), 0);
+	await check.click();
+	await panel.getByText(/Схема сети пока не поддерживается/).waitFor();
+	await p.evaluate(() => { window.setupReply = () => ({result: {setup: 'wan_change'}}); });
+	await check.click();
+	await panel.getByText(/автозапуск WAN/).waitFor();
+	assert.doesNotMatch(await panel.innerText(), /Защита действует/);
+	assert.ok(await p.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
+	await p.evaluate(() => { window.setupReply = () => ({result: {setup: 'eligible', secret: 'private'}}); });
+	await check.click();
+	await panel.getByText(/Не удалось проверить/).waitFor();
+	assert.doesNotMatch(await panel.innerText(), /private|автозапуск WAN/);
+	await p.evaluate(() => { window.setupReply = () => new Promise(resolve => window.finishSetup = resolve); });
+	await check.click();
+	await p.evaluate(() => { snapshot.blocker = 'engine'; });
+	await poll(p);
+	await p.evaluate(() => finishSetup({result: {setup: 'eligible'}}));
+	assert.ok(await panel.isHidden());
+	assert.equal(await p.evaluate(() => calls.filter(c => c.method === 'submit').length), 0);
 });
