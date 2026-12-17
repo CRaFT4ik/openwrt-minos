@@ -1,0 +1,189 @@
+"""Synthetic, namespace-only WAN peer for a disposable ARM OpenWrt guest."""
+from contextlib import contextmanager, ExitStack
+import fcntl
+import json
+import os
+from pathlib import Path
+import socket
+import socketserver
+import ssl
+import subprocess as sp
+import tempfile
+from threading import Thread
+import time
+import uuid
+
+
+WAN = "198.51.100.2"
+HEALTH = "209.0.0.4"
+ECHO = "209.0.0.5"
+ORIGIN = "127.0.0.2"
+LOCAL = "127.0.0.1"
+NAME = "front.invalid"
+QUIET = dict(stdout=sp.DEVNULL, stderr=sp.DEVNULL,
+             env={"PATH": os.defpath, "LC_ALL": "C"})
+
+
+def _require(ok):
+    if not ok:
+        raise RuntimeError("expected isolated WAN namespace")
+
+
+def _require_private_namespace():
+    mapped = Path("/proc/self/uid_map").read_text().split()
+    _require(os.geteuid() == 0 and len(mapped) == 3 and mapped[0] == "0"
+             and int(mapped[1]) > 0 and mapped[2] == "1")
+    # NS_GET_USERNS. Reject a netns inherited from the real user.
+    with open("/proc/self/ns/net", "rb") as network:
+        user = fcntl.ioctl(network, 0xb701)
+        try:
+            _require(os.path.samestat(os.fstat(user), os.stat("/proc/self/ns/user")))
+        finally:
+            os.close(user)
+
+
+def _ip(*args):
+    return sp.check_output(["ip", *args], env={"PATH": os.defpath}, timeout=5)
+
+
+def _wan():
+    _require_private_namespace()
+    _require({name for _, name in socket.if_nameindex()} == {"lo", "tap0"})
+    tap, = json.loads(_ip("-j", "-d", "link", "show", "dev", "tap0"))
+    info = tap.get("linkinfo", {})
+    _require(info.get("info_kind") == "tun" and info["info_data"]["type"] == "tap"
+             and "UP" in tap["flags"] and "master" not in tap)
+    addrs = json.loads(_ip("-j", "addr", "show"))
+    _require({(dev["ifname"], a["local"], a["prefixlen"])
+              for dev in addrs for a in dev["addr_info"] if a["family"] == "inet"}
+             == {("lo", LOCAL, 8), ("tap0", WAN, 24)})
+    for dev in addrs:
+        for a in dev["addr_info"]:
+            if a["family"] == "inet6":
+                _require(a["local"] in ("::1", "2001:db8:4::2") or a["scope"] == "link")
+    for mode in ("-4", "-6"):
+        for route in json.loads(_ip("-j", mode, "route", "show", "table", "all")):
+            _require(route["dst"] != "default" and "gateway" not in route
+                     and route.get("dev") in ("lo", "tap0")
+                     and route.get("protocol") == "kernel")
+
+
+def _binary():
+    return str(Path(os.environ["MINOS_TOOLS"]).resolve() / "xray-dist/xray")
+
+
+def _start(stack, cmd, host, port, profile=None):
+    child = stack.enter_context(sp.Popen(cmd, stdin=sp.PIPE, **QUIET))
+    stack.callback(child.kill)
+    if profile is not None:
+        child.stdin.write(json.dumps(profile).encode())
+    child.stdin.close()
+    key = f"{socket.inet_aton(host)[::-1].hex().upper()}:{port:04X}"
+    deadline = time.monotonic() + 5
+    while child.poll() is None and time.monotonic() < deadline:
+        listeners = {line.split()[9] for line in Path("/proc/net/tcp").read_text().splitlines()[1:]
+                     if line.split()[1] == key and line.split()[3] == "0A"}
+        if listeners:
+            for fd in Path(f"/proc/{child.pid}/fd").iterdir():
+                try:
+                    if os.readlink(fd) in {f"socket:[{ino}]" for ino in listeners}:
+                        return child
+                except FileNotFoundError:
+                    pass
+        time.sleep(.025)
+    raise RuntimeError("synthetic peer failed to bind")
+
+
+def _xray(stack, profile, host, port):
+    return _start(stack, [_binary(), "run", "-format", "json", "-config", "stdin:"],
+                  host, port, profile)
+
+
+class _Origin(socketserver.TCPServer):
+    allow_reuse_address = True
+
+    def verify_request(self, request, client_address):
+        return client_address[0] == ORIGIN
+
+    def handle_error(self, request, client_address):
+        # A dropped test connection must never dump a request or client identity.
+        pass
+
+
+class _Echo(socketserver.BaseRequestHandler):
+    def handle(self):
+        self.request.settimeout(4)
+        while data := self.request.recv(16384):
+            self.request.sendall(data)
+
+
+class _Health(socketserver.BaseRequestHandler):
+    def handle(self):
+        self.request.settimeout(4)
+        with self.server.tls.wrap_socket(self.request, server_side=True) as conn:
+            data = bytearray()
+            while b"\r\n\r\n" not in data:
+                part = conn.recv(4096)
+                if not part or len(data) + len(part) > 16384:
+                    return
+                data.extend(part)
+            if data.startswith(b"GET /health HTTP/1.1\r\n"):
+                conn.sendall(b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n")
+
+
+def _serve(stack, ip, port, handler, tls=None):
+    origin = stack.enter_context(_Origin((ip, port), handler))
+    origin.tls = tls
+    worker = Thread(target=origin.serve_forever, args=(.1,))
+    worker.start()
+    stack.callback(worker.join)
+    stack.callback(origin.shutdown)
+
+
+
+@contextmanager
+def server(directory: Path):
+    """Requires unshare -Urn, lo up and a single private TAP. Leaves ca.pem and client.json."""
+    _wan()
+    with ExitStack() as stack:
+        for host in (HEALTH, ECHO):
+            _ip("addr", "add", host + "/32", "dev", "lo")
+            stack.callback(_ip, "addr", "del", host + "/32", "dev", "lo")
+        tmp = Path(stack.enter_context(tempfile.TemporaryDirectory()))
+        key, cert = str(tmp / "key"), str(tmp / "cert")
+        sp.run(["openssl", "req", "-x509", "-newkey", "ec", "-pkeyopt",
+                "ec_paramgen_curve:prime256v1", "-nodes", "-days", "2",
+                "-subj", "/CN=" + NAME, "-addext", f"subjectAltName=IP:{HEALTH},DNS:{NAME}",
+                "-keyout", key, "-out", cert], check=True, timeout=5, **QUIET)
+        _start(stack, ["openssl", "s_server", "-accept", LOCAL + ":23442",
+                       "-cert", cert, "-key", key, "-alpn", "h2,http/1.1",
+                       "-tls1_3", "-groups", "X25519", "-www", "-quiet"], LOCAL, 23442)
+        tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        tls.load_cert_chain(cert, key)
+        _serve(stack, HEALTH, 9443, _Health, tls)
+        _serve(stack, ECHO, 18088, _Echo)
+        keys = sp.check_output([_binary(), "x25519"], env=QUIET["env"],
+                               stderr=sp.DEVNULL, timeout=5)
+        private, public = [line.split()[-1].decode() for line in keys.splitlines()[:2]]
+        client = dict(host=WAN, port=443, uuid=str(uuid.uuid4()), public_key=public,
+                      short_id="abcd", server_name=NAME, fingerprint="chrome",
+                      flow="xtls-rprx-vision", health=f"https://{HEALTH}:9443/health",
+                      echo_host=ECHO, echo_port=18088)
+        inbound = dict(listen=WAN, port=443, protocol="vless", settings=dict(
+            clients=[dict(id=client["uuid"], flow=client["flow"])], decryption="none"),
+            streamSettings=dict(network="raw", security="reality",
+                                realitySettings=dict(target=LOCAL + ":23442", serverNames=[NAME],
+                                                     privateKey=private, shortIds=[client["short_id"]])))
+        profile = dict(
+            log=dict(loglevel="none"), inbounds=[inbound],
+            outbounds=[dict(protocol="blackhole", tag="deny"),
+                       dict(protocol="freedom", tag="fixture", sendThrough=ORIGIN)],
+            routing=dict(rules=[dict(network="tcp", ip=[ip + "/32"], port=str(port),
+                                     outboundTag="fixture")
+                                for ip, port in [(HEALTH, 9443), (ECHO, 18088)]]))
+        _xray(stack, profile, WAN, 443)
+        with (directory / "ca.pem").open("xb") as out:
+            out.write(Path(cert).read_bytes())
+        with (directory / "client.json").open("x") as out:
+            json.dump(client, out)
+        yield client
