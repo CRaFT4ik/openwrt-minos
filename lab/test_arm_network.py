@@ -33,15 +33,18 @@ class Network(unittest.TestCase):
         header = bytes.fromhex("000001000001000000000001")
         tail = bytes.fromhex("0001000100002904d0000000000000")
         ordinary = header + b"\x05minos\x04test\x07invalid\0" + tail
-        probe = header + b"\x02ab\x05MINOS\x04test\0" + tail
+        probe = header + b"\x02ab\x05MINOS\x07example\0" + tail
         self.assertEqual(dns.answer(ordinary, "udp53"), negative_answer(ordinary))
         self.assertEqual(dns.answer(ordinary, "direct", 1), negative_answer(ordinary))
         self.assertEqual(dns.answer(probe, "tcp53"), negative_answer(probe))
         before = dns.snapshot()
-        self.assertEqual(dns.answer(probe, "direct", 2)[-4:], bytes([192, 0, 2, 13]))
+        self.assertEqual(dns.answer(probe, "direct", 2)[-4:], bytes([209, 0, 0, 13]))
         self.assertEqual(before, dict(direct=[0, 0, 0], tunnel=[0, 0, 0], wrong=0,
                                       udp53=1, tcp53=1, leaks=1, local=0))
         self.assertEqual(dns.snapshot()["direct"], [0, 0, 1])
+        local = header + b"\x07private\x05minos\x04test\0" + tail
+        dns.answer(local, "direct", 1)
+        self.assertEqual(dns.snapshot()["local"], 1)
 
     @unittest.skipUnless(os.environ.get("MINOS_TOOLS"), "requires isolated Xray fixture")
     def test_wan_dns_witness_separate_from_bypass_counters(self):

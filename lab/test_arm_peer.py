@@ -109,8 +109,8 @@ def check_dns(directory, dns):
 
     for i in range(3):
         answer = request(i, "198.51.100.1", post=i != 1)
-        assert answer.returncode == 0 and answer.stdout == expected + bytes([192, 0, 2, 11+i]), answer.stderr
-    assert request(1, None).stdout == expected + bytes([192, 0, 2, 12])
+        assert answer.returncode == 0 and answer.stdout == expected + bytes([209, 0, 0, 11+i]), answer.stderr
+    assert request(1, None).stdout == expected + bytes([209, 0, 0, 12])
     assert request(2, "127.0.0.1").returncode
     assert request(2, "198.51.100.1", path="/other").returncode
     with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:

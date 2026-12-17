@@ -83,11 +83,60 @@ def scripts(fixture):
         setup = configure() + network.replace("option auto '0'", "option auto '1'")
         setup += "sync\necho 'TEST=> prepared'\n"
         check = PROBE + r"""
-before=$(pidof https-dns-proxy)
+# Native restart is a procd reload with an unchanged instance definition.
+# Check the daemon identities, then exercise actual loss in a separate cycle.
+generation() {
+ ids=$(/usr/bin/ucode -e "
+  import { connect } from 'ubus';
+  let name='https-dns-proxy', bus=connect();
+  let instances=bus.call('service','list',{name:name})[name].instances;
+  if (length(keys(instances)) != 3) exit(1);
+  for (let k in keys(instances)) {
+   let item=instances[k];
+   if (!item.running || !(item.pid > 1)) exit(1);
+   printf('%d\\n', item.pid);
+  }
+ ") || return 1
+ test "$(printf '%s\n' "$ids" | sort -u)" = "$(pidof https-dns-proxy | tr ' ' '\n' | sort -u)" || return 1
+ set -- $ids
+ test "$#" -eq 3 && test "$1" != "$2" && test "$2" != "$3" && test "$1" != "$3" || return 1
+ for pid in $(printf '%s\n' "$ids" | sort); do
+  test "$(readlink /proc/$pid/exe)" = /usr/sbin/https-dns-proxy || return 1
+  ticks=$(awk '{print $22}' "/proc/$pid/stat") || return 1
+  test "$ticks" -gt 0 || return 1
+  printf '%s-%s ' "$pid" "$ticks"
+ done
+}
+before=$(generation)
+echo "SAMPLE DNS before restart $before"
 /etc/init.d/https-dns-proxy restart
 /etc/init.d/dnsmasq restart
 probe
-test "$(pidof https-dns-proxy)" != "$before"
+reloaded=$(generation)
+echo "SAMPLE DNS native reload $reloaded"
+test "$reloaded" = "$before"
+
+/etc/init.d/https-dns-proxy stop
+for i in $(seq 1 20); do
+ if ! pidof https-dns-proxy >/dev/null; then break; fi
+ sleep 1
+done
+if pidof https-dns-proxy >/dev/null; then exit 1; fi
+echo 'SAMPLE DNS local proxy stopped'
+/etc/init.d/https-dns-proxy start
+after=
+for i in $(seq 1 20); do
+ if after=$(generation); then break; fi
+ after=
+ sleep 1
+done
+test -n "$after"
+for identity in $after; do
+ case " $before " in *" $identity "*) exit 1;; esac
+done
+echo "SAMPLE DNS replacement $after"
+probe
+test "$(generation)" = "$after"
 """
     else:
         _, activate = PREPARE.split(STATIC_STANDBY)
@@ -126,7 +175,7 @@ def main(kernel, image, *args):
         def witness(_):
             counts = wan.request('dns')
             print("SAMPLE WAN DNS", counts, flush=True)
-            check_dns(counts, 2 if fixture else 1)
+            check_dns(counts, 3 if fixture else 1)
 
         guest(kernel, image, setup, b'TEST=> prepared', files, recovery=(check, b'TEST=> doh'),
               port_factory=partial(ports, lan, wan), after=witness)

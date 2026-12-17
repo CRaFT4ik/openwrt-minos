@@ -16,7 +16,7 @@ fn question(id: u16, name: &str) -> Vec<u8> {
 
 // The synthetic DoH server and dnsmasq both compress the single owner name.
 // Allow AA/RA and varying TTL, require a complete, successful standard reply.
-fn answer(q: &[u8], a: &[u8], expected: &[u8]) -> bool {
+fn answer(q: &[u8], a: &[u8], expected: &[[u8; 4]]) -> bool {
     let n = q.len();
     a.len() == n + 16
         && q[..2] == a[..2]
@@ -25,11 +25,11 @@ fn answer(q: &[u8], a: &[u8], expected: &[u8]) -> bool {
         && a[4..12] == [0, 1, 0, 1, 0, 0, 0, 0]
         && a[12..n] == q[12..]
         && a[n..n + 6] == [0xc0, 12, 0, 1, 0, 1]
-        && a[n + 10..n + 15] == [0, 4, 192, 0, 2]
-        && expected.contains(&a[n + 15])
+        && a[n + 10..n + 12] == [0, 4]
+        && expected.iter().any(|ip| a[n + 12..] == *ip)
 }
 
-fn probe(port: u16, tcp: bool, local: bool, expected: &[u8]) -> io::Result<()> {
+fn probe(port: u16, tcp: bool, local: bool, expected: &[[u8; 4]]) -> io::Result<()> {
     let remote = SocketAddr::from(([127, 0, 0, 1], port));
     let timeout = Duration::from_secs(5);
     let mut seed = [0; 8];
@@ -74,7 +74,10 @@ fn probe(port: u16, tcp: bool, local: bool, expected: &[u8]) -> io::Result<()> {
         return Err(io::Error::other("incorrect DNS answer"));
     }
     println!(
-        "SAMPLE DNS port={port} tcp={tcp} local={local} answer=192.0.2.{}",
+        "SAMPLE DNS port={port} tcp={tcp} local={local} answer={}.{}.{}.{}",
+        buf[n - 4],
+        buf[n - 3],
+        buf[n - 2],
         buf[n - 1]
     );
     Ok(())
@@ -85,11 +88,16 @@ fn main() -> io::Result<()> {
         return Err(io::Error::other("missing disposable guest fixture"));
     }
     for i in 0..3 {
-        probe(5053 + i, false, false, &[11 + i as u8])?;
+        probe(5053 + i, false, false, &[[209, 0, 0, 11 + i as u8]])?;
     }
     for tcp in [false, true] {
-        probe(53, tcp, false, &[11, 12, 13])?;
-        probe(53, tcp, true, &[21])?;
+        probe(
+            53,
+            tcp,
+            false,
+            &[[209, 0, 0, 11], [209, 0, 0, 12], [209, 0, 0, 13]],
+        )?;
+        probe(53, tcp, true, &[[192, 0, 2, 21]])?;
     }
     Ok(())
 }
@@ -105,11 +113,11 @@ mod tests {
         a[2] = 0x81;
         a[3] = 0x80;
         a[7] = 1;
-        a.extend_from_slice(&[0xc0, 12, 0, 1, 0, 1, 0, 0, 0, 0, 0, 4, 192, 0, 2, 11]);
-        assert!(answer(&q, &a, &[11]));
-        assert!(!answer(&q, &a, &[12]));
+        a.extend_from_slice(&[0xc0, 12, 0, 1, 0, 1, 0, 0, 0, 0, 0, 4, 209, 0, 0, 11]);
+        assert!(answer(&q, &a, &[[209, 0, 0, 11]]));
+        assert!(!answer(&q, &a, &[[209, 0, 0, 12]]));
         for i in 0..a.len() {
-            assert!(!answer(&q, &a[..i], &[11]));
+            assert!(!answer(&q, &a[..i], &[[209, 0, 0, 11]]));
         }
         for i in [
             0,
@@ -128,9 +136,9 @@ mod tests {
         ] {
             let mut bad = a.clone();
             bad[i] ^= 1;
-            assert!(!answer(&q, &bad, &[11]), "byte {i}");
+            assert!(!answer(&q, &bad, &[[209, 0, 0, 11]]), "byte {i}");
         }
         a.push(0);
-        assert!(!answer(&q, &a, &[11]));
+        assert!(!answer(&q, &a, &[[209, 0, 0, 11]]));
     }
 }

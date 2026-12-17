@@ -51,7 +51,7 @@ class Counters:
                 end = offset + 1 + reply[offset]
                 labels.append(reply[offset+1:end].lower())
                 offset = end
-            if labels[-2:] != [b"minos", b"test"]:
+            if labels[-2:] not in ([b"minos", b"test"], [b"minos", b"example"]):
                 return reply
             if labels == [b"private", b"minos", b"test"]:
                 self.counts["local"] += 1
@@ -63,7 +63,7 @@ class Counters:
             self.counts[path][index] += 1
         # A IN, TTL zero. Preserve the request ID, RD bit and original question.
         return (reply[:3] + b"\x80\0\1\0\1" + reply[8:]
-                + bytes.fromhex("c00c00010001000000000004") + bytes([192, 0, 2, 11+index]))
+                + bytes.fromhex("c00c00010001000000000004") + bytes([209, 0, 0, 11+index]))
 
 
 class _Plain(socketserver.BaseRequestHandler):
