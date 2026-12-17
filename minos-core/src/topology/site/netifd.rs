@@ -136,54 +136,80 @@ impl Net {
         })
     }
     pub(super) fn standby(&self, inv: &Inventory, [port, wan]: [u32; 2], bridge: u32) -> bool {
-        if self.hardware()
-            || self.extra(false)
-            || self.interfaces.contains_key("wan6")
-            || inv
-                .links
-                .get(&port)
-                .is_none_or(|p| p.master != Some(bridge))
-        {
+        let hardware = self.hardware();
+        let extra = self.extra(false);
+        let wan6 = self.interfaces.contains_key("wan6");
+        let attached = inv
+            .links
+            .get(&port)
+            .is_some_and(|p| p.master == Some(bridge));
+        if hardware || extra || wan6 || !attached {
+            eprintln!("minos: standby layout hardware={hardware} extra={extra} wan6={wan6} attached={attached}");
             return false;
         }
         let mut used = BTreeMap::new();
         let mut issues = BTreeSet::new();
         for (is_wan, index) in [(false, bridge), (true, wan)] {
             let Some(link) = inv.links.get(&index) else {
+                eprintln!("minos: standby missing-link wan={is_wan}");
                 return false;
             };
             let Some(i) = self.interfaces.get(if is_wan { "wan" } else { "lan" }) else {
+                eprintln!("minos: standby missing-interface wan={is_wan}");
                 return false;
             };
-            if i.proto != "static"
-                || i.dynamic
-                || i.pending
-                || !i.available
-                || i.device.as_ref() != Some(&link.name)
-            {
+            let static_proto = i.proto == "static";
+            let device_matches = i.device.as_ref() == Some(&link.name);
+            if !static_proto || i.dynamic || i.pending || !i.available || !device_matches {
+                eprintln!("minos: standby interface wan={is_wan} static={static_proto} dynamic={} pending={} available={} device_matches={device_matches}", i.dynamic, i.pending, i.available);
                 return false;
             }
             if is_wan && !i.up {
                 // WAN auto=0 can legitimately be idle on first install.
-                return i.autostart == Some(false)
-                    && i.l3_device.is_none()
+                let manual = i.autostart == Some(false);
+                let clean = i.l3_device.is_none()
                     && i.v4.is_empty()
                     && i.v6.is_empty()
                     && i.delegated.is_empty()
-                    && i.route.is_empty()
-                    && !inv.addresses.iter().any(|a| a.index == wan && a.scope == 0)
-                    && self.devices.get(&link.name).is_some_and(|d| {
-                        !d.up && d.present != Some(false) && d.agrees(wan, link, &mut issues)
-                    })
-                    && issues.is_empty();
+                    && i.route.is_empty();
+                let addressed = inv.addresses.iter().any(|a| a.index == wan && a.scope == 0);
+                if !manual || !clean || addressed {
+                    eprintln!("minos: standby idle-wan manual={manual} clean={clean} addressed={addressed}");
+                    return false;
+                }
+                let Some(d) = self.devices.get(&link.name) else {
+                    eprintln!("minos: standby missing-wan-device");
+                    return false;
+                };
+                if d.up
+                    || d.present == Some(false)
+                    || !d.agrees(wan, link, &mut issues)
+                    || !issues.is_empty()
+                {
+                    eprintln!(
+                        "minos: standby wan-device up={} absent={} issues={issues:?}",
+                        d.up,
+                        d.present == Some(false)
+                    );
+                    return false;
+                }
+                return true;
             }
             let mut side = Side::default();
-            if self.side(is_wan, inv, &mut used, &mut issues, &mut side) != Some(index)
-                || !issues.is_empty()
-                || side.dynamic
-                || !side.ipv4
-                || !side.ipv6
-            {
+            let matched = self.side(is_wan, inv, &mut used, &mut issues, &mut side) == Some(index);
+            if !matched || !issues.is_empty() || side.dynamic || !side.ipv4 || !side.ipv6 {
+                let global = |a: &&super::super::Address| a.index == index && a.scope == 0;
+                let tentative = inv
+                    .addresses
+                    .iter()
+                    .filter(global)
+                    .any(|a| a.flags & libc::IFA_F_TENTATIVE != 0);
+                let unusable = inv
+                    .addresses
+                    .iter()
+                    .filter(global)
+                    .any(|a| policy::network(a).is_err());
+                eprintln!("minos: standby side wan={is_wan} matched={matched} dynamic={} ipv4={} ipv6={} tentative={tentative} unusable={unusable} issues={issues:?}", side.dynamic, side.ipv4, side.ipv6);
                 return false;
             }
         }

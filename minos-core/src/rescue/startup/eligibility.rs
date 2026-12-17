@@ -29,6 +29,12 @@ pub(crate) struct Eligibility {
     pub(super) networks: [ipnet::IpNet; 4],
 }
 
+// Log only fixed phase names. Do not expose a failed snapshot over RPC.
+fn topology_refusal(phase: &'static str) -> Ineligible {
+    eprintln!("minos: setup topology {phase}");
+    Topology
+}
+
 pub(super) fn preview(mut v: Value) -> Check<bool> {
     project_settings(&mut v)
 }
@@ -53,18 +59,18 @@ pub(super) fn project_settings(v: &mut Value) -> Check<bool> {
     v["minos_rescue"][0]["enabled"] = json!("1");
     let wan = v["network"]
         .as_array_mut()
-        .ok_or(Topology)?
+        .ok_or_else(|| topology_refusal("network"))?
         .iter_mut()
         .find(|i| i[".type"] == "interface" && i[".name"] == "wan")
-        .ok_or(Topology)?;
+        .ok_or_else(|| topology_refusal("wan"))?;
     let change = match wan.get("auto") {
         None => true,
         Some(a) if a == "1" => true,
         Some(a) if a == "0" => false,
-        _ => return Err(Topology),
+        _ => return Err(topology_refusal("wan-auto")),
     };
     wan["auto"] = json!("0");
-    validate(v).map_err(|_| Topology)?;
+    validate(v).map_err(|_| topology_refusal("validate"))?;
     Ok(change)
 }
 
@@ -307,12 +313,12 @@ pub(crate) fn eligibility() -> Check<Eligibility> {
         .and_then(|w| w.acquire())
         .map_err(|_| Unavailable)?;
     let inv = watch.inventory();
-    let links = ports(inv, false).map_err(|_| Topology)?;
+    let links = ports(inv, false).map_err(|_| topology_refusal("ports"))?;
     let bridge = *inv
         .links
         .iter()
         .find(|(_, l)| l.name == "br-lan")
-        .ok_or(Topology)?
+        .ok_or_else(|| topology_refusal("bridge"))?
         .0;
     if !topology::site::standby(inv, links, bridge).map_err(|e| {
         if matches!(e, topology::Error::Conflict) {
@@ -321,17 +327,17 @@ pub(crate) fn eligibility() -> Check<Eligibility> {
             Unavailable
         }
     })? {
-        return Err(Topology);
+        return Err(topology_refusal("standby"));
     }
     let mut networks = Vec::with_capacity(4);
     for (name, idx) in [("lan", bridge), ("wan", links[1])] {
         let section = value["network"]
             .as_array()
-            .ok_or(Topology)?
+            .ok_or_else(|| topology_refusal("interfaces"))?
             .iter()
             .find(|i| i[".name"] == name)
-            .ok_or(Topology)?;
-        let (v4, v6) = addresses(section).map_err(|_| Topology)?;
+            .ok_or_else(|| topology_refusal("interface"))?;
+        let (v4, v6) = addresses(section).map_err(|_| topology_refusal("addresses"))?;
         networks.extend([ipnet::IpNet::from(v4), ipnet::IpNet::from(v6)]);
         let mut count = 0;
         for a in inv
@@ -343,11 +349,19 @@ pub(crate) fn eligibility() -> Check<Eligibility> {
             if found != (v4.addr().into(), v4.prefix_len())
                 && found != (v6.addr().into(), v6.prefix_len())
             {
+                eprintln!(
+                    "minos: setup topology address-mismatch {name} ipv4={}",
+                    a.local.is_ipv4()
+                );
                 return Err(Topology);
             }
             count += 1;
         }
         if count != 2 && !(name == "wan" && !wan_change && count == 0) {
+            eprintln!(
+                "minos: setup topology address-count {name} empty={} wan_change={wan_change}",
+                count == 0
+            );
             return Err(Topology);
         }
     }
@@ -380,7 +394,10 @@ pub(crate) fn eligibility() -> Check<Eligibility> {
     {
         return Err(Unavailable);
     }
-    watch.reobserve().map_err(|_| Topology)?;
+    watch.reobserve().map_err(|issue| {
+        eprintln!("minos: setup topology reobserve {issue:?}");
+        Topology
+    })?;
     if Instant::now() >= end {
         return Err(Unavailable);
     }
