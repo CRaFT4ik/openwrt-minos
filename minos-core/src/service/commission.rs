@@ -49,7 +49,7 @@ impl Source for Eligibility {
             })
     }
     fn digest(candidate: &Self::Candidate) -> [u8; 32] {
-        candidate.digest()
+        candidate.consent_digest()
     }
 }
 

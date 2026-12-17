@@ -7,6 +7,8 @@ use std::{net::Ipv4Addr, path::Path, thread};
 pub(crate) mod candidate;
 pub(crate) mod edits;
 pub(crate) mod eligibility;
+mod local;
+pub(crate) use local::verify_router_dns;
 pub(crate) mod plan;
 mod publish;
 const PROFILE: &str = "isolated-eth1-v1";
@@ -44,6 +46,15 @@ fn scan_config(
     dir: &Path,
     deltas: &Path,
     uid: u32,
+    visit: impl FnMut(&str, &fs::Metadata, Vec<u8>),
+) -> Result<[u8; 32]> {
+    scan_packages(dir, deltas, uid, &CONFIG, visit)
+}
+fn scan_packages(
+    dir: &Path,
+    deltas: &Path,
+    uid: u32,
+    packages: &[&str],
     mut visit: impl FnMut(&str, &fs::Metadata, Vec<u8>),
 ) -> Result<[u8; 32]> {
     let mut hash = Sha256::new();
@@ -51,7 +62,7 @@ fn scan_config(
         let m = fs::symlink_metadata(folder)?;
         require(m.is_dir() && m.uid() == uid && m.mode() & 0o022 == 0)?;
     }
-    for name in CONFIG {
+    for &name in packages {
         let path = dir.join(name);
         let m = fs::symlink_metadata(&path)?;
         require(
@@ -64,7 +75,13 @@ fn scan_config(
                 && m.len() <= 256 * 1024,
         )?;
         match fs::symlink_metadata(deltas.join(name)) {
-            Ok(m) => require(m.is_file() && m.len() == 0)?,
+            Ok(m) => require(
+                m.is_file()
+                    && m.len() == 0
+                    && m.nlink() == 1
+                    && m.uid() == uid
+                    && m.mode() & 0o022 == 0,
+            )?,
             Err(e) if e.kind() == ErrorKind::NotFound => (),
             Err(e) => return Err(e),
         }
@@ -316,6 +333,8 @@ struct Generation {
 #[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Gate {
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    router_dns: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     grant: Option<[u8; 32]>,
     config: [u8; 32],
@@ -457,9 +476,23 @@ fn commission(stage: &mut Stage) -> Result<()> {
     observed.reobserve().map_err(|_| invalid())?;
     *stage = Stage::Files;
     require(stamp()? == config)?;
+    let router_dns = if let Some(digest) = grant {
+        let (current, resolver) =
+            authority::Grant::factory(Path::new(authority::ROOT), 0)?.ok_or_else(invalid)?;
+        require(current.digest == digest)?;
+        if matches!(resolver, crate::model::Resolver::Dnsmasq { .. }) {
+            local::install()?;
+            true
+        } else {
+            false
+        }
+    } else {
+        false
+    };
     *stage = Stage::Owner;
     guard.check(&lease, Some(&owner))?;
     owner.gate = Some(Gate {
+        router_dns,
         config,
         grant,
         ports,
@@ -469,8 +502,19 @@ fn commission(stage: &mut Stage) -> Result<()> {
 }
 
 fn matches_grant(gate: &Gate) -> Result<()> {
+    if gate.router_dns {
+        verify_router_dns()?;
+    }
     match gate.grant {
-        Some(hash) => require(authority::Grant::read()?.digest == hash),
+        Some(hash) => {
+            let (current, resolver) =
+                authority::Grant::factory(Path::new(authority::ROOT), 0)?.ok_or_else(invalid)?;
+            require(
+                current.digest == hash
+                    && gate.router_dns
+                        == matches!(resolver, crate::model::Resolver::Dnsmasq { .. }),
+            )
+        }
         None => require(cfg!(feature = "isolated-rescue")),
     }
 }
@@ -638,6 +682,9 @@ impl Commission {
         Ok(Self(gate))
     }
     pub(crate) fn check(&self) -> Result<()> {
+        if self.0.router_dns {
+            verify_router_dns()?;
+        }
         let expected = self.0.requested.ok_or_else(invalid)?;
         require(process_generation(expected.pid)? == expected && stamp()? == self.0.config)
     }

@@ -130,6 +130,7 @@ fn no_replay_for_same_or_uncertain_generation() {
 pub(in crate::rescue) fn exercise(guard: &mut Guard, action: &str) {
     let lease = Lease(identity().unwrap());
     let gate = Gate {
+        router_dns: false,
         grant: None,
         config: [255; 32],
         ports: [2, 3],

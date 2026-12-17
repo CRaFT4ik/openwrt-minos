@@ -79,7 +79,7 @@ return baseclass.extend({
 			ports.disabled = running || !!current || !local;
 			portField.hidden = !local;
 			explanation.textContent = local ?
-				'Для уже настроенной службы https-dns-proxy. Укажите через запятую все её порты на 127.0.0.1. Список должен совпадать с настройками dnsmasq. Minos не устанавливает службу и не меняет настройки DNS.' :
+				'Для уже настроенной службы https-dns-proxy. Укажите через запятую все её порты на 127.0.0.1. Список должен совпадать с настройками dnsmasq. Minos не устанавливает эту службу. При первом запуске Minos изменит настройку dnsmasq, чтобы роутер использовал только локальный DNS.' :
 				'Используйте обычный DNS роутера. Если dnsmasq уже обращается к https-dns-proxy, выберите локальную службу.';
 			start.disabled = denied || running || !exclusive.checked || !url.value;
 			if (review) {
@@ -211,7 +211,7 @@ return baseclass.extend({
 					address.hidden = !job.ip;
 					address.textContent = job.ip || '';
 					resolution.textContent = job.local ?
-						'Системный dnsmasq будет отправлять запросы в https-dns-proxy на ' + job.local.join(', ') + '. Если порты не совпадут, Minos не запустит VPN.' :
+						'Системный dnsmasq будет отправлять запросы в https-dns-proxy на ' + job.local.join(', ') + '. После перезагрузки Minos отключит автозамену списка DNS в dnsmasq (localuse=0). Пока локальный DNS недоступен, роутер не сможет обращаться к сайтам по имени. Если порты не совпадут, Minos не запустит VPN.' :
 						'Системный DNS роутера.';
 					message.textContent = 'Сверьте адрес и последствия запуска. На подтверждение есть две минуты с начала проверки.';
 					return;

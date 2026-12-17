@@ -15,6 +15,8 @@ struct Plan {
     images: [Digest32; 3],
     platform: Digest32,
     grant: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    local: Option<super::local::Record>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -45,7 +47,14 @@ impl Plan {
     }
     fn candidate(&self, engine: Digest32, platform: Digest32) -> Result<RuntimeCandidate> {
         require(self.platform == platform)?;
-        RuntimeCandidate::resume(self.grant.as_bytes(), engine)
+        let mut candidate = RuntimeCandidate::resume(self.grant.as_bytes(), engine)?;
+        self.check_mode()?;
+        candidate.1 = self.local;
+        Ok(candidate)
+    }
+    fn check_mode(&self) -> Result<()> {
+        let grant: serde_json::Value = serde_json::from_str(&self.grant)?;
+        require(grant.get("local_doh").is_some() == self.local.is_some())
     }
     // Require both the observed state and the independently reconstructed
     // remaining projections. WAN autostart is always the last UCI change.
@@ -96,6 +105,7 @@ pub(crate) fn staged() -> Result<bool> {
     };
     let plan = Plan::read(&bytes)?;
     require(authority::parse(plan.grant.as_bytes())?.1.is_some())?;
+    plan.check_mode()?;
     Ok(true)
 }
 
@@ -113,14 +123,21 @@ pub(crate) fn stage(
         version: 1,
         images: edits.images(),
         platform: expected.platform,
+        local: grant.1,
         grant: String::from_utf8(grant.bytes().to_vec()).map_err(|_| invalid())?,
     };
     plan.candidate(expected.engine, expected.platform)?;
     let bytes = plan.seal()?;
+    if let Some(record) = plan.local {
+        record.original()?;
+    }
     live()?;
     publish::enable()?;
     require(publish::read_journal()?.is_none())?;
     require(edits::capture().map_err(|_| invalid())?.id == expected.config_id)?;
+    if let Some(record) = plan.local {
+        record.original()?;
+    }
     live()?;
     publish::journal(&bytes)?;
     require(publish::read_journal()?.as_deref() == Some(bytes.as_slice()))
@@ -182,6 +199,28 @@ pub(super) fn apply(bytes: &[u8], mut fence: impl FnMut() -> Result<()>) -> Resu
             check()?;
             require(current_grant(&candidate)? == granted)?;
             require(edits::capture().map_err(|_| invalid())?.id == id)?;
+            if let Some(record) = plan.local {
+                match step {
+                    Step::Grant => record.original()?,
+                    Step::Guard | Step::Network | Step::Finish => {
+                        // Power may fail after the DHCP rename but before the guard
+                        // UCI image. Only the exact approved post-image can resume.
+                        if step == Step::Guard {
+                            record.apply()?;
+                        } else {
+                            record.installed()?;
+                        }
+                        super::local::install()?;
+                        fence()?;
+                        check()?;
+                        require(
+                            current_grant(&candidate)?
+                                && edits::capture().map_err(|_| invalid())?.id == id,
+                        )?;
+                        record.installed()?;
+                    }
+                }
+            }
             match step {
                 Step::Grant => publish::runtime(&candidate),
                 Step::Guard => publish::rescue(&edits),
@@ -206,11 +245,43 @@ mod tests {
             version: 1,
             images: [A, B, if wan { C } else { B }],
             platform: OTHER,
+            local: None,
             grant: String::from_utf8(
                 authority::render(A, "https://209.0.0.4:9443/health", None).unwrap(),
             )
             .unwrap(),
         }
+    }
+
+    #[test]
+    fn local_doh_requires_both_dns_images_and_consent_binds_each_byte() {
+        let mut p = plan(false);
+        let record = super::super::local::Record::fixture(A, B);
+        let candidate = p.candidate(A, OTHER).unwrap();
+        assert_eq!(candidate.digest(), candidate.consent_digest());
+        p.local = Some(record);
+        assert!(p.candidate(A, OTHER).is_err());
+        p.grant = String::from_utf8(
+            authority::render_with_dns(
+                A,
+                "https://209.0.0.4:9443/health",
+                None,
+                Some(&["127.0.0.1:5053".parse().unwrap()]),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let pin = Plan::read(&p.seal().unwrap())
+            .unwrap()
+            .candidate(A, OTHER)
+            .unwrap()
+            .consent_digest();
+        for (a, b) in [(A, C), (C, B), (B, A)] {
+            p.local = Some(super::super::local::Record::fixture(a, b));
+            assert_ne!(p.candidate(A, OTHER).unwrap().consent_digest(), pin);
+        }
+        p.local = None;
+        assert!(p.candidate(A, OTHER).is_err());
     }
 
     #[test]

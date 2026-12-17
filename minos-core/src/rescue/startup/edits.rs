@@ -156,6 +156,12 @@ pub(crate) struct Edit {
 }
 #[allow(dead_code)]
 impl Edit {
+    pub(super) fn dhcp(bytes: Vec<u8>, mode: u32, gid: u32, proposed: Vec<u8>) -> Self {
+        Self {
+            source: Image { bytes, mode, gid },
+            proposed,
+        }
+    }
     pub(crate) fn original(&self) -> &[u8] {
         &self.source.bytes
     }

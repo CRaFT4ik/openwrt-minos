@@ -208,10 +208,20 @@ test "$(generation)" = "$after"
             check += STABLE
     else:
         setup = configure() + PREREQUISITES + INSTALL + network
+        setup += r"""
+cp /etc/config/dhcp /root/dhcp.original
+sed -i '1d' /root/dns.before
+"""
         setup += "sync\necho 'TEST=> prepared'\n"
         # netifd starts the proxy on an interface event. Allow the same
         # bounded retry for transient admission as on a late dnsmasq boot.
-        check = VERIFY.replace("no_observation)", "no_observation|resolver|topology)") + PROBE
+        check = VERIFY.replace("no_observation)", "no_observation|resolver|topology)") + r"""
+test "$(uci get dhcp.@dnsmasq[0].localuse)" = 0
+test "$(cat /etc/resolv.conf)" = "$(printf 'search lan\nnameserver 127.0.0.1\nnameserver ::1\n')"
+sed "/^$(printf '\t')option localuse '0'$/d" /etc/config/dhcp >/tmp/dhcp.compared
+test "$(sha256sum </tmp/dhcp.compared)" = "$(sha256sum </root/dhcp.original)"
+grep -q '^nameserver 198\.51\.100\.2$' /tmp/resolv.conf.d/resolv.conf.auto
+""" + PROBE
     return setup, check + "sha256sum -c /root/dns.before\necho 'TEST=> doh'\n"
 
 

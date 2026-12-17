@@ -18,18 +18,22 @@ pub(crate) enum CommissionError {
     Ineligible(Ineligible),
 }
 
-pub(crate) struct RuntimeCandidate(Vec<u8>);
+pub(crate) struct RuntimeCandidate(Vec<u8>, pub(super) Option<super::local::Record>);
 impl RuntimeCandidate {
     pub(super) fn resume(bytes: &[u8], expected: [u8; 32]) -> std::io::Result<Self> {
         let (digest, probe) = authority::parse(bytes)?;
         super::require(digest == expected && probe.is_some())?;
-        Ok(Self(bytes.to_vec()))
+        Ok(Self(bytes.to_vec(), None))
     }
     pub(crate) fn bytes(&self) -> &[u8] {
         &self.0
     }
     pub(crate) fn digest(&self) -> [u8; 32] {
         Sha256::digest(self.bytes()).into()
+    }
+    pub(crate) fn consent_digest(&self) -> [u8; 32] {
+        let grant = self.digest();
+        self.1.map_or(grant, |dns| dns.bind(grant))
     }
 }
 
@@ -57,7 +61,10 @@ impl Eligibility {
         }
         let snapshot =
             crate::transaction::check_dns_settings(&document).map_err(|_| CommissionError::Dns)?;
-        let result = prepare(self, url, ip, local_doh, exclusive, root, eligibility)?;
+        let mut result = prepare(self, url, ip, local_doh, exclusive, root, eligibility)?;
+        if local_doh.is_some() {
+            result.1 = Some(super::local::Record::review().map_err(|_| CommissionError::Dns)?);
+        }
         snapshot.unchanged().map_err(|why| {
             eprintln!("minos: setup DNS changed {why:?}");
             CommissionError::Dns
@@ -93,7 +100,7 @@ fn prepare(
         return Err(Probe);
     }
     authority::render_with_dns(actual.engine, url, ip, local_doh)
-        .map(RuntimeCandidate)
+        .map(|bytes| RuntimeCandidate(bytes, None))
         .map_err(|_| Probe)
 }
 

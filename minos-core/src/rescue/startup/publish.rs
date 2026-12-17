@@ -21,13 +21,14 @@ enum Target {
     Journal,
     Runtime,
     Network,
+    Dhcp,
     Rescue,
 }
 impl Target {
     fn directory(self) -> &'static str {
         match self {
             Journal | Runtime => "minos",
-            Network | Rescue => "config",
+            Network | Rescue | Dhcp => "config",
         }
     }
     fn name(self) -> &'static str {
@@ -35,6 +36,7 @@ impl Target {
             Journal => "first-install",
             Runtime => "runtime.json",
             Network => "network",
+            Dhcp => "dhcp",
             Rescue => "minos_rescue",
         }
     }
@@ -43,6 +45,7 @@ impl Target {
             Journal => ".first-install.writing",
             Runtime => ".runtime.json.writing",
             Network => ".minos-network.writing",
+            Dhcp => ".minos-dhcp.writing",
             Rescue => ".minos-rescue.writing",
         }
     }
@@ -50,7 +53,7 @@ impl Target {
         match self {
             Journal => 32 << 10,
             Runtime => 4096,
-            Network | Rescue => 256 << 10,
+            Network | Rescue | Dhcp => 256 << 10,
         }
     }
 }
@@ -98,6 +101,9 @@ pub(crate) fn network(edits: &Edits) -> Result<()> {
 }
 pub(crate) fn rescue(edits: &Edits) -> Result<()> {
     apply(Rescue, &edits.rescue)
+}
+pub(super) fn dhcp(edit: &super::edits::Edit) -> Result<()> {
+    apply(Dhcp, edit)
 }
 fn apply(target: Target, edit: &super::edits::Edit) -> Result<()> {
     root()?.publish(
@@ -589,7 +595,7 @@ mod tests {
     #[test]
     fn both_uci_images_require_exact_preimage_and_keep_mode_and_group() {
         scratch("uci", |root| {
-            for (target, mode) in [(Network, 0o640), (Rescue, 0o600)] {
+            for (target, mode) in [(Dhcp, 0o644), (Network, 0o640), (Rescue, 0o600)] {
                 let p = root.etc.join("config").join(target.name());
                 put(&p, b"old", mode);
                 let update = |old, mode, gid, new| {
@@ -604,7 +610,7 @@ mod tests {
                     )
                 };
                 assert!(update(b"odd", mode, root.gid, b"new").is_err());
-                assert!(update(b"old", 0o644, root.gid, b"new").is_err());
+                assert!(update(b"old", mode ^ 0o040, root.gid, b"new").is_err());
                 assert!(update(b"old", mode, root.gid ^ 1, b"new").is_err());
                 let locked = File::open(&p).unwrap();
                 locked.try_lock().unwrap();
@@ -625,7 +631,7 @@ mod tests {
     #[test]
     fn reserved_temporary_requires_bounded_exact_prefix_and_identity() {
         scratch("interrupted", |root| {
-            for target in [Journal, Runtime, Network, Rescue] {
+            for target in [Journal, Runtime, Network, Rescue, Dhcp] {
                 let dir = root.etc.join(target.directory());
                 let path = dir.join(target.name());
                 let old = if matches!(target, Journal | Runtime) {
