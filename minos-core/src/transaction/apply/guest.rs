@@ -252,7 +252,7 @@ fn vacant_except(ports: &[u16], retained: &[u16]) -> Result<()> {
     Ok(())
 }
 fn supervisor() -> Result<Supervisor> {
-    Ok(verified(Supervisor::new(ENGINE.into(), ASSETS.into(), None))?.parent_bound())
+    verified(Supervisor::new(ENGINE.into(), ASSETS.into(), None))
 }
 impl Environment for Guest {
     fn feed_checks(
@@ -530,11 +530,7 @@ mod tests {
     fn independent_http_during_park() {
         let assets =
             std::path::PathBuf::from(std::env::var("MINOS_TOOLS").unwrap()).join("xray-dist");
-        let engine = || {
-            Supervisor::new(assets.join("xray"), assets.clone(), None)
-                .unwrap()
-                .parent_bound()
-        };
+        let engine = || Supervisor::new(assets.join("xray"), assets.clone(), None).unwrap();
         let mut d = Document {
             client_vpn: false,
             ..Document::default()

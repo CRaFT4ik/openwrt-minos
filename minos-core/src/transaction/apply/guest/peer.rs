@@ -243,8 +243,7 @@ impl Grant {
             ASSETS.into(),
             Some(CA.into()),
         ))?
-        .isolated_ca_dir(EMPTY.into())
-        .parent_bound())
+        .isolated_ca_dir(EMPTY.into()))
     }
 }
 pub(super) fn admitted(d: &Document, authorized: bool) -> bool {

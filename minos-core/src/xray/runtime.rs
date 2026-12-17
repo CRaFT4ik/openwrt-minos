@@ -465,7 +465,29 @@ fn stamp(path: &Path) -> Result<Option<Stamp>, Fault> {
         _ => Err(Fault::Config),
     }
 }
-pub(super) fn engine_command(binary: &File, assets: &Path, test: bool) -> Command {
+pub(super) fn engine_command(binary: &File, assets: &Path, test: bool) -> io::Result<Command> {
+    // Linux may clear the parent-death signal when exec changes credentials.
+    // Check the pinned executable itself under the existing installer lock.
+    let meta = binary.metadata()?;
+    if !meta.is_file() || meta.mode() & 0o6000 != 0 {
+        return Err(io::ErrorKind::PermissionDenied.into());
+    }
+    // SAFETY: the descriptor is live. A zero-sized query writes no bytes.
+    let size = unsafe {
+        libc::fgetxattr(
+            binary.as_raw_fd(),
+            c"security.capability".as_ptr(),
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    if size >= 0 {
+        return Err(io::ErrorKind::PermissionDenied.into());
+    }
+    let error = io::Error::last_os_error();
+    if !matches!(error.raw_os_error(), Some(libc::ENODATA | libc::ENOTSUP)) {
+        return Err(error);
+    }
     let mut cmd = Command::new(format!("/proc/self/fd/{}", binary.as_raw_fd()));
     // A transparent UDP client can alternate direct and protected destinations
     // on one source socket. Xray 26.11.9 otherwise reuses its first route.
@@ -477,10 +499,9 @@ pub(super) fn engine_command(binary: &File, assets: &Path, test: bool) -> Comman
         cmd.arg("-test");
     }
     cmd.args(["-config", "stdin:"]);
-    cmd
+    Ok(bind_lifetime(cmd))
 }
 
-#[cfg(feature = "isolated-rescue")]
 fn bind_lifetime(cmd: Command) -> Command {
     use std::os::unix::process::CommandExt;
     let parent = std::process::id();
@@ -500,9 +521,9 @@ fn bind_lifetime(cmd: Command) -> Command {
     }
     cmd
 }
-#[cfg(all(test, feature = "isolated-rescue"))]
+#[cfg(test)]
 #[test]
-fn isolated_child_dies_with_launching_thread() {
+fn child_dies_with_launching_thread() {
     use std::os::unix::process::ExitStatusExt;
     let mut child = std::thread::spawn(|| {
         let mut command = Command::new("/bin/sleep");
@@ -539,8 +560,6 @@ pub struct Supervisor {
     binary_path: PathBuf,
     identity: Stamp,
     certified_udp: bool,
-    #[cfg(feature = "isolated-rescue")]
-    parent_bound: bool,
     ca: Option<PathBuf>,
     ca_dir: Option<PathBuf>,
     running: Option<Running>,
@@ -578,8 +597,6 @@ impl Supervisor {
             binary_path,
             identity,
             certified_udp: false,
-            #[cfg(feature = "isolated-rescue")]
-            parent_bound: false,
             assets,
             files,
             binary,
@@ -639,23 +656,12 @@ impl Supervisor {
         }
         Ok(())
     }
-    #[cfg(feature = "isolated-rescue")]
-    pub(crate) fn parent_bound(mut self) -> Self {
-        self.parent_bound = true;
-        self
-    }
     fn launch(&self, c: &Candidate, test: bool, end: Instant) -> Result<Process, Fault> {
         self.unchanged()?;
         if !self.certified_udp && c.sockets.iter().any(|socket| socket.udp) {
             return Err(Fault::Uncertified);
         }
-        let cmd = engine_command(&self.binary, &self.assets, test);
-        #[cfg(feature = "isolated-rescue")]
-        let cmd = if self.parent_bound {
-            bind_lifetime(cmd)
-        } else {
-            cmd
-        };
+        let cmd = engine_command(&self.binary, &self.assets, test)?;
         Process::launch(cmd, &c.input, end, false)
     }
     fn start(&mut self, mut c: Candidate, end: Instant) -> Result<(), Fault> {
@@ -921,6 +927,56 @@ impl Supervisor {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn refuses_credential_changing_exec_before_spawn() {
+        use std::{os::fd::FromRawFd, os::unix::fs::PermissionsExt};
+        // SAFETY: this creates a new, empty anonymous file with a static name.
+        let fd = unsafe { libc::memfd_create(c"minos-lifetime-test".as_ptr(), libc::MFD_CLOEXEC) };
+        assert!(fd >= 0);
+        // SAFETY: fd was just created and has a single owner.
+        let file = unsafe { File::from_raw_fd(fd) };
+        for mode in [0o4700, 0o2700] {
+            file.set_permissions(fs::Permissions::from_mode(mode))
+                .unwrap();
+            assert_eq!(
+                engine_command(&file, Path::new("/tmp"), false)
+                    .unwrap_err()
+                    .kind(),
+                io::ErrorKind::PermissionDenied
+            );
+        }
+        file.set_permissions(fs::Permissions::from_mode(0o700))
+            .unwrap();
+        assert!(engine_command(&file, Path::new("/tmp"), true).is_ok());
+    }
+
+    #[test]
+    #[ignore = "real Xray in isolated MINOS_TOOLS Linux namespace"]
+    fn engine_dies_with_launching_thread_while_handle_remains_owned() {
+        use std::{net::TcpStream, os::unix::process::ExitStatusExt, thread};
+        let assets = PathBuf::from(std::env::var_os("MINOS_TOOLS").unwrap()).join("xray-dist");
+        let addr: SocketAddr = "127.0.0.1:18881".parse().unwrap();
+        let mut engine = thread::spawn(move || {
+            let file = File::open(assets.join("xray")).unwrap();
+            let cmd = engine_command(&file, &assets, false).unwrap();
+            let cfg = br#"{"inbounds":[{"listen":"127.0.0.1","port":18881,"protocol":"socks"}],"outbounds":[{"protocol":"blackhole"}]}"#;
+            let end = Instant::now()+Duration::from_secs(8);
+            let mut proc = Process::launch(cmd, cfg, end, false).unwrap();
+            loop {
+                assert!(proc.child.try_wait().unwrap().is_none());
+                if TcpStream::connect_timeout(&addr,Duration::from_millis(100)).is_ok() { break; }
+                pause(end).unwrap();
+            }
+            proc
+        }).join().unwrap();
+        let end = Instant::now() + Duration::from_secs(2);
+        while engine.child.try_wait().unwrap().is_none() {
+            assert!(Instant::now() < end, "engine survived the launching thread");
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(engine.child.wait().unwrap().signal(), Some(libc::SIGKILL));
+        assert!(TcpStream::connect_timeout(&addr, Duration::from_millis(200)).is_err());
+    }
     #[test]
     fn stalled_reader_and_stalled_exit_have_deadlines() {
         let start = Instant::now();

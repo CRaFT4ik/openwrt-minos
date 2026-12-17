@@ -55,12 +55,12 @@ pub(super) fn run(job: Job, deadline: Instant) -> io::Result<()> {
             }
             match job {
                 Job::Qualify(binary, assets) => {
-                    let cmd = super::runtime::engine_command(&binary, &assets, false);
+                    let cmd = super::runtime::engine_command(&binary, &assets, false)?;
                     qualify(cmd, deadline)
                 }
                 #[cfg(test)]
                 Job::Unsafe(binary, assets) => {
-                    let mut cmd = super::runtime::engine_command(&binary, &assets, false);
+                    let mut cmd = super::runtime::engine_command(&binary, &assets, false)?;
                     cmd.env("XRAY_CONE_DISABLED", "false");
                     qualify(cmd, deadline)
                 }
@@ -71,7 +71,7 @@ pub(super) fn run(job: Job, deadline: Instant) -> io::Result<()> {
                         &binary,
                         std::path::Path::new("/tmp"),
                         false,
-                    );
+                    )?;
                     qualify(cmd, deadline)
                 }
                 #[cfg(test)]
