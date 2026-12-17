@@ -1,0 +1,241 @@
+{
+  "log": {
+    "loglevel": "error"
+  },
+  "dns": {
+    "disableFallback": true,
+    "queryStrategy": "UseIP",
+    "disableFallbackIfMatch": true,
+    "servers": [
+      {
+        "queryStrategy": "UseIPv4",
+        "port": 443,
+        "tag": "dns-in-default",
+        "address": "https://dns.invalid/dns-query"
+      },
+      {
+        "port": 53,
+        "address": "tcp://192.0.2.1:53",
+        "queryStrategy": "UseIP",
+        "finalQuery": true,
+        "domains": [
+          "full:one.invalid",
+          "domain:two.invalid"
+        ],
+        "tag": "dns-in-test_rule"
+      },
+      {
+        "serveStale": true,
+        "address": "localhost",
+        "finalQuery": true,
+        "disableCache": false,
+        "domains": [
+          "full:peer.invalid"
+        ],
+        "tag": "dns-in-vpslist"
+      }
+    ],
+    "hosts": {
+      "dns.invalid": "192.0.2.2"
+    },
+    "disableCache": false,
+    "tag": "dns-global"
+  },
+  "policy": {
+    "levels": {
+      "0": {
+        "statsUserUplink": false,
+        "statsUserDownlink": false
+      }
+    }
+  },
+  "inbounds": [
+    {
+      "port": 10800,
+      "protocol": "socks",
+      "sniffing": {
+        "enabled": true,
+        "routeOnly": true,
+        "destOverride": [
+          "http",
+          "tls",
+          "quic"
+        ]
+      },
+      "settings": {
+        "udp": true,
+        "auth": "noauth"
+      },
+      "listen": "127.0.0.1",
+      "tag": "socks-in"
+    },
+    {
+      "port": 2002,
+      "protocol": "tunnel",
+      "settings": {
+        "allowedNetwork": "tcp,udp"
+      },
+      "tag": "dns-in",
+      "listen": "127.0.0.1"
+    },
+    {
+      "port": 2001,
+      "protocol": "tunnel",
+      "streamSettings": {
+        "sockopt": {
+          "tproxy": "tproxy"
+        }
+      },
+      "sniffing": {
+        "enabled": true,
+        "routeOnly": true,
+        "destOverride": [
+          "http",
+          "tls",
+          "quic"
+        ],
+        "metadataOnly": false
+      },
+      "settings": {
+        "allowedNetwork": "tcp",
+        "followRedirect": true
+      },
+      "tag": "tcp_redir"
+    },
+    {
+      "port": 2001,
+      "protocol": "tunnel",
+      "streamSettings": {
+        "sockopt": {
+          "tproxy": "tproxy"
+        }
+      },
+      "sniffing": {
+        "enabled": true,
+        "routeOnly": true,
+        "destOverride": [
+          "http",
+          "tls",
+          "quic"
+        ],
+        "metadataOnly": false
+      },
+      "settings": {
+        "allowedNetwork": "udp",
+        "followRedirect": true
+      },
+      "tag": "udp_redir"
+    }
+  ],
+  "outbounds": [
+    {
+      "protocol": "blackhole",
+      "tag": "blackhole"
+    },
+    {
+      "settings": {
+        "rewriteNetwork": "udp",
+        "rules": [
+          {
+            "domain": [
+              "full:one.invalid",
+              "domain:two.invalid"
+            ],
+            "action": "hijack",
+            "qType": "1,28"
+          },
+          {
+            "qType": "1,28",
+            "action": "hijack"
+          },
+          {
+            "rCode": 0,
+            "qType": 65,
+            "action": "return"
+          },
+          {
+            "action": "direct"
+          }
+        ],
+        "rewritePort": 53
+      },
+      "streamSettings": {
+        "sockopt": {
+          "dialerProxy": "direct"
+        }
+      },
+      "protocol": "dns",
+      "tag": "dns-out"
+    },
+    {
+      "streamSettings": {
+        "sockopt": {
+          "mark": 255,
+          "domainStrategy": "UseIP"
+        }
+      },
+      "settings": {
+        "finalRules": [
+          {
+            "action": "allow"
+          }
+        ]
+      },
+      "protocol": "freedom",
+      "tag": "direct"
+    }
+  ],
+  "version": {
+    "min": "26.9.9"
+  },
+  "env": {
+    "XRAY_LOCATION_ASSET": "/usr/share/v2ray/"
+  },
+  "routing": {
+    "rules": [
+      {
+        "inboundTag": [
+          "dns-in-default"
+        ],
+        "outboundTag": "direct"
+      },
+      {
+        "inboundTag": [
+          "dns-in-test_rule"
+        ],
+        "outboundTag": "direct"
+      },
+      {
+        "inboundTag": [
+          "dns-in"
+        ],
+        "outboundTag": "dns-out"
+      },
+      {
+        "domains": [
+          "full:one.invalid",
+          "domain:two.invalid"
+        ],
+        "network": "tcp,udp",
+        "ruleTag": "Rule1 Domains",
+        "outboundTag": "direct"
+      },
+      {
+        "ip": [
+          "192.0.2.3",
+          "192.0.2.4"
+        ],
+        "network": "tcp,udp",
+        "ruleTag": "Rule1 IP",
+        "outboundTag": "direct"
+      },
+      {
+        "network": "tcp,udp",
+        "ruleTag": "default",
+        "outboundTag": "blackhole"
+      }
+    ],
+    "domainStrategy": "AsIs",
+    "domainMatcher": "hybrid"
+  }
+}

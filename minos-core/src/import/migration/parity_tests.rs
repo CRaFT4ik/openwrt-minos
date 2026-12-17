@@ -171,3 +171,16 @@ fn default_resolution_and_reality_identity() {
     x["outbounds"][0]["settings"]["id"] = json!("00000000-8888-4888-8888-000000000003");
     assert_eq!(assess(&x).routing, Routing::Different);
 }
+
+#[test]
+fn packaged_tproxy_profile_compares_routes_separately_from_bridge_exceptions() {
+    let source = include_str!("../../../../lab/fixtures/passwall2-tproxy.uci");
+    let file = include_bytes!("../../../../lab/fixtures/passwall2-tproxy.json");
+    let r = inspect(source, file);
+    assert_eq!(r.state, State::Observed, "{r:?}");
+    assert_eq!((r.mapped, r.sections), (10, 10));
+    assert_eq!(r.routing, Routing::Matched);
+    assert_eq!((r.enabled, r.expected_full), (2, 1));
+    assert_eq!(r.bypass, Bypass::Unavailable);
+    assert!(r.valid());
+}
