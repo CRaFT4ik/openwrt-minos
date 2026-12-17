@@ -91,8 +91,8 @@ def client(action):
     route, = json.loads(ip('-j', 'route', 'get', destination))
     addresses = ('2001:db8:1::1', '2001:db8:1::2') if v6 else ('192.168.1.1', '192.168.1.2')
     if (route.get('dev'), route.get('gateway'), route.get('prefsrc')) != ('tap0', *addresses):
-        raise RuntimeError('unexpected route to isolated server')
-    if action == 'route':
+        raise RuntimeError(f'unexpected route to isolated server: {route}')
+    if action in ('route', 'route6'):
         return route['gateway']
     target = destination, 18090 if direct else 18088
     timeout = 2 if direct else 12
@@ -127,12 +127,14 @@ def inspect(role, action, outside=None):
         raise RuntimeError('unexpected network in fixture')
     if action == 'links':
         return [name for _, name in socket.if_nameindex()]
+    if action == 'accept_ra':
+        return int(Path('/proc/sys/net/ipv6/conf/tap0/accept_ra').read_text())
     if role == 'wan' and action == 'ssh':
         with socket.create_connection(('198.51.100.1', 22), timeout=5) as conn:
             return conn.recv(128).startswith(b'SSH-2.0-')
     if role == 'wan' and action == 'hits':
         return {name: service.hits for name, service in outside.items()}
-    if role == 'lan' and action in ('route', 'echo', 'echo6', 'udp', 'udp6',
+    if role == 'lan' and action in ('route', 'route6', 'echo', 'echo6', 'udp', 'udp6',
                                     'direct', 'direct6', 'direct_udp', 'direct_udp6'):
         return client(action)
     raise ValueError('unsupported lab operation')
@@ -148,6 +150,9 @@ def worker(role, directory, control):
         tap = stack.enter_context(open('/dev/net/tun', 'r+b', buffering=0))
         # TUNSETIFF, IFF_TAP | IFF_NO_PI. No persistent device.
         fcntl.ioctl(tap, 0x400454ca, struct.pack('16sH22x', b'tap0', 0x1002))
+        # These private endpoints have fixed IPv6 addresses and gateways.
+        # Do not let guest advertisements replace the source or next hop.
+        Path('/proc/sys/net/ipv6/conf/tap0/accept_ra').write_text('0\n')
         ip('link', 'set', 'lo', 'up')
         ip('link', 'set', 'tap0', 'up')
         lan = role == 'lan'

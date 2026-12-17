@@ -64,6 +64,8 @@ class Network(unittest.TestCase):
                 self.assertEqual(socket.if_nameindex(), before)
                 self.assertEqual(lan.request('links'), ['lo', 'tap0'])
                 self.assertEqual(lan.request('route'), '192.168.1.1')
+                self.assertEqual(lan.request('route6'), '2001:db8:1::1')
+                self.assertEqual(lan.request('accept_ra'), 0)
                 with self.assertRaises(ValueError), ports(lan, lan):
                     self.fail("duplicate port accepted")
                 with self.assertRaises(ValueError):
