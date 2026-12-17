@@ -6,6 +6,7 @@
 'require minos.access as accessPanel';
 'require minos.adoption as adoption';
 'require minos.trial as trial';
+'require minos.setup as commissioning';
 
 const access = rpc.declare({
 	object: 'session', method: 'access', params: ['scope', 'object', 'function'], reject: true
@@ -28,7 +29,38 @@ const cancel = rpc.declare({ object: 'minos', method: 'cancel', params: ['tab', 
 
 const setup = rpc.declare({ object: 'minos', method: 'setup', reject: true });
 
+const ownerMethods = Object.fromEntries(['setup_review', 'setup_poll', 'setup_cancel', 'setup_confirm', 'setup_finish']
+	.map(method => [method, rpc.declare({ object:'minos', method, params:['tab','payload'], reject:true })]));
+
 function setupPanel() {
+	let validUntil = 0, tab, checking = false, active = false;
+	const button = E('button', { type: 'button', class: 'btn cbi-button', click: check }, 'Проверить систему');
+	const outcome = E('p', { role:'status', hidden:true });
+	const live = () => !node.hidden && !document.hidden && Date.now() < validUntil;
+	function busy(state) {
+		active = state;
+		button.disabled = active || checking;
+	}
+	async function authorize() {
+		const rights = await Promise.all(Object.keys(ownerMethods).map(method => bounded(access('ubus','minos',method))));
+		if (!live() || !rights.every(r => r?.access === true)) throw 'denied';
+	}
+	function receipt(confirmed) {
+		outcome.hidden = false;
+		outcome.textContent = confirmed
+			? 'План сохранён. После перезагрузки проверьте состояние Minos. До успешного запуска защита не подтверждена.'
+			: 'Результат записи неизвестен. Проверьте систему перед повторной настройкой.';
+		output.textContent = '';
+	}
+	const form = commissioning.create({
+		live, authorize, busy,
+		call(method,body) {
+			if (!tab || !live() || !Object.hasOwn(ownerMethods,method)) throw 'denied';
+			return request(ownerMethods[method],tab,JSON.stringify(body));
+		},
+		done: () => receipt(true),
+		pending: () => receipt(false)
+	});
 	const messages = new Map(Object.entries({
 		eligible: 'Предварительная проверка пройдена. Защита ещё не включена.',
 		wan_change: 'Перед включением защиты потребуется изменить автозапуск WAN.',
@@ -43,41 +75,79 @@ function setupPanel() {
 	}));
 	let generation = 0, timer;
 	const output = E('p', { role: 'status' });
-	const button = E('button', { type: 'button', class: 'btn cbi-button', click: check }, 'Проверить систему');
 	const node = E('section', { id: 'minos-setup' }, [
 		E('h3', {}, 'Первый запуск Minos'),
 		E('p', {}, 'Проверка сети и компонентов не меняет настройки и не включает защиту.'),
-		button, output
+		button, outcome, output, form.node
 	]);
 	function reset() {
 		generation++;
 		window.clearTimeout(timer);
-		button.disabled = false;
+		checking = false;
+		form.reset();
 		output.textContent = '';
 	}
 	function check() {
-		if (node.hidden || button.disabled || document.hidden) return;
+		if (!live() || active || checking) return;
 		reset();
-		button.disabled = true;
+		checking = button.disabled = true;
 		output.textContent = 'Проверяем систему…';
 		const ticket = generation, until = Date.now() + 15000;
+		function close(text) {
+			checking = false;
+			button.disabled = active;
+			output.textContent = text;
+			if (text) timer = window.setTimeout(reset, 5000);
+		}
+		function fresh() {
+			if (ticket !== generation) return false;
+			if (live() && Date.now() < until) return true;
+			close('Время проверки истекло. Повторите проверку.');
+			return false;
+		}
 		async function read() {
+			if (!fresh()) return;
 			let reply;
 			try { reply = await request(setup); }
 			catch (_) { reply = null; }
-			if (ticket !== generation || document.hidden) return;
-			const code = reply && Object.keys(reply).length === 1 && Date.now() < until && reply.setup;
+			if (!fresh()) return;
+			const code = reply && Object.keys(reply).length === 1 && reply.setup;
 			if (code === 'checking') {
 				timer = window.setTimeout(read, 500);
 				return;
 			}
-			button.disabled = false;
-			output.textContent = messages.get(code) || 'Не удалось проверить систему. Повторите проверку.';
-			timer = window.setTimeout(reset, 5000);
+			if (code === 'staged') {
+				close('');
+				receipt(true);
+				return;
+			}
+			// A cached eligibility sample may predate a write. Only a
+			// positive staging receipt can settle an uncertain outcome.
+			if (!outcome.hidden) {
+				close('Обновите страницу для новой проверки перед настройкой.');
+				return;
+			}
+			if (code === 'eligible' || code === 'wan_change') {
+				try {
+					await authorize();
+					if (!fresh()) return;
+					tab ||= Array.from(window.crypto.getRandomValues(new Uint8Array(16)),
+						n => n.toString(16).padStart(2,'0')).join('');
+					close('');
+					output.textContent = messages.get(code);
+					form.show(code === 'wan_change');
+				}
+				catch (_) {
+					if (fresh()) close(messages.get(code) + ' Для настройки нужны права владельца. Не удалось подтвердить права текущего сеанса.');
+				}
+				return;
+			}
+			close(messages.get(code) || 'Не удалось проверить систему. Повторите проверку.');
 		}
 		read();
 	}
-	return { node, update(data) {
+	return { node, update(data, expires) {
+		validUntil = expires || 0;
 		node.hidden = data?.blocker !== 'not_commissioned' || data.revision !== '0';
 		if (node.hidden) reset();
 	} };
@@ -754,7 +824,7 @@ return view.extend({
 			const remaining = Math.min(5000, expires - Date.now());
 			if (data && remaining > 0) {
 				panel.update(data);
-				first.update(data);
+				first.update(data,expires);
 				outage.update(data,expires);
 				rows.update(data,expires);
 				project.update(data,expires);

@@ -57,6 +57,7 @@ return baseclass.extend({
 		let current, running = false, denied = false, wanChange, timer, expiry;
 
 		function render() {
+			api.busy(running || !!current);
 			const review = current?.phase === 'review';
 			fields.hidden = start.hidden = denied || !!current;
 			url.disabled = ip.disabled = exclusive.disabled = running || !!current;
