@@ -1,13 +1,6 @@
 #![cfg(target_os = "linux")]
-use minos_core::dns::{observe, syntax, Config, Exception, Inventory, Proxy};
+use super::*;
 use observe::ProxyProcess;
-#[path = "../src/dns/openwrt.rs"]
-#[allow(
-    dead_code,
-    reason = "Private parser is compiled here without its transaction adapter callers."
-)]
-pub mod openwrt;
-use openwrt::*;
 use serde_json::{json, Value};
 
 fn manual() -> Value {
@@ -241,7 +234,7 @@ fn denies_unverified_local_routes_and_foreign_owners() {
 }
 #[test]
 fn bare_system_requires_explicit_approval() {
-    use minos_core::{
+    use crate::{
         dns::{preflight, Approval, Error},
         model::Resolver,
     };

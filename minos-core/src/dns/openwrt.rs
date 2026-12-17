@@ -2,6 +2,9 @@
 //! Assumes trusted root-owned package files, UCI libraries and a controller
 //! holding the writer lock. A double read detects drift across observation,
 //! but cannot exclude transient changes or prove loaded daemon state.
+#[cfg(test)]
+mod contracts;
+
 use super::{
     observe::{self, ProxyProcess},
     syntax, Config, Exception, Inventory, Proxy,
