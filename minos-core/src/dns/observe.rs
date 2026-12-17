@@ -186,7 +186,6 @@ impl Sources<'_> {
     // A package-triggered reload may atomically replace the generated
     // file while ujail still holds a bind mount of the unlinked inode.
     // Never generalize this to includes, linked copies or resolv files.
-    #[cfg(feature = "isolated-rescue")]
     fn generated_pair(&mut self, path: &str, host: File, jail: File) -> Check<String> {
         let a = host.metadata()?;
         let b = jail.metadata()?;
@@ -268,14 +267,11 @@ impl Sources<'_> {
     }
     fn configuration(&mut self, instance: &str) -> Check<Configuration> {
         let path = format!("/var/etc/dnsmasq.conf.{instance}");
-        #[cfg(feature = "isolated-rescue")]
         let contents = self.generated_pair(
             &path,
             Self::view(&self.host, &path)?,
             Self::view(&self.jail, &path)?,
         )?;
-        #[cfg(not(feature = "isolated-rescue"))]
-        let contents = self.text(&path)?;
         let parsed = syntax::parse(&contents)?;
         let servers = match parsed.resolv_file.as_deref() {
             Some(path @ "/tmp/resolv.conf.d/resolv.conf.auto") => {
@@ -668,7 +664,6 @@ pub(super) fn stable(mut read: impl FnMut() -> Check<Snapshot>) -> Check<Snapsho
 }
 
 #[test]
-#[cfg(feature = "isolated-rescue")]
 fn only_detached_identical_generated_dnsmasq_text_is_acceptable() {
     let root = std::env::temp_dir().join(format!("minos-jail-{}", std::process::id()));
     fs::create_dir(&root).unwrap();
@@ -690,6 +685,7 @@ fn only_detached_identical_generated_dnsmasq_text_is_acceptable() {
             remaining: budget,
         };
         sources.generated_pair("/var/etc/dnsmasq.conf.cfg01411c", host, jail)?;
+        assert_eq!(sources.remaining, 0);
         Ok::<_, ObserveError>((generation, keep))
     };
     assert!(pinned_pair("no-resolv\n", false, 20).is_err());

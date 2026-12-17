@@ -209,7 +209,7 @@ impl Platform {
         if self.lease.installation.is_some() {
             system_resolver()?;
         }
-        dns()
+        dns().inspect_err(|_| eprintln!("minos: DNS localhost probe"))
     }
 
     #[cfg(feature = "isolated-rescue")]

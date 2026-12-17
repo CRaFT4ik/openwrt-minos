@@ -14,33 +14,35 @@ pub(super) fn product_grant(e: Error) -> ActivationBlocker {
 }
 pub(super) fn system_resolver() -> Result<()> {
     use crate::dns::{self, openwrt};
-    let snapshot = verified(openwrt::capture())?;
+    let snapshot = verified(
+        openwrt::capture().inspect_err(|reason| eprintln!("minos: DNS observation {reason:?}")),
+    )?;
     // The commissioning owner guarantees no foreign DNS redirects or
     // unguarded resolver changes. Verify the selected system path independently.
-    let report = verified(snapshot.report(openwrt::Attestation {
-        generation: 1,
-        guarded_restart: true,
-        firewall: openwrt::Firewall::Clear,
-        exclusive: true,
-    }))?;
-    let inventory = &report.inventory;
-    require(
-        inventory
-            .active
-            .domains
-            .iter()
-            .all(|domain| domain.target.is_none()),
+    let report = verified(
+        snapshot
+            .report(openwrt::Attestation {
+                generation: 1,
+                guarded_restart: true,
+                firewall: openwrt::Firewall::Clear,
+                exclusive: true,
+            })
+            .inspect_err(|reason| eprintln!("minos: DNS settings {reason:?}")),
     )?;
+    let inventory = &report.inventory;
+    if inventory.active.domains.iter().any(|d| d.target.is_some()) {
+        eprintln!("minos: DNS custom upstream");
+        return Err(invalid());
+    }
     let approval = dns::Approval {
         domains: inventory.active.domains.clone(),
         system_confirmed: true,
         guarded: false,
     };
-    verified(dns::preflight(
-        &crate::model::Resolver::System,
-        &approval,
-        inventory,
-    ))?;
+    verified(
+        dns::preflight(&crate::model::Resolver::System, &approval, inventory)
+            .inspect_err(|reason| eprintln!("minos: DNS selection {reason:?}")),
+    )?;
     Ok(())
 }
 
