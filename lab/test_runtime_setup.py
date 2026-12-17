@@ -1,4 +1,4 @@
-"""Verify the read-only setup RPC on a disposable ARM OpenWrt installation."""
+"""Verify first-install review, staging and activation on a disposable ARM OpenWrt installation."""
 import json
 import secrets
 import shlex
@@ -6,10 +6,10 @@ import sys
 
 from arm_guest import guest
 from test_runtime_apk import inputs
-from test_runtime_boot import STATIC_STANDBY
+from test_runtime_boot import STATIC_STANDBY, VERIFY
 
 
-def review_checks():
+def review_checks(stage=False, wan=False):
     tab, other, operation = (secrets.token_hex(16) for _ in range(3))
 
     def call(method, scope=tab, **params):
@@ -18,7 +18,7 @@ def review_checks():
         return "ubus call minos setup_" + method + " " + shlex.quote(env).replace(
             'SESSION', """'"$session"'""") + " >/tmp/proposal"
 
-    return f"""
+    reviewed = f"""
 session=$(ubus call session create '{{"timeout":120}}' | jsonfilter -e '@.ubus_rpc_session')
 test "${{#session}}" = 32
 {call("review", url="https://209.0.0.4:9443/health", exclusive=True)}
@@ -43,8 +43,51 @@ for i in $(seq 1 30); do
 done
 test "${{#review}}" = 32
 test "$review" != "{operation}"
-test "$(jsonfilter -i /tmp/proposal -e '@.result.wan_change')" = false
+test "$(jsonfilter -i /tmp/proposal -e '@.result.wan_change')" = {str(wan).lower()}
 if grep -q '209.0.0.4' /tmp/proposal; then exit 1; fi
+"""
+    if stage:
+        return reviewed + f"""
+{call("confirm",review="REVIEW",exclusive=True,wan_change=wan)}
+test "$(jsonfilter -i /tmp/proposal -e '@.result.staged')" = false
+{call("finish",other,review="REVIEW")}
+test "$(jsonfilter -i /tmp/proposal -e '@.error')" = expired_edit
+for i in $(seq 1 32); do
+ {call("finish",review="REVIEW")}
+ if grep -q '"error"' /tmp/proposal; then
+  jsonfilter -i /tmp/proposal -e '@.error' | sed 's/^/SAMPLE finish /'
+  exit 1
+ fi
+ test "$(jsonfilter -i /tmp/proposal -e '@.result.operation')" = "{operation}"
+ staged=$(jsonfilter -i /tmp/proposal -e '@.result.staged')
+ test "$staged" = true && break
+ sleep 1
+done
+test "$staged" = true
+test -s /etc/minos/first-install
+test ! -e /etc/minos/runtime.json
+test ! -e /tmp/minos-rescue
+test -L /etc/rc.d/S13minos-rescue
+test -L /etc/rc.d/K89minos-rescue
+/etc/init.d/minos-rescue enabled
+sha256sum /etc/minos/first-install >/tmp/receipt
+{call("finish",review="REVIEW")}
+test "$(jsonfilter -i /tmp/proposal -e '@.result.staged')" = true
+for i in $(seq 1 15); do
+ ubus call minos setup >/tmp/setup
+ result=$(jsonfilter -i /tmp/setup -e '@.result.setup')
+ test "$result" = checking || break
+ sleep 1
+done
+test "$result" = staged
+sha256sum -c /tmp/receipt
+sha256sum -c /tmp/original
+test "$(uci get minos_rescue.main.enabled)" = 0
+echo 'SAMPLE staged with unchanged live UCI'
+sync
+echo 'TEST=> staged'
+""".replace("REVIEW", """'"$review"'""")
+    return reviewed + f"""
 {call("cancel")}
 grep -q 'result' /tmp/proposal
 {call("poll")}
@@ -53,7 +96,7 @@ echo 'SAMPLE setup review isolated to one session and tab, then revoked'
 """
 
 
-CHECK = r"""set -e
+INITIAL = r"""set -e
 ubus wait_for network.interface.lan minos
 for i in $(seq 1 30); do
  ubus call network.interface.lan status >/tmp/lan-status
@@ -86,23 +129,74 @@ for i in $(seq 1 20); do
  sleep 1
 done
 echo "SAMPLE setup $result"
-test "$result" = eligible
-""" + review_checks() + r"""
+"""
+CHECK = INITIAL + 'test "$result" = eligible\n' + review_checks() + r"""
 snapshot >/tmp/after
 test "$(sha256sum </tmp/before)" = "$(sha256sum </tmp/after)"
 test "$(uci get minos_rescue.main.enabled)" = 0
 test "$(uci get network.wan.auto)" = 0
-ubus call minos status >/tmp/status
+for i in $(seq 1 30); do
+ ubus call minos status >/tmp/status && grep -q '"blocker"' /tmp/status && break
+ sleep 1
+done
+sed 's/^/SAMPLE /' /tmp/status
 test "$(jsonfilter -i /tmp/status -e '@.result.blocker')" = not_commissioned
 test "$(jsonfilter -i /tmp/status -e '@.result.revision')" = 0
 echo 'TEST=> checked standby'
 """
 
 
-def main(kernel, image, feed, key):
+def stage_checks(wan=False):
+    expected = "wan_change" if wan else "eligible"
+    return INITIAL + f'test "$result" = {expected}\n' + (
+        "sha256sum /etc/config/network /etc/config/minos_rescue /etc/config/firewall "
+        "/etc/config/dhcp /etc/minos/state /etc/minos/runtime-new >/tmp/original\n"
+    ) + review_checks(True, wan)
+
+
+def main(kernel, image, feed, key, mode=None):
+    if mode not in (None, "--stage", "--stage-wan", "--drift"):
+        raise SystemExit("unknown mode")
+    wan = mode == "--stage-wan"
     prepare = STATIC_STANDBY + "sync\necho 'TEST=> static standby'\n"
+    if wan:
+        prepare = prepare.replace("option auto '0'", "option auto '1'")
+    check, checkpoint, after = CHECK, b"TEST=> checked standby", []
+    if mode:
+        check = stage_checks(wan)
+        checkpoint = b"TEST=> staged"
+        verify = VERIFY + """
+test ! -e /etc/minos/first-install
+test -s /etc/minos/runtime.json
+test "$(uci get network.wan.auto)" = 0
+test "$(uci get minos_rescue.main.enabled)" = 1
+echo 'TEST=> commissioned'
+"""
+        if mode == "--drift":
+            check = check.replace("echo 'TEST=> staged'", """echo '# later administrator edit' >> /etc/config/network
+sha256sum /etc/config/network /etc/config/minos_rescue /etc/minos/first-install >/root/checksums
+sync
+echo 'TEST=> staged'""")
+            verify = """set -e
+ubus wait_for network.interface.lan minos
+sha256sum -c /root/checksums
+test ! -e /etc/minos/runtime.json
+test "$(uci get minos_rescue.main.enabled)" = 0
+test "$(uci get network.wan.auto)" = 0
+for i in $(seq 1 30); do
+ ubus call minos status >/tmp/status && grep -q '"blocker"' /tmp/status && break
+ sleep 1
+done
+sed 's/^/SAMPLE /' /tmp/status
+test "$(jsonfilter -i /tmp/status -e '@.result.blocker')" = not_commissioned
+echo 'SAMPLE changed network rejected, plan and UCI preserved'
+echo 'TEST=> refused'
+"""
+            after.append((verify, b"TEST=> refused"))
+        else:
+            after.append((verify, b"TEST=> commissioned"))
     guest(kernel, image, prepare, b"TEST=> static standby", inputs(feed, key),
-          recovery=(CHECK, b"TEST=> checked standby"))
+          recovery=(check, checkpoint), subsequent=after)
 
 
 if __name__ == "__main__":

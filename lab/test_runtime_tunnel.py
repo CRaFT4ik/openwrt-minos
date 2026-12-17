@@ -17,7 +17,8 @@ import time
 from arm_guest import guest, until
 from arm_network import Segment, ports
 from test_runtime_apk import inputs
-from test_runtime_boot import PREPARE, VERIFY
+from test_runtime_boot import STATIC_STANDBY, VERIFY
+from test_runtime_setup import stage_checks
 
 
 def proposals(peer):
@@ -229,18 +230,19 @@ def main(kernel, image, feed, key, repo, mode=None):
         packages.append((stop, 'stop-transit'))
         if peer['health'] != 'https://209.0.0.4:9443/health':
             raise ValueError('unexpected probe URL')
-        prepare = PREPARE.replace('test -d /usr/share/xray', '''test -d /usr/share/xray
-cat /tmp/ca.pem >> /etc/ssl/certs/ca-certificates.crt''').replace(
-            '"exclusive":true,', '"exclusive":true,"probe":{"url":"' + peer['health'] + '"},')
-        # Permit only the synthetic WAN endpoint on this private copy.
-        prepare = prepare.replace('uci set minos_rescue.main.enabled=1', '''uci set firewall.lab=rule
+        prepare = STATIC_STANDBY + r"""
+cat /tmp/ca.pem >> /etc/ssl/certs/ca-certificates.crt
+# Permit only the synthetic WAN endpoint on this private copy.
+uci set firewall.lab=rule
 uci set firewall.lab.src=wan
 uci set firewall.lab.src_ip=198.51.100.2
 uci set firewall.lab.proto=tcp
 uci set firewall.lab.dest_port=22
 uci set firewall.lab.target=ACCEPT
 uci commit firewall
-uci set minos_rescue.main.enabled=1''')
+sync
+echo 'TEST=> prepared'
+"""
 
         def traffic(proc):
             for action, expected in (("echo", 6000), ("echo6", 6000), ("udp", 1100), ("udp6", 1100)):
@@ -273,7 +275,8 @@ uci set minos_rescue.main.enabled=1''')
             print("SAMPLE WAN SSH greeting after Xray exit", flush=True)
 
         guest(kernel, image, prepare, b'TEST=> prepared', packages,
-              recovery=(connected(peer, mode == '--disarm'), b'TEST=> vpn'),
+              recovery=(stage_checks(), b'TEST=> staged'),
+              subsequent=[(connected(peer, mode == '--disarm'), b'TEST=> vpn')],
               port_factory=partial(ports, lan, wan), after=traffic)
 
 
