@@ -2,7 +2,7 @@
 //! read and the independent candidate check run on a single bounded worker.
 //! The caller owns current ACL, standby and factory-selector admission.
 use super::{
-    commission::{Review, Slot, Source},
+    commission::{Observed, Review, Slot, Source},
     decode, now,
     transport::token,
     Error::{self, *},
@@ -38,9 +38,22 @@ struct Key {
     operation: String,
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Confirm {
+    operation: String,
+    review: String,
+    exclusive: bool,
+    wan_change: bool,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Finish {
+    operation: String,
+    review: String,
+}
+
 struct Prepared<S> {
-    // Keep the exact private input, digest and scope together to allow
-    // revocation until expiry. No spend method exists on this interface.
     slot: Slot<S>,
     review: Review,
     finished: Duration,
@@ -50,6 +63,7 @@ struct Job<S> {
     scope: Scope,
     expires: Duration,
     cancelled: Arc<AtomicBool>,
+    done: Option<Result<(), Error>>,
     result: Option<Result<Prepared<S>, Error>>,
 }
 impl<S> Job<S> {
@@ -66,24 +80,29 @@ impl<S> Job<S> {
         })
     }
 }
-pub(super) struct Reviews<S = Eligibility> {
+pub(super) struct Reviews<S: Source = Eligibility> {
     active: Option<Job<S>>,
     worker: Option<JoinHandle<Result<Prepared<S>, Error>>>,
+    check: Option<JoinHandle<Result<Observed<S>, Error>>>,
     used: HashMap<String, Duration>,
 }
-impl<S> Default for Reviews<S> {
+impl<S: Source> Default for Reviews<S> {
     fn default() -> Self {
         Self {
             active: None,
             worker: None,
+            check: None,
             used: HashMap::new(),
         }
     }
 }
-impl<S> Drop for Reviews<S> {
+impl<S: Source> Drop for Reviews<S> {
     fn drop(&mut self) {
         if let Some(job) = self.active.take() {
             job.cancelled.store(true, Ordering::Release);
+        }
+        if let Some(worker) = self.check.take() {
+            let _ = worker.join();
         }
         if let Some(worker) = self.worker.take() {
             let _ = worker.join();
@@ -118,6 +137,9 @@ impl<S: Source + Send + Sync + 'static> Reviews<S> {
         if self.active.as_ref().is_some_and(|job| at >= job.expires) {
             self.clear();
         }
+        if self.active.is_none() && self.check.as_ref().is_some_and(JoinHandle::is_finished) {
+            let _ = self.check.take().unwrap().join();
+        }
         // A cancelled reader holds the only permit until it has exited.
         if self.worker.as_ref().is_some_and(JoinHandle::is_finished) {
             let done = self
@@ -140,6 +162,110 @@ impl<S: Source + Send + Sync + 'static> Reviews<S> {
                 }));
             }
         }
+    }
+
+    // The second worker can only observe. A fresh authorized Finish on
+    // this same serialized controller is the sole consumer of its result.
+    pub(super) fn confirm_request(
+        &mut self,
+        method: Method,
+        scope: Scope,
+        payload: &[u8],
+        end: Duration,
+        stage: impl FnOnce(S, S::Candidate, Duration) -> Result<(), Error>,
+    ) -> Result<Reply, Error>
+    where
+        S::Candidate: Send + 'static,
+    {
+        if scope == [0; 32] {
+            return Err(Denied);
+        }
+        let (operation, review, ack) = match method {
+            Method::SetupConfirm => {
+                let r: Confirm = decode(payload)?;
+                (r.operation, r.review, Some((r.exclusive, r.wan_change)))
+            }
+            Method::SetupFinish => {
+                let r: Finish = decode(payload)?;
+                (r.operation, r.review, None)
+            }
+            _ => return Err(Denied),
+        };
+        token(Some(&operation)).map_err(|_| Malformed)?;
+        token(Some(&review)).map_err(|_| Malformed)?;
+        self.prune(now()?);
+        if now()? >= end {
+            return Err(Unavailable);
+        }
+        let job = self
+            .active
+            .as_mut()
+            .filter(|j| j.scope == scope && j.operation == operation)
+            .ok_or(ExpiredEdit)?;
+        let p = job
+            .result
+            .as_mut()
+            .and_then(|v| v.as_mut().ok())
+            .filter(|p| p.review.id == review)
+            .ok_or(ExpiredEdit)?;
+        let expires = job.expires;
+        if now()? >= expires {
+            return Err(ExpiredEdit);
+        }
+        let reply = |staged| Reply::SetupConfirm { operation, staged };
+        if let Some((exclusive, wan_change)) = ack {
+            if self.check.is_some() || job.done.is_some() {
+                return Err(ExpiredEdit);
+            }
+            let work = match p.slot.confirm(scope, &review, exclusive, wan_change) {
+                Ok(work) => work,
+                Err(e) => {
+                    self.clear();
+                    return Err(e);
+                }
+            };
+            let cancelled = job.cancelled.clone();
+            let spawn = Builder::new().spawn(move || {
+                if cancelled.load(Ordering::Acquire) || now()? >= expires {
+                    return Err(ExpiredEdit);
+                }
+                let result = work.observe();
+                if cancelled.load(Ordering::Acquire) || now()? >= expires {
+                    return Err(ExpiredEdit);
+                }
+                Ok(result)
+            });
+            match spawn {
+                Ok(worker) => self.check = Some(worker),
+                Err(e) => {
+                    self.clear();
+                    return Err(e.into());
+                }
+            }
+            return Ok(reply(false));
+        }
+        if let Some(result) = job.done {
+            return result.map(|()| reply(true));
+        }
+        if !self.check.as_ref().ok_or(ExpiredEdit)?.is_finished() {
+            return Ok(reply(false));
+        }
+        let worker = self.check.take().ok_or(ExpiredEdit)?;
+        let result = (|| {
+            let observed = worker.join().map_err(|_| Unavailable)??;
+            let commit = p.slot.finish(scope, observed)?;
+            let (expected, candidate, until) = p.slot.take(scope, commit)?.into_parts()?;
+            let deadline = end.min(expires).min(until);
+            if now()? >= deadline {
+                return Err(ExpiredEdit);
+            }
+            stage(expected, candidate, deadline)
+        })();
+        p.slot.clear();
+        // Keep only an expiring receipt. No second call to the writer,
+        // including after ambiguous failures or a dropped response.
+        job.done = Some(result);
+        result.map(|()| reply(true))
     }
 
     fn request_with(
@@ -171,6 +297,8 @@ impl<S: Source + Send + Sync + 'static> Reviews<S> {
                     return Err(ExpiredEdit);
                 }
                 if self.worker.is_some()
+                    || self.check.is_some()
+                    || self.active.as_ref().is_some_and(|j| j.done.is_some())
                     || self.used.len() >= 64
                     || self.active.as_ref().is_some_and(|j| j.scope != scope)
                 {
@@ -188,6 +316,7 @@ impl<S: Source + Send + Sync + 'static> Reviews<S> {
                     expires,
                     cancelled: cancelled.clone(),
                     result: None,
+                    done: None,
                 };
                 let reply = job.reply()?;
                 self.clear();
@@ -239,10 +368,16 @@ impl<S: Source + Send + Sync + 'static> Reviews<S> {
                 if at >= job.expires {
                     return Err(ExpiredEdit);
                 }
+                if job.done.is_some() {
+                    return Err(ExpiredEdit);
+                }
                 if method == Method::SetupCancel {
                     self.clear();
                     Ok(Reply::Cancelled {})
                 } else {
+                    if self.check.is_some() {
+                        return Err(ExpiredEdit);
+                    }
                     job.reply()
                 }
             }
@@ -311,6 +446,248 @@ mod tests {
             s.prune(now().unwrap());
             assert!(Instant::now() < end);
             std::thread::yield_now();
+        }
+    }
+
+    fn ready() -> (Reviews<Evidence>, String) {
+        let mut s = Reviews::default();
+        start(&mut s, OWNER, OP).unwrap();
+        join(&mut s);
+        let Reply::SetupReview {
+            review: Some(review),
+            ..
+        } = request(&mut s, OWNER, Method::SetupPoll, OP).unwrap()
+        else {
+            panic!()
+        };
+        (s, review)
+    }
+
+    fn key(review: &str) -> Vec<u8> {
+        json!({"operation":OP,"review":review})
+            .to_string()
+            .into_bytes()
+    }
+    fn consent(review: &str, wan: bool) -> Vec<u8> {
+        json!({"operation":OP,"review":review,"exclusive":true,"wan_change":wan})
+            .to_string()
+            .into_bytes()
+    }
+    fn confirm(s: &mut Reviews<Evidence>, review: &str) {
+        assert!(
+            matches!(s.confirm_request(Method::SetupConfirm,OWNER,&consent(review,true),end(),|_,_,_|panic!()),Ok(Reply::SetupConfirm{operation,staged:false}) if operation==OP)
+        );
+    }
+    fn wait(s: &Reviews<Evidence>) {
+        let by = Instant::now() + Duration::from_secs(2);
+        while !s.check.as_ref().unwrap().is_finished() {
+            assert!(Instant::now() < by);
+            std::thread::yield_now();
+        }
+    }
+
+    #[test]
+    fn only_fresh_finish_may_stage_and_repeats_recover_the_same_outcome() {
+        for outcome in [Ok(()), Err(Uncertain)] {
+            let (mut s, id) = ready();
+            for (m, scope, data) in [
+                (Method::SetupFinish, OWNER, key(&id)),
+                (Method::SetupConfirm, OTHER, consent(&id, true)),
+                (Method::SetupConfirm, OWNER, consent(NEXT, true)),
+                (Method::SetupConfirm, OWNER, key(&id)),
+            ] {
+                assert!(s
+                    .confirm_request(m, scope, &data, end(), |_, _, _| panic!())
+                    .is_err());
+            }
+            confirm(&mut s, &id);
+            wait(&s);
+            s.prune(now().unwrap());
+            assert!(s
+                .confirm_request(
+                    Method::SetupConfirm,
+                    OWNER,
+                    &consent(&id, true),
+                    end(),
+                    |_, _, _| panic!()
+                )
+                .is_err());
+            let mut called = false;
+            for duplicate in [false, true] {
+                for (scope, data, deadline) in [
+                    (OTHER, key(&id), end()),
+                    (OWNER, key(NEXT), end()),
+                    (OWNER, consent(&id, true), end()),
+                    (OWNER, key(&id), Duration::ZERO),
+                    (
+                        OWNER,
+                        json!({"operation":NEXT,"review":id})
+                            .to_string()
+                            .into_bytes(),
+                        end(),
+                    ),
+                ] {
+                    assert!(s
+                        .confirm_request(
+                            Method::SetupFinish,
+                            scope,
+                            &data,
+                            deadline,
+                            |_, _, _| panic!()
+                        )
+                        .is_err());
+                }
+                let deadline = end();
+                let result = s.confirm_request(
+                    Method::SetupFinish,
+                    OWNER,
+                    &key(&id),
+                    deadline,
+                    |e, c, t| {
+                        assert!(!duplicate && !called);
+                        assert!(e.0);
+                        assert_eq!(c, [7; 32]);
+                        assert_eq!(t, deadline);
+                        called = true;
+                        outcome
+                    },
+                );
+                assert!(called);
+                if outcome.is_ok() {
+                    assert!(
+                        matches!(result,Ok(Reply::SetupConfirm{operation,staged:true}) if operation==OP)
+                    );
+                } else {
+                    assert!(matches!(result, Err(Uncertain)));
+                }
+                assert!(request(&mut s, OWNER, Method::SetupCancel, OP).is_err());
+                assert!(start(&mut s, OWNER, NEXT).is_err());
+            }
+        }
+    }
+    #[test]
+    fn confirming_is_revocable_and_a_late_result_grants_nothing() {
+        for mode in 0..4 {
+            let (mut s, id) = ready();
+            if mode == 0 {
+                assert!(matches!(
+                    s.confirm_request(
+                        Method::SetupConfirm,
+                        OWNER,
+                        &consent(&id, false),
+                        end(),
+                        |_, _, _| panic!()
+                    ),
+                    Err(Denied)
+                ));
+                assert!(s
+                    .confirm_request(
+                        Method::SetupConfirm,
+                        OWNER,
+                        &consent(&id, true),
+                        end(),
+                        |_, _, _| panic!()
+                    )
+                    .is_err());
+            } else {
+                confirm(&mut s, &id);
+                wait(&s);
+                match mode {
+                    1 => {
+                        request(&mut s, OWNER, Method::SetupCancel, OP).unwrap();
+                    }
+                    2 => s.prune(now().unwrap() + REVIEW),
+                    _ => s.clear(),
+                }
+            }
+            assert!(s
+                .confirm_request(
+                    Method::SetupFinish,
+                    OWNER,
+                    &key(&id),
+                    end(),
+                    |_, _, _| panic!()
+                )
+                .is_err());
+        }
+    }
+
+    #[test]
+    fn pending_finish_does_not_wait_or_consume_and_late_cancel_wins() {
+        let (mut s, id) = ready();
+        confirm(&mut s, &id);
+        let reader = s.check.take().unwrap();
+        let (send, recv) = mpsc::channel();
+        s.check = Some(std::thread::spawn(move || {
+            recv.recv_timeout(Duration::from_secs(2))
+                .map_err(|_| Unavailable)?;
+            reader.join().unwrap()
+        }));
+        let poll = s.confirm_request(
+            Method::SetupFinish,
+            OWNER,
+            &key(&id),
+            end(),
+            |_, _, _| panic!(),
+        );
+        assert!(matches!(
+            poll,
+            Ok(Reply::SetupConfirm { staged: false, .. })
+        ));
+        assert!(request(&mut s, OWNER, Method::SetupPoll, OP).is_err());
+        assert!(request(&mut s, OTHER, Method::SetupCancel, OP).is_err());
+        request(&mut s, OWNER, Method::SetupCancel, OP).unwrap();
+        assert!(start(&mut s, OWNER, NEXT).is_err());
+        send.send(()).unwrap();
+        wait(&s);
+        assert!(s
+            .confirm_request(
+                Method::SetupFinish,
+                OWNER,
+                &key(&id),
+                end(),
+                |_, _, _| panic!()
+            )
+            .is_err());
+        start(&mut s, OWNER, NEXT).unwrap();
+    }
+    #[test]
+    fn earlier_review_and_observation_expiry_cap_writer_and_receipt() {
+        for short in [false, true] {
+            let (mut s, id) = ready();
+            if short {
+                s.active.as_mut().unwrap().expires = end();
+            }
+            let expiry = s.active.as_ref().unwrap().expires;
+            confirm(&mut s, &id);
+            wait(&s);
+            let ceiling = now().unwrap() + OBSERVATION;
+            let response = s
+                .confirm_request(
+                    Method::SetupFinish,
+                    OWNER,
+                    &key(&id),
+                    now().unwrap() + REVIEW,
+                    |_, _, limit| {
+                        assert!(limit <= ceiling && limit <= expiry);
+                        if short {
+                            assert_eq!(limit, expiry);
+                        }
+                        Ok(())
+                    },
+                )
+                .unwrap();
+            assert!(matches!(response, Reply::SetupConfirm { staged: true, .. }));
+            s.prune(expiry);
+            assert!(s
+                .confirm_request(
+                    Method::SetupFinish,
+                    OWNER,
+                    &key(&id),
+                    end(),
+                    |_, _, _| panic!()
+                )
+                .is_err());
         }
     }
 
