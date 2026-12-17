@@ -123,6 +123,10 @@ def check_dns(directory, dns):
             assert reader.read(6)[5] == 0x83
     assert dns.snapshot() == dict(direct=[1, 1, 1], tunnel=[0, 1, 0], wrong=2,
                                   udp53=1, tcp53=1, leaks=2, local=6), dns.snapshot()
+    rows = dns.plain_questions()
+    assert [row["path"] for row in rows] == ["udp53", "tcp53"]
+    assert all(row["source"] == arm_peer.WAN and row["port"] > 0
+               and row["name"] == "private.minos.test" and row["qtype"] == 1 for row in rows)
 
 
 def exercise(directory):

@@ -1,6 +1,7 @@
 """Exercise Minos' disconnected QEMU network without an OpenWrt image."""
 from pathlib import Path
 import errno
+import json
 import os
 import socket
 import signal
@@ -46,9 +47,30 @@ class Network(unittest.TestCase):
         dns.answer(local, "direct", 1)
         self.assertEqual(dns.snapshot()["local"], 1)
 
+    def test_plain_dns_trace_is_bounded_and_excludes_https(self):
+        dns = Counters()
+        header = bytes.fromhex("010001000001000000000000")
+        query = header + b"\x03ntp\x07example\0\0\x1c\0\1"
+        dns.answer(query, "direct", 1)
+        with patch("arm_doh.monotonic_ns", return_value=123456789):
+            dns.answer(query, "udp53", source=("198.51.100.1", 53222))
+        first = dns.plain_questions()
+        self.assertEqual(first, [dict(seq=1, monotonic_ms=123, path="udp53", source="198.51.100.1",
+                                      port=53222, name="ntp.example", qtype=28)])
+        dns.answer(b"bad", "tcp53", source=("198.51.100.1", 45678))
+        self.assertIsNone(dns.plain_questions()[-1]["name"])
+        self.assertEqual(len(first), 1)
+        long = header + (b"\x3f" + b"\xff"*63)*3 + b"\0\xff\xff\0\1"
+        for _ in range(20):
+            dns.answer(long, "udp53", source=("ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff", 65535))
+        rows = dns.plain_questions()
+        self.assertEqual([r["seq"] for r in rows], list(range(9, 23)))
+        self.assertLess(len(json.dumps(dict(value=rows))), 4096)
+
     @unittest.skipUnless(os.environ.get("MINOS_TOOLS"), "requires isolated Xray fixture")
     def test_wan_dns_witness_separate_from_bypass_counters(self):
         with tempfile.TemporaryDirectory() as tmp, Segment("wan", Path(tmp)) as wan:
+            self.assertEqual(wan.request("dns_plain_questions"), [])
             self.assertEqual(wan.request("dns"), dict(direct=[0, 0, 0], tunnel=[0, 0, 0],
                              wrong=0, udp53=0, tcp53=0, leaks=0, local=0))
             self.assertEqual(wan.request("hits"), dict(direct=0, direct6=0, direct_udp=0, direct_udp6=0))
@@ -132,6 +154,8 @@ class Network(unittest.TestCase):
                     lan.request('unexpected')
                 with self.assertRaises(ValueError):
                     lan.request('dns')
+                with self.assertRaises(ValueError):
+                    lan.request('dns_plain_questions')
             with self.assertRaises(OSError):
                 os.fstat(fd)
             self.assertEqual(lan.proc.returncode, 0)

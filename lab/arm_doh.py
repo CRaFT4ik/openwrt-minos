@@ -1,11 +1,14 @@
 """Non-recursive synthetic DNS witnesses inside arm_peer's private WAN only."""
 from base64 import b64decode
+from collections import deque
 from http.server import BaseHTTPRequestHandler
 import re
 import socket
 import socketserver
 import ssl
 from threading import Lock, Thread
+from time import monotonic_ns
+from urllib.parse import quote_from_bytes
 
 from arm_peer import ORIGIN, WAN, _wan
 
@@ -28,6 +31,8 @@ def negative_answer(packet):
 class Counters:
     def __init__(self):
         self.lock = Lock()
+        # Bound the independent trace to fit one 4096-byte control reply.
+        self.plain = deque(maxlen=14)
         self.counts = dict(direct=[0]*3, tunnel=[0]*3, wrong=0, udp53=0, tcp53=0, leaks=0, local=0)
 
     def snapshot(self):
@@ -38,11 +43,19 @@ class Counters:
         with self.lock:
             self.counts["wrong"] += 1
 
-    def answer(self, data, path, index=None):
+    def plain_questions(self):
+        with self.lock:
+            return [row.copy() for row in self.plain]
+
+    def answer(self, data, path, index=None, source=None):
         reply = negative_answer(data)
         with self.lock:
             if index is None:
                 self.counts[path] += 1
+                self.plain.append(dict(seq=self.counts["udp53"] + self.counts["tcp53"],
+                                       monotonic_ms=monotonic_ns() // 1_000_000, path=path,
+                                       source=source[0] if source else None, port=source[1] if source else None,
+                                       name=None, qtype=None))
             if not reply:
                 return None
             labels = []
@@ -51,6 +64,10 @@ class Counters:
                 end = offset + 1 + reply[offset]
                 labels.append(reply[offset+1:end].lower())
                 offset = end
+            if index is None:
+                name = ".".join(quote_from_bytes(label, safe="").replace(".", "%2E") for label in labels)
+                self.plain[-1].update(name=(name[:93] + "..." if len(name) > 96 else name or "."),
+                                      qtype=int.from_bytes(reply[-4:-2], "big"))
             if labels[-2:] not in ([b"minos", b"test"], [b"minos", b"example"]):
                 return reply
             if labels == [b"private", b"minos", b"test"]:
@@ -70,14 +87,14 @@ class _Plain(socketserver.BaseRequestHandler):
     def handle(self):
         if isinstance(self.request, tuple):
             data, transport = self.request
-            answer = self.server.dns.answer(data, "udp53")
+            answer = self.server.dns.answer(data, "udp53", source=self.client_address)
             if answer:
                 transport.sendto(answer, self.client_address)
             return
         self.request.settimeout(3)
         with self.request.makefile("rb") as reader:
             size = int.from_bytes(reader.read(2), "big")
-            answer = self.server.dns.answer(reader.read(size), "tcp53")
+            answer = self.server.dns.answer(reader.read(size), "tcp53", source=self.client_address)
             if answer:
                 self.request.sendall(len(answer).to_bytes(2, "big") + answer)
 
