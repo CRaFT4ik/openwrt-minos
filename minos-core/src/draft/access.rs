@@ -14,7 +14,7 @@ use std::net::IpAddr;
 
 #[derive(Clone, Copy, PartialEq, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
-enum Section {
+pub(crate) enum Section {
     Acls,
     Listeners,
     Profiles,
@@ -110,7 +110,7 @@ pub(super) fn some_object<'de, D: Deserializer<'de>, T: Deserialize<'de>>(
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Row {
-    section: Section,
+    pub(super) section: Section,
     op: Op,
     id: String,
     #[serde(

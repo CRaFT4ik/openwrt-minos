@@ -305,6 +305,24 @@ fn proxy(l: &crate::model::Listener) -> Result<()> {
     require(buf == [5, 0])
 }
 
+fn check_ports(confirmed: &Document, d: &Document) -> Result<()> {
+    let mut new_ports = Vec::new();
+    for l in &d.listeners {
+        if !confirmed.listeners.iter().any(|old| old.port == l.port) {
+            new_ports.push(l.port);
+        }
+    }
+    if d.router_vpn && !confirmed.router_vpn {
+        new_ports.push(17992);
+    }
+    if confirmed.nodes.is_empty() && !d.nodes.is_empty() {
+        new_ports.extend([24000, 25000]);
+    }
+    if !new_ports.is_empty() {
+        vacant(&new_ports)?;
+    }
+    Ok(())
+}
 fn vacant(ports: &[u16]) -> Result<()> {
     vacant_except(ports, &[])
 }
@@ -325,10 +343,11 @@ fn vacant_except(ports: &[u16], retained: &[u16]) -> Result<()> {
             let state = fields.nth(1).ok_or_else(invalid)?;
             if table.starts_with("udp") || state == "0A" {
                 let port = verified(u16::from_str_radix(port, 16))?;
-                require(
-                    !ports.contains(&port)
-                        || (table == "tcp" && ip == "0100007F" && retained.contains(&port)),
-                )?;
+                if ports.contains(&port)
+                    && !(table == "tcp" && ip == "0100007F" && retained.contains(&port))
+                {
+                    return Err(ErrorKind::AddrInUse.into());
+                }
             }
         }
     }
@@ -392,6 +411,28 @@ impl Environment for Platform {
             launch: true,
         })
     }
+    fn check_edit(
+        &self,
+        confirmed: &Document,
+        candidate: &Document,
+        inv: &topology::Inventory,
+    ) -> std::result::Result<(), crate::service::Error> {
+        use crate::service::Error as Refusal;
+        // No DNS query, engine launch or filesystem writes during review.
+        // Unsupported input must never select a socket to inspect.
+        if self.lease.installation.is_none() {
+            return Ok(());
+        }
+        if !self.admitted(candidate) {
+            return Err(Refusal::UnsupportedPolicy);
+        }
+        self.verify_target(candidate, inv)
+            .map_err(|_| Refusal::UnsupportedNodes)?;
+        check_ports(confirmed, candidate).map_err(|e| match e.kind() {
+            ErrorKind::AddrInUse => Refusal::PortBusy,
+            _ => Refusal::Unavailable,
+        })
+    }
     fn preflight(
         &self,
         confirmed: &Document,
@@ -399,21 +440,7 @@ impl Environment for Platform {
         inv: &topology::Inventory,
     ) -> Result<()> {
         self.verify_target(d, inv)?;
-        let mut new_ports = Vec::new();
-        for l in &d.listeners {
-            if !confirmed.listeners.iter().any(|old| old.port == l.port) {
-                new_ports.push(l.port);
-            }
-        }
-        if d.router_vpn && !confirmed.router_vpn {
-            new_ports.push(17992);
-        }
-        if confirmed.nodes.is_empty() && !d.nodes.is_empty() {
-            new_ports.extend([24000, 25000]);
-        }
-        if !new_ports.is_empty() {
-            vacant(&new_ports)?;
-        }
+        check_ports(confirmed, d)?;
         self.resolver()
     }
     fn measure(&self, d: &Document, pids: [Option<u32>; 2]) -> Result<[Option<Route>; 2]> {
@@ -675,6 +702,19 @@ pub(crate) fn open() -> Result<(Store, impl Runtime)> {
 mod tests {
     use super::*;
     use crate::model::{ListenerKind, Route};
+    #[test]
+    fn port_conflict_diagnostics_only_consider_new_ports() {
+        let socket = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let mut active = Document::default();
+        active.listeners[0].port = socket.local_addr().unwrap().port();
+        assert!(check_ports(&active, &active).is_ok());
+        let next = Document::default();
+        assert_eq!(
+            check_ports(&next, &active).unwrap_err().kind(),
+            ErrorKind::AddrInUse
+        );
+    }
+
     #[test]
     fn quiescence_covers_moved_and_retained_listener_ports() {
         let old = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();

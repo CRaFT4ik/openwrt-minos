@@ -61,12 +61,13 @@ print(reply.result.edit_id);
 """
 
 
+def envelope(item, tab):
+    raw = json.dumps(dict(tab=tab, payload=json.dumps(item), ubus_rpc_session='SESSION'))
+    return shlex.quote(raw).replace('SESSION', "'\"$session\"'").replace('EDITID', "'\"$edit\"'")
+
+
 def edit(payload, tab, target):
     base = int(payload['base_revision'])
-
-    def envelope(item):
-        raw = json.dumps(dict(tab=tab, payload=json.dumps(item), ubus_rpc_session='SESSION'))
-        return shlex.quote(raw).replace('SESSION', "'\"$session\"'").replace('EDITID', "'\"$edit\"'")
 
     disarm = payload['patch'] == {'kill_switch': False}
     warning = 'disarm_kill_switch' if disarm else 'access_change'
@@ -77,14 +78,14 @@ def edit(payload, tab, target):
     validate = 'ucode -e ' + shlex.quote(REVIEW_CHECK) + ' /tmp/review ' + shlex.quote(json.dumps(expected))
     return r"""
 for i in 1 2 3 4; do
- ubus call minos review """ + envelope(payload) + r""" >/tmp/review || :
+ ubus call minos review """ + envelope(payload, tab) + r""" >/tmp/review || :
  if grep -q edit_id /tmp/review; then break; fi
  jsonfilter -i /tmp/review -e '@.error'|sed 's/^/SAMPLE review /'
  sleep 2
 done
 edit=$(""" + validate + """)
 test "${#edit}" = 32
-ubus call minos submit """ + envelope(approve) + r""" >/tmp/submit || :
+ubus call minos submit """ + envelope(approve, tab) + r""" >/tmp/submit || :
 error=$(jsonfilter -i /tmp/submit -e '@.error' 2>/dev/null || :)
 case "$error" in
  ''|uncertain|unavailable) ;;
@@ -154,7 +155,55 @@ echo 'SAMPLE disarmed with unchanged engines and a fresh routing generation'
 """
 
 
-def listener_checks(tab):
+def refusal_checks(tab, node, move):
+    # This runs against a real controller after the first peer is live.
+    second = dict(section="node_details", op="insert", id="spare", index=1,
+                  value=dict(id="spare", kind="vless"))
+    dns = dict(section="dns_profiles", op="replace", id="local", value=dict(
+        id="local", resolver="system", intercept_53=False, block_853=True,
+        bootstrap=[], edns_subnet=None, hosts=[], fake_dns=False))
+
+    def patch(row, **extra):
+        return dict(version=1, base_revision="2", patch=dict(row=row), **extra)
+
+    def call(method, payload, expected):
+        return f"""
+ubus call minos {method} {envelope(payload, tab)} >/tmp/feedback
+actual=$(jsonfilter -i /tmp/feedback -e '@.error' || :)
+echo "SAMPLE {method} expected {expected} got $actual"
+test "$actual" = {expected}
+test -z "$(jsonfilter -i /tmp/feedback -e '@.result' || :)"
+"""
+    approve = dict(version=1, base_revision="2", edit_id="EDITID", acknowledge_access=True)
+    return (
+        call("review", patch(second, private=node["private"]), "unsupported_nodes")
+        + call("review", patch(dns), "unsupported_dns")
+        + f"""
+ubus call minos review {envelope(patch(move), tab)} >/tmp/preview
+edit=$(jsonfilter -i /tmp/preview -e '@.result.edit_id')
+test "${{#edit}}" = 32
+/tmp/minos-guest-control hold-port >/tmp/port-ready &
+holder=$!
+for i in $(seq 1 10); do
+ grep -q bound /tmp/port-ready && break
+ sleep 1
+done
+grep -q bound /tmp/port-ready
+"""
+        + call("submit", approve, "port_busy")
+        + call("submit", approve, "expired_edit")
+        + call("review", patch(move), "port_busy")
+        + """
+kill "$holder"
+wait "$holder" || :
+ubus call minos status >/tmp/status
+test "$(jsonfilter -i /tmp/status -e '@.result.revision')" = 2
+listener_ports 0
+"""
+    )
+
+
+def listener_checks(tab, node):
     mixed = dict(id='proxy', enabled=True, bind='127.0.0.1', port=11800,
                  kind='mixed', authenticated=False, route=dict(profile='main'))
     direct = dict(id='local_http', enabled=True, bind='127.0.0.1', port=11802,
@@ -174,6 +223,7 @@ listener_ports() {
 }
 listener_ports 0
 """
+    script += refusal_checks(tab, node, move)
     for revision, row in [('2', move), ('3', add)]:
         script += edit(dict(version=1, base_revision=revision, patch=dict(row=row)), tab, 'vpn')
     return script + r"""
@@ -205,7 +255,7 @@ test "${#session}" = 32
     node, route = proposals(peer)
     boot = VERIFY + session + edit(node, tab, 'blocked') + edit(route, tab, 'vpn')
     if listeners:
-        boot += listener_checks(tab)
+        boot += listener_checks(tab, node)
     if disarm:
         boot += RETAINED
         boot += edit(dict(version=1, base_revision="2", patch=dict(kill_switch=False)), tab, 'vpn')

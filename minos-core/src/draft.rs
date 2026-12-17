@@ -3,6 +3,8 @@ mod access;
 mod sources;
 #[cfg(target_os = "linux")]
 pub use access::Catalog;
+#[cfg(target_os = "linux")]
+pub(crate) use access::Section;
 pub(crate) const MAX_EDIT: usize = 4096;
 #[cfg(target_os = "linux")]
 pub(crate) const MAX_REPLY: usize = 8192;
@@ -93,6 +95,20 @@ struct Patch {
     row: Option<Box<access::Row>>,
 }
 impl Patch {
+    fn candidate(
+        &self,
+        active: &Document,
+        private: Option<&sources::Input>,
+    ) -> Result<Document, DraftError> {
+        if let Some(row) = &self.row {
+            return row.apply(active, private);
+        }
+        let mut next = active.clone();
+        next.client_vpn = self.client_vpn.unwrap_or(active.client_vpn);
+        next.router_vpn = self.router_vpn.unwrap_or(active.router_vpn);
+        next.kill_switch = self.kill_switch.unwrap_or(active.kill_switch);
+        Ok(next)
+    }
     fn flags(&self) -> bool {
         self.client_vpn.is_some() || self.router_vpn.is_some() || self.kill_switch.is_some()
     }
@@ -202,8 +218,23 @@ impl Draft {
         decode::<Approval>(bytes).is_ok_and(|a| !self.matches(&a.edit_id))
     }
 
+    #[cfg(target_os = "linux")]
+    pub(crate) fn section(&self) -> Option<Section> {
+        Some(self.pending.as_ref()?.review.changes.row.as_ref()?.section)
+    }
+
     /// Replacing even a rejected edit invalidates every earlier review.
     pub fn review(&mut self, active: &Document, bytes: &[u8]) -> Result<&Review, DraftError> {
+        self.review_candidate(active, bytes)
+            .map(|(review, _)| review)
+    }
+
+    // The full preview remains local to validation. Only Review may cross RPC.
+    pub(crate) fn review_candidate(
+        &mut self,
+        active: &Document,
+        bytes: &[u8],
+    ) -> Result<(&Review, Document), DraftError> {
         self.pending = None;
         let Edit {
             version,
@@ -220,7 +251,6 @@ impl Draft {
                 return Err(Malformed);
             }
             row.check_wire(bytes)?;
-            row.apply(active, private.as_ref())?;
         }
         patch.client_vpn = patch.client_vpn.filter(|v| *v != active.client_vpn);
         patch.router_vpn = patch.router_vpn.filter(|v| *v != active.router_vpn);
@@ -228,6 +258,7 @@ impl Draft {
         if !patch.flags() && patch.row.is_none() {
             return Err(NoChanges);
         }
+        let candidate = patch.candidate(active, private.as_ref())?;
         let mut warnings = Vec::new();
         if patch.row.is_some() {
             warnings.push("access_change".into());
@@ -246,7 +277,10 @@ impl Draft {
             changes: patch,
             warnings,
         };
-        Ok(&self.pending.insert(Pending { review, private }).review)
+        Ok((
+            &self.pending.insert(Pending { review, private }).review,
+            candidate,
+        ))
     }
 
     /// Consumes the reviewed edit even on failure. The caller must stage the
@@ -266,20 +300,14 @@ impl Draft {
         } else if approval.acknowledge_disarm.is_some() {
             return Err(Malformed);
         }
-        if let Some(row) = changes.row {
+        if changes.row.is_some() {
             if approval.acknowledge_access != Some(true) {
                 return Err(AccessRequired);
             }
-            return row.apply(active, private.as_ref());
-        }
-        if approval.acknowledge_access.is_some() {
+        } else if approval.acknowledge_access.is_some() {
             return Err(Malformed);
         }
-        let mut candidate = active.clone();
-        candidate.client_vpn = changes.client_vpn.unwrap_or(active.client_vpn);
-        candidate.router_vpn = changes.router_vpn.unwrap_or(active.router_vpn);
-        candidate.kill_switch = changes.kill_switch.unwrap_or(active.kill_switch);
-        Ok(candidate)
+        changes.candidate(active, private.as_ref())
     }
 }
 

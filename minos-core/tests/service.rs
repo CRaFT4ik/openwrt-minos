@@ -1794,3 +1794,71 @@ fn external_runtime_cannot_grant_a_trial_or_accept_source_material() {
     );
     assert_eq!(before, t.status().unwrap());
 }
+
+#[test]
+fn edit_diagnostics_precede_approval_and_recheck_before_reserving_a_revision() {
+    struct Gate(Arc<AtomicBool>);
+    impl Runtime for Gate {
+        fn ready(&mut self, _: &Document) -> bool {
+            true
+        }
+        fn check_edit(&self, _: &Document, next: &Document) -> Result<(), Error> {
+            if !next.client_vpn || next.listeners[0].port == 17991 {
+                return Err(Error::UnsupportedPolicy);
+            }
+            assert_eq!(next.listeners[0].port, 11800);
+            if self.0.load(Ordering::Acquire) {
+                return Err(Error::PortBusy);
+            }
+            Ok(())
+        }
+        fn prepare(&mut self, _: Preparation<'_>) -> Prepared {
+            panic!("incompatible edit reached the writer")
+        }
+    }
+    let t = Temp::new();
+    let occupied = Arc::new(AtomicBool::new(false));
+    let g = t.start(Gate(occupied.clone()));
+    let review = |port| {
+        t.invoke(
+            Method::Review,
+            A,
+            A,
+            json!({
+                "version":1,"base_revision":"0","patch":{"row":{
+                    "section":"listeners","op":"replace","id":"proxy",
+                    "value":{"id":"proxy","enabled":true,"bind":"127.0.0.1","port":port,
+                      "kind":"mixed","authenticated":false,"route":{"profile":"main"}}
+                }}
+            }),
+        )
+    };
+    let approve =
+        |edit: &Value| {
+            t.invoke(Method::Submit, A, A, json!({
+        "version":1,"base_revision":"0","edit_id":edit["edit_id"],"acknowledge_access":true
+    }))
+        };
+    let old = review(11800).unwrap();
+    assert_eq!(review(17991), Err(Error::UnsupportedListeners));
+    assert_eq!(approve(&old), Err(Error::ExpiredEdit));
+    assert_eq!(
+        t.invoke(
+            Method::Review,
+            A,
+            A,
+            json!({
+                "version":1,"base_revision":"0","patch":{"client_vpn":false}
+            })
+        ),
+        Err(Error::UnsupportedClientVpn)
+    );
+    let approved = review(11800).unwrap();
+    occupied.store(true, Ordering::Release);
+    assert_eq!(approve(&approved), Err(Error::PortBusy));
+    assert_eq!(approve(&approved), Err(Error::ExpiredEdit));
+    assert_eq!(review(11800), Err(Error::PortBusy));
+    assert_eq!(t.status().unwrap()["revision"], "0");
+    drop(g);
+    assert_eq!(t.store().stage(Document::default(), 0).unwrap(), 1);
+}

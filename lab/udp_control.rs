@@ -23,6 +23,12 @@ fn main() -> io::Result<()> {
     if !std::path::Path::new("/tmp/minos-guest-control").is_file() {
         return Err(io::Error::other("missing disposable guest fixture"));
     }
+    if std::env::args().nth(1).as_deref() == Some("hold-port") {
+        let _socket = UdpSocket::bind("127.0.0.1:11800")?;
+        println!("bound");
+        std::thread::sleep(Duration::from_secs(60));
+        return Ok(());
+    }
     check(
         "198.51.100.1:0".parse().unwrap(),
         "198.51.100.2:18090".parse().unwrap(),

@@ -86,6 +86,14 @@ pub enum Error {
     Busy,
     Pending,
     Rejected,
+    UnsupportedNodes,
+    UnsupportedDns,
+    UnsupportedListeners,
+    UnsupportedRoutes,
+    UnsupportedAcl,
+    UnsupportedClientVpn,
+    UnsupportedPolicy,
+    PortBusy,
     Uncertain,
 }
 impl From<DraftError> for Error {
@@ -222,6 +230,11 @@ pub trait Runtime: Send + 'static {
     /// runtime actions need independent operation tracking at the adapter.
     fn ready(&mut self, _confirmed: &Document) -> bool {
         false
+    }
+    /// Read-only feedback both before issuing consent and before storage.
+    /// Final supports() still owns the full preflight and cannot be bypassed.
+    fn check_edit(&self, _confirmed: &Document, _candidate: &Document) -> Result<(), Error> {
+        Ok(())
     }
     /// Reject unsupported candidates before reserving a revision. This
     /// does not grant readiness or waive any preparation checks.
@@ -570,6 +583,27 @@ impl Controller {
         Ok(())
     }
 
+    fn check_edit(
+        &self,
+        active: &Document,
+        candidate: &Document,
+        section: Option<crate::draft::Section>,
+    ) -> Result<(), Error> {
+        use crate::draft::Section::*;
+        match self.runtime.check_edit(active, candidate) {
+            Err(UnsupportedPolicy) => Err(match section {
+                Some(Listeners) => UnsupportedListeners,
+                Some(Nodes | NodeDetails) => UnsupportedNodes,
+                Some(Dns | DnsProfiles) => UnsupportedDns,
+                Some(Profiles | RouteProfiles | Rules | RuleIds) => UnsupportedRoutes,
+                Some(Acls) => UnsupportedAcl,
+                None if active.client_vpn != candidate.client_vpn => UnsupportedClientVpn,
+                _ => UnsupportedPolicy,
+            }),
+            result => result,
+        }
+    }
+
     fn execute(
         &mut self,
         method: Method,
@@ -708,7 +742,9 @@ impl Controller {
                     return Err(Busy);
                 }
                 let mut draft = Draft::default();
-                let review = draft.review(&d, payload)?.clone();
+                let (review, preview) = draft.review_candidate(&d, payload)?;
+                let review = review.clone();
+                self.check_edit(&d, &preview, draft.section())?;
                 self.edits.insert(
                     id,
                     Entry {
@@ -738,6 +774,7 @@ impl Controller {
                     return Err(ExpiredEdit);
                 }
                 let mut edit = self.edits.remove(&id).ok_or(ExpiredEdit)?;
+                let section = edit.draft.section();
                 let mut candidate = edit.draft.prepare(&d, payload)?;
                 if edit.source != source(&d)? {
                     return Err(Conflict);
@@ -754,6 +791,7 @@ impl Controller {
                     .map_err(|_| Uncertain)?
                     .ok_or(Rejected)?;
                 candidate.revision = expected;
+                self.check_edit(&d, &candidate, section)?;
                 if !self.runtime.supports(&d, &candidate) {
                     return Err(Rejected);
                 }

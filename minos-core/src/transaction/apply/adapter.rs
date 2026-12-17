@@ -62,6 +62,14 @@ pub(super) trait Environment: Safety + Send + 'static {
     /// a journal, matching PID, group number or a saved firewall receipt.
     fn custody(&self, state: &State, selected: &Document) -> Result<()>;
     fn plan(&self, doc: &Document) -> Result<Plan>;
+    fn check_edit(
+        &self,
+        _: &Document,
+        _: &Document,
+        _: &topology::Inventory,
+    ) -> std::result::Result<(), crate::service::Error> {
+        Ok(())
+    }
     fn preflight(&self, _: &Document, _: &Document, _: &topology::Inventory) -> Result<()> {
         Ok(())
     }
@@ -460,6 +468,19 @@ impl<S: Environment> Adapter<S> {
 impl<S: Environment> Runtime for Adapter<S> {
     fn activation_budget(&self) -> ActivationBudget {
         ActivationBudget::ENGINE
+    }
+    fn check_edit(
+        &self,
+        confirmed: &Document,
+        candidate: &Document,
+    ) -> std::result::Result<(), crate::service::Error> {
+        let live = self
+            .machine
+            .live
+            .as_ref()
+            .ok_or(crate::service::Error::Unavailable)?;
+        self.safety
+            .check_edit(confirmed, candidate, live.e.inventory())
     }
     fn supports(&self, confirmed: &Document, candidate: &Document) -> bool {
         self.safety.plan(candidate).is_ok()
