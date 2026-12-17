@@ -5,6 +5,9 @@ use sha2::{Digest, Sha256};
 use std::{net::Ipv4Addr, path::Path, thread};
 
 pub(crate) mod eligibility;
+// Kept private until the controller can bind it to a one-use review.
+#[allow(dead_code)]
+pub(crate) mod candidate;
 const PROFILE: &str = "isolated-eth1-v1";
 const CONFIG: [&str; 3] = ["minos_rescue", "network", "firewall"];
 const READ: &str = r#"

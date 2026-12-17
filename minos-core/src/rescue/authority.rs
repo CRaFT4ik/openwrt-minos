@@ -3,7 +3,7 @@
 //! service ports, firmware tools and absence of independent packet paths.
 //! The daemon can check identity and drift; it cannot grant custody to itself.
 use super::{invalid, require};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::{
     fs,
     io::{ErrorKind, Read, Result, Write},
@@ -13,7 +13,7 @@ use std::{
 
 pub(crate) const PROFILE: &str = "static-bridge-v1";
 pub(crate) const ROOT: &str = "/etc/minos";
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct Settings {
     profile: String,
@@ -21,10 +21,11 @@ struct Settings {
     exclusive: bool,
     probe: Option<ProbeSettings>,
 }
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct ProbeSettings {
     url: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
     ip: Option<std::net::IpAddr>,
 }
 #[derive(Clone)]
@@ -32,7 +33,32 @@ pub(crate) struct Probe {
     pub(crate) ip: std::net::IpAddr,
     pub(crate) health: crate::model::Health,
 }
+const MAX_BYTES: u64 = 4096;
+// Serialize with the same closed schema that will be read during boot.
+// Passing URL validation alone does not ensure the final envelope fits.
+#[allow(dead_code)] // Private commissioning path, no mutating caller yet.
+pub(super) fn render(engine: [u8; 32], url: &str, ip: Option<std::net::IpAddr>) -> Result<Vec<u8>> {
+    use std::fmt::Write as _;
+    require(url.len() <= MAX_BYTES as usize)?;
+    let mut xray_sha256 = String::with_capacity(64);
+    for b in engine {
+        write!(xray_sha256, "{b:02x}").map_err(|_| invalid())?;
+    }
+    let bytes = serde_json::to_vec(&Settings {
+        profile: PROFILE.to_owned(),
+        xray_sha256,
+        exclusive: true,
+        probe: Some(ProbeSettings {
+            url: url.to_owned(),
+            ip,
+        }),
+    })?;
+    let (digest, probe) = parse(&bytes)?;
+    require(digest == engine && probe.is_some())?;
+    Ok(bytes)
+}
 fn parse(bytes: &[u8]) -> Result<([u8; 32], Option<Probe>)> {
+    require(bytes.len() <= MAX_BYTES as usize)?;
     let s: Settings = serde_json::from_slice(bytes)?;
     require(s.profile == PROFILE && s.exclusive)?;
     let out = approved_digest(s.xray_sha256.as_bytes())?;
@@ -114,10 +140,10 @@ pub(super) fn read(path: &Path, uid: u32) -> Result<(Vec<u8>, (u64, u64))> {
             && m.uid() == uid
             && m.mode() & 0o7777 == 0o600
             && m.nlink() == 1
-            && m.len() <= 4096,
+            && m.len() <= MAX_BYTES,
     )?;
     let mut bytes = Vec::new();
-    file.take(4097).read_to_end(&mut bytes)?;
+    file.take(MAX_BYTES + 1).read_to_end(&mut bytes)?;
     let after = fs::symlink_metadata(path)?;
     require(
         bytes.len() as u64 == m.len()
@@ -237,5 +263,47 @@ mod tests {
         assert!(initialize(&root).is_err());
         assert!(!fresh(&root, 0).unwrap());
         fs::remove_dir_all(root).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod generation_tests {
+    use super::*;
+    #[test]
+    fn commission_round_trip_pins_exact_url_and_engine() {
+        let expected = [0x3c; 32];
+        let normal = "https://209.0.0.4:9443/health";
+        let names = "https://Probe.invalid:9444/check?q=%41";
+        let literal = "https://[2606:4700:4700::1111]/health";
+        for (url, ip, actual) in [
+            (normal, None, "209.0.0.4"),
+            (names, Some("209.0.0.4".parse().unwrap()), "209.0.0.4"),
+            (literal, None, "2606:4700:4700::1111"),
+        ] {
+            let bytes = render(expected, url, ip).unwrap();
+            let (digest, probe) = parse(&bytes).unwrap();
+            let probe = probe.unwrap();
+            assert_eq!(digest, expected);
+            assert_eq!(probe.ip.to_string(), actual);
+            assert_eq!(probe.health.probe.unwrap().0, url);
+            assert_eq!(bytes, render(expected, url, ip).unwrap());
+        }
+        for (url, ip) in [
+            ("", None),
+            (names, None),
+            ("http://209.0.0.4:9443/health", None),
+            ("https://u:p@209.0.0.4/health", None),
+            ("https://209.0.0.4:0/", None),
+            ("https://209.0.0.4/a#b", None),
+            (normal, Some("209.0.0.5".parse().unwrap())),
+            (names, Some("127.0.0.1".parse().unwrap())),
+        ] {
+            assert!(render(expected, url, ip).is_err());
+        }
+        assert!(render([0; 32], normal, None).is_err());
+        // Valid URL alone, but no longer fits the private settings file.
+        let long = format!("https://209.0.0.4/{}", "a".repeat(4000));
+        assert!(crate::download::probe_target(&long, None).is_some());
+        assert!(render(expected, &long, None).is_err());
     }
 }

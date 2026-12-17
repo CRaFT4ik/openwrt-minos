@@ -1,0 +1,160 @@
+//! An in-memory proposal for an exclusive, clean installation. The controller
+//! keeps the original eligibility and probe inputs private. A proposal is not
+//! a transfer of custody. Re-read and compare before any later durable action.
+use super::{
+    authority,
+    eligibility::{eligibility, Eligibility, Ineligible},
+};
+use sha2::{Digest, Sha256};
+use std::net::IpAddr;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CommissionError {
+    NotRoot,
+    Exclusive,
+    Probe,
+    Changed,
+    Ineligible(Ineligible),
+}
+
+pub(crate) struct RuntimeCandidate(Vec<u8>);
+impl RuntimeCandidate {
+    pub(crate) fn bytes(&self) -> &[u8] {
+        &self.0
+    }
+    pub(crate) fn digest(&self) -> [u8; 32] {
+        Sha256::digest(self.bytes()).into()
+    }
+}
+
+impl Eligibility {
+    pub(crate) fn candidate(
+        self,
+        url: &str,
+        ip: Option<IpAddr>,
+        exclusive: bool,
+    ) -> Result<RuntimeCandidate, CommissionError> {
+        // SAFETY: both credential queries are read-only and take no arguments.
+        let root = unsafe { libc::getuid() == 0 && libc::geteuid() == 0 };
+        prepare(self, url, ip, exclusive, root, eligibility)
+    }
+}
+
+fn prepare(
+    expected: Eligibility,
+    url: &str,
+    ip: Option<IpAddr>,
+    exclusive: bool,
+    root: bool,
+    observe: impl FnOnce() -> Result<Eligibility, Ineligible>,
+) -> Result<RuntimeCandidate, CommissionError> {
+    use CommissionError::*;
+    if !root {
+        return Err(NotRoot);
+    }
+    if !exclusive {
+        return Err(Exclusive);
+    }
+    let target = crate::download::probe_target(url, ip).ok_or(Probe)?;
+    let actual = observe().map_err(Ineligible)?;
+    if actual != expected {
+        return Err(Changed);
+    }
+    // The global address filter alone cannot detect an appliance with a
+    // public LAN or WAN prefix. Include a currently disabled static WAN.
+    if actual.networks.iter().any(|net| net.contains(&target)) {
+        return Err(Probe);
+    }
+    authority::render(actual.engine, url, ip)
+        .map(RuntimeCandidate)
+        .map_err(|_| Probe)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use CommissionError::*;
+    fn sample() -> Eligibility {
+        Eligibility {
+            wan_change: true,
+            snapshot: [1; 32],
+            engine: [2; 32],
+            networks: [
+                "8.8.8.1/24",
+                "2001:4860:1::1/64",
+                "198.51.100.1/24",
+                "2001:db8:4::1/64",
+            ]
+            .map(|v| v.parse().unwrap()),
+        }
+    }
+    const URL: &str = "https://209.0.0.4:9443/health";
+
+    #[test]
+    fn unprivileged_entry_cannot_collect_or_generate() {
+        // SAFETY: read-only UID queries. Never inspect a live installation.
+        if unsafe { libc::getuid() != 0 || libc::geteuid() != 0 } {
+            assert!(matches!(sample().candidate(URL, None, true), Err(NotRoot)));
+        }
+    }
+
+    #[test]
+    fn exact_evidence_and_explicit_authority_only() {
+        let expected = sample();
+        let check = |root, exclusive, read| prepare(expected, URL, None, exclusive, root, || read);
+        assert!(matches!(check(false, true, Ok(expected)), Err(NotRoot)));
+        assert!(matches!(check(true, false, Ok(expected)), Err(Exclusive)));
+        assert!(matches!(
+            check(true, true, Err(super::Ineligible::Pending)),
+            Err(Ineligible(super::Ineligible::Pending))
+        ));
+        let mut changed = expected;
+        changed.engine[0] ^= 1;
+        assert!(matches!(check(true, true, Ok(changed)), Err(Changed)));
+        changed = expected;
+        changed.snapshot[31] ^= 1;
+        assert!(matches!(check(true, true, Ok(changed)), Err(Changed)));
+        changed = expected;
+        changed.wan_change = false;
+        assert!(matches!(check(true, true, Ok(changed)), Err(Changed)));
+        changed = expected;
+        changed.networks[2] = "198.51.100.1/25".parse().unwrap();
+        assert!(matches!(check(true, true, Ok(changed)), Err(Changed)));
+        let reviewed = check(true, true, Ok(expected)).unwrap();
+        let repeated = check(true, true, Ok(expected)).unwrap();
+        assert_eq!(reviewed.digest(), repeated.digest());
+        let changed = prepare(
+            expected,
+            "https://209.0.0.4:9443/other",
+            None,
+            true,
+            true,
+            || Ok(expected),
+        )
+        .unwrap();
+        assert_ne!(reviewed.digest(), changed.digest());
+        let value: serde_json::Value = serde_json::from_slice(reviewed.bytes()).unwrap();
+        assert_eq!(value["probe"]["url"], URL);
+        assert_eq!(value["profile"], authority::PROFILE);
+        assert_eq!(value["exclusive"], true);
+        assert_eq!(value["xray_sha256"], "02".repeat(32));
+    }
+    #[test]
+    fn no_rebinding_or_local_probe_even_on_public_prefixes() {
+        let s = sample();
+        let check = |url, address| prepare(s, url, address, true, true, || Ok(s));
+        for target in ["8.8.8.8", "2001:4860:1::2", "::1", "10.0.0.1"] {
+            assert!(matches!(
+                check("https://check.invalid/", Some(target.parse().unwrap())),
+                Err(Probe)
+            ));
+        }
+        assert!(matches!(check("https://8.8.8.8/", None), Err(Probe)));
+        assert!(matches!(
+            check(URL, Some("209.0.0.5".parse().unwrap())),
+            Err(Probe)
+        ));
+        assert!(matches!(check("https://check.invalid/", None), Err(Probe)));
+        assert!(check("https://check.invalid/", Some("209.0.0.4".parse().unwrap())).is_ok());
+    }
+}
