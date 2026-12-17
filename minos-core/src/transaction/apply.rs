@@ -29,12 +29,15 @@ use Target::{Candidate, Incumbent};
 fn invalid() -> Error {
     ErrorKind::InvalidData.into()
 }
-#[cfg(test)]
 fn trace(stage: &'static str, authority: Authority<'_>) {
-    if std::env::var_os("MINOS_RECOVERY").is_some() {
-        let ms = authority.remaining().map_or(0, |t| t.as_millis());
-        eprintln!("handoff {stage} remaining-ms {ms}");
+    // Only fixed stage names and a duration. Never log the selector,
+    // policy, peer, arguments, or underlying driver output.
+    #[cfg(test)]
+    if std::env::var_os("MINOS_RECOVERY").is_none() {
+        return;
     }
+    let ms = authority.remaining().map_or(0, |t| t.as_millis());
+    eprintln!("minos: handoff {stage} remaining-ms {ms}");
 }
 #[cfg_attr(test, track_caller)]
 fn verified<T, E>(v: std::result::Result<T, E>) -> Result<T> {
@@ -318,6 +321,7 @@ impl Machine {
         require(doc.kill_switch || request.authority.store().confirmed_disarm(doc.revision))?;
         let result = self.transition(s, request, launch);
         if result.is_err() {
+            trace("transition-stopped", request.authority);
             self.live = None;
             // Stop our own children even on journal poison. The independent
             // barrier remains mandatory until all shutdowns have been verified.
@@ -372,6 +376,7 @@ impl Machine {
             Some(live) => return self.replace(s, request, stage, live, false),
             None => verified(verified(Watch::subscribe())?.acquire())?,
         };
+        trace("initial-inventory", request.authority);
         let i = s.intent(&mut e, doc, None, self.log.writer.shield.as_deref())?;
         let targets: Vec<_> = i
             .assignments
@@ -459,6 +464,14 @@ impl Machine {
     ) -> Result<()> {
         let doc = request.doc;
         verified(request.authority.check())?;
+        trace(
+            match &stage {
+                Stage::Guard => "guard",
+                Stage::Prepare(_) => "prepare",
+                Stage::Launch(_) => "launch",
+            },
+            request.authority,
+        );
         let old = if cold { Candidate } else { Incumbent };
         let inv = live.inventory(&self.log, old)?;
         let i = s.intent(
@@ -542,6 +555,7 @@ impl Machine {
             self.log
                 .change(Change::Transfer(Some(request.authority.store())))?;
         }
+        trace("routing", request.authority);
         for (command, inverse) in plan.rpdb.iter().zip(&plan.undo) {
             let (t, index, add) =
                 if let Some(index) = lookup(self.log.state().get(Candidate)?, command) {
@@ -571,6 +585,7 @@ impl Machine {
             verified(request.authority.check())?;
             self.route(&mut live.e, t, index, add)?;
         }
+        trace("firewall", request.authority);
         self.log.change(Change::Intent(
             Candidate,
             Effect::Install,
@@ -590,6 +605,7 @@ impl Machine {
             receipt: receipt.bytes(),
             wire,
         })))?;
+        trace("readback", request.authority);
         live.receipt = Some((receipt, scope));
         if !cold {
             self.log.change(Change::Discard(Incumbent))?;

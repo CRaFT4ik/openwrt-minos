@@ -249,6 +249,7 @@ pub(crate) fn activate(store: &Store) -> Admission<impl Runtime> {
     })()
     .map_err(|_| Engine)?;
     platform.lease.check().map_err(|_| Ownership)?;
+    eprintln!("minos: runtime checks passed");
     let root = Path::new(installation::ROOT);
     let fresh = installation::fresh(root, doc.revision).map_err(|_| Recovery)?;
     if fresh {
@@ -267,8 +268,10 @@ pub(crate) fn activate(store: &Store) -> Admission<impl Runtime> {
         fs::File::open(root)
             .and_then(|d| d.sync_all())
             .map_err(|_| Recovery)?;
+        eprintln!("minos: runtime first activation");
         Adapter::start(store, Machine::new(log).map_err(|_| Recovery)?, platform)
     } else {
+        eprintln!("minos: runtime recovery");
         Adapter::recover(store, log, platform)
     }
     .map_err(|_| Recovery)
