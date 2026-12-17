@@ -1201,4 +1201,4 @@ mod tests;
 mod platform;
 #[cfg(feature = "isolated-rescue")]
 pub(crate) use platform::open as guest;
-pub(crate) use platform::{activate, probe_dependencies};
+pub(crate) use platform::{activate, probe_dependencies, StartupToken};

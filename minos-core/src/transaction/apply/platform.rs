@@ -17,7 +17,7 @@ use crate::{
 #[cfg(test)]
 use installed::product_grant;
 use installed::system_resolver;
-pub(crate) use installed::{activate, probe_dependencies};
+pub(crate) use installed::{activate, probe_dependencies, StartupToken};
 use std::{
     fs,
     io::{Read, Write},

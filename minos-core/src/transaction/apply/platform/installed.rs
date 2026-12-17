@@ -2,6 +2,7 @@
 //! can provide an installation grant or an initial journal.
 use super::*;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use ActivationBlocker::*;
 type Admission<T> = std::result::Result<T, ActivationBlocker>;
 
@@ -280,18 +281,143 @@ pub(super) fn disconnected(server: std::net::SocketAddr, mark: u32) -> Result<bo
     }
 }
 
-pub(crate) fn activate(store: &Store) -> Admission<impl Runtime> {
-    let (grant, probe) = installation::Grant::settings().map_err(product_grant)?;
+// A retry may wait for DNS and links, never adopt a new owner or selection.
+// Only preflight can return a retry token. Entering Log::open consumes it.
+#[derive(PartialEq, Eq)]
+pub(crate) struct StartupToken([u8; 32]);
+type Failure = (ActivationBlocker, Option<StartupToken>);
+
+impl StartupToken {
+    #[cfg(test)]
+    pub(crate) fn fixture() -> Self {
+        Self([0; 32])
+    }
+
+    fn capture(
+        store: &Store,
+        doc: &Document,
+        grant: installation::Grant,
+        dependencies: Option<Dependencies>,
+        fresh: bool,
+    ) -> Admission<Self> {
+        use sha2::{Digest, Sha256};
+        store.check_confirmed().map_err(|_| Recovery)?;
+        let next = store.refresh_next(doc).map_err(|_| Recovery)?;
+        let source = crate::service::source(doc).map_err(|_| Configuration)?;
+        let stamp = (
+            identity().map_err(|_| Ownership)?,
+            grant.id,
+            grant.digest,
+            dependencies.map(|d| d.0),
+            source,
+            next,
+            fresh,
+        );
+        let bytes = serde_json::to_vec(&stamp).map_err(|_| Configuration)?;
+        Ok(Self(Sha256::digest(bytes).into()))
+    }
+
+    fn check(&self, previous: Option<&Self>, stopping: &AtomicBool) -> Admission<()> {
+        if stopping.load(Ordering::Acquire) || previous.is_some_and(|p| p != self) {
+            return Err(Ownership);
+        }
+        Ok(())
+    }
+
+    fn grant_error(previous: Option<&Self>, error: Error) -> Failure {
+        // A missing file on first use means no grant yet. Losing an existing
+        // grant while waiting must not offer initial setup again.
+        (
+            if previous.is_some() {
+                Ownership
+            } else {
+                product_grant(error)
+            },
+            None,
+        )
+    }
+
+    fn failure(&self, reason: ActivationBlocker, stopping: &AtomicBool) -> Failure {
+        let retry = matches!(reason, Topology | Resolver) && !stopping.load(Ordering::Acquire);
+        (reason, retry.then_some(Self(self.0)))
+    }
+}
+
+pub(crate) fn activate(
+    store: &Store,
+    previous: Option<&StartupToken>,
+    stopping: &AtomicBool,
+    owns: &dyn Fn() -> bool,
+) -> std::result::Result<impl Runtime, Failure> {
+    guarded_activation(
+        stopping,
+        owns,
+        || preflight(store, previous, stopping),
+        |(writer, platform, fresh)| launch(store, writer, platform, fresh),
+    )
+}
+
+fn guarded_activation<T, R>(
+    stopping: &AtomicBool,
+    owns: &dyn Fn() -> bool,
+    inspect: impl FnOnce() -> std::result::Result<T, Failure>,
+    start: impl FnOnce(T) -> Admission<R>,
+) -> std::result::Result<R, Failure> {
+    let check = || {
+        if owns() && !stopping.load(Ordering::Acquire) {
+            Ok(())
+        } else {
+            Err((Ownership, None))
+        }
+    };
+    check()?;
+    let result = inspect();
+    // Check the control endpoint even on failure. A stale owner cannot
+    // schedule another attempt or cross the journal boundary.
+    check()?;
+    start(result?).map_err(|reason| (reason, None))
+}
+
+fn preflight(
+    store: &Store,
+    previous: Option<&StartupToken>,
+    stopping: &AtomicBool,
+) -> std::result::Result<(Writer, Platform, bool), Failure> {
+    let terminal = |reason| (reason, None);
+    let root = Path::new(installation::ROOT);
+    let (grant, probe) =
+        installation::Grant::settings().map_err(|e| StartupToken::grant_error(previous, e))?;
     let dependencies = probe
         .as_ref()
         .map(|_| Dependencies::read())
         .transpose()
-        .map_err(|_| Engine)?;
-    let doc = store.load().map_err(|_| Configuration)?;
-    store.check_confirmed().map_err(|_| Recovery)?;
+        .map_err(|_| terminal(Engine))?;
+    let doc = store.load().map_err(|_| terminal(Configuration))?;
     if !base_policy(&doc) && endpoint(&doc, probe.is_some()).is_err() {
-        return Err(Configuration);
+        return Err(terminal(Configuration));
     }
+    let fresh = installation::fresh(root, doc.revision).map_err(|_| terminal(Recovery))?;
+    let token = StartupToken::capture(store, &doc, grant, dependencies, fresh).map_err(terminal)?;
+    token.check(previous, stopping).map_err(terminal)?;
+    let (writer, platform) = qualify(&doc, grant, probe, dependencies, fresh, stopping)
+        .map_err(|reason| token.failure(reason, stopping))?;
+    let current = installation::Grant::read().map_err(|_| terminal(Ownership))?;
+    let permit = installation::fresh(root, doc.revision).map_err(|_| terminal(Recovery))?;
+    StartupToken::capture(store, &doc, current, dependencies, permit)
+        .map_err(terminal)?
+        .check(Some(&token), stopping)
+        .map_err(terminal)?;
+    Ok((writer, platform, fresh))
+}
+
+fn qualify(
+    doc: &Document,
+    grant: installation::Grant,
+    probe: Option<installation::Probe>,
+    dependencies: Option<Dependencies>,
+    fresh: bool,
+    stopping: &AtomicBool,
+) -> Admission<(Writer, Platform)> {
     let writer = Writer::acquire().map_err(|_| Ownership)?;
     let (platform, resolver) = settle(
         || {
@@ -332,13 +458,13 @@ pub(crate) fn activate(store: &Store) -> Admission<impl Runtime> {
                 platform.check_links(&live)?;
                 // Reject unsupported topology before committing the one-time permit.
                 let mut evidence = verified(verified(Watch::subscribe())?.acquire())?;
-                platform.intent(&mut evidence, &doc, None, None)?;
+                platform.intent(&mut evidence, doc, None, None)?;
                 Ok(platform)
             })()
             .map_err(|_| Topology)?;
-            platform.plan(&doc).map_err(|_| Configuration)?;
+            platform.plan(doc).map_err(|_| Configuration)?;
             platform
-                .quiesce(&listener_ports(&doc))
+                .quiesce(&listener_ports(doc))
                 .map_err(|_| Ownership)?;
             platform.lease.check().map_err(|_| Ownership)?;
             let evidence = system_resolver().map_err(|_| Resolver)?;
@@ -347,7 +473,7 @@ pub(crate) fn activate(store: &Store) -> Admission<impl Runtime> {
         },
         || {
             std::thread::sleep(Duration::from_secs(1));
-            true
+            !stopping.load(Ordering::Acquire)
         },
     )?;
     (|| -> Result<()> {
@@ -360,8 +486,6 @@ pub(crate) fn activate(store: &Store) -> Admission<impl Runtime> {
     })()
     .map_err(|_| Engine)?;
     platform.lease.check().map_err(|_| Ownership)?;
-    let root = Path::new(installation::ROOT);
-    let fresh = installation::fresh(root, doc.revision).map_err(|_| Recovery)?;
     if fresh {
         for name in [
             "/tmp/run/minos/network-v1",
@@ -379,6 +503,16 @@ pub(crate) fn activate(store: &Store) -> Admission<impl Runtime> {
         Resolver
     })?;
     platform.lease.check().map_err(|_| Ownership)?;
+    Ok((writer, platform))
+}
+
+fn launch(
+    store: &Store,
+    writer: Writer,
+    platform: Platform,
+    fresh: bool,
+) -> Admission<impl Runtime> {
+    let root = Path::new(installation::ROOT);
     eprintln!("minos: runtime checks passed");
     let log = Log::open(writer, fresh).map_err(|_| Recovery)?;
     if fresh {
@@ -398,6 +532,76 @@ pub(crate) fn activate(store: &Store) -> Admission<impl Runtime> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn lost_control_or_shutdown_during_preflight_cannot_open_a_journal() {
+        use std::cell::Cell;
+        for shutdown in [true, false] {
+            let stop = AtomicBool::new(false);
+            let owner = Cell::new(true);
+            let entered = Cell::new(false);
+            let result = guarded_activation(
+                &stop,
+                &|| owner.get(),
+                || {
+                    entered.set(true);
+                    if shutdown {
+                        stop.store(true, Ordering::Release);
+                    } else {
+                        owner.set(false);
+                    }
+                    Ok(())
+                },
+                |()| -> Admission<()> { panic!("journal opened without authority") },
+            );
+            assert!(entered.get());
+            assert!(matches!(result, Err((Ownership, None))));
+        }
+        let stop = AtomicBool::new(false);
+        let post = guarded_activation(&stop, &|| true, || Ok(()), |()| Err::<(), _>(Resolver));
+        assert!(matches!(post, Err((Resolver, None))));
+    }
+
+    #[test]
+    fn only_a_transient_pre_log_failure_can_reschedule_the_same_startup() {
+        let stop = AtomicBool::new(false);
+        let token = StartupToken::fixture();
+        let other = StartupToken([1; 32]);
+        assert!(matches!(
+            StartupToken::grant_error(None, ErrorKind::NotFound.into()),
+            (NotCommissioned, None)
+        ));
+        for cause in [
+            ErrorKind::NotFound,
+            ErrorKind::PermissionDenied,
+            ErrorKind::InvalidData,
+        ] {
+            assert!(matches!(
+                StartupToken::grant_error(Some(&token), cause.into()),
+                (Ownership, None)
+            ));
+        }
+        assert!(token.check(None, &stop).is_ok());
+        assert!(token.check(Some(&token), &stop).is_ok());
+        assert_eq!(token.check(Some(&other), &stop), Err(Ownership));
+        for cause in [
+            NotCommissioned,
+            Configuration,
+            Topology,
+            Resolver,
+            Engine,
+            Ownership,
+            Recovery,
+            NoObservation,
+        ] {
+            let (reason, next) = token.failure(cause, &stop);
+            assert_eq!(reason, cause);
+            assert_eq!(next.is_some(), matches!(cause, Resolver | Topology));
+        }
+        stop.store(true, Ordering::Release);
+        assert!(token.check(Some(&token), &stop).is_err());
+        assert!(token.failure(Resolver, &stop).1.is_none());
+    }
+
     fn node() -> Document {
         let mut d = Document::default();
         let v=crate::subscription::manual_link("vless://12345678-1234-1234-1234-123456789abc@198.51.100.2:8443?security=reality&type=tcp&encryption=none&flow=xtls-rprx-vision&sni=sample.invalid&fp=chrome&pbk=hSDwCYkwp1R0i33ctD73Wg2_Og0mOBr066SpjqqbTmo&sid=01af").unwrap();
