@@ -311,6 +311,10 @@ pub struct Policy {
 #[derive(Serialize, Deserialize, Debug)]
 #[serde(untagged, deny_unknown_fields)]
 pub enum Reply {
+    // No document is available. Never invent revision zero or a DNS policy.
+    Diagnostic {
+        blocker: ActivationBlocker,
+    },
     SetupConfirm {
         operation: String,
         staged: bool,
@@ -381,6 +385,7 @@ struct Controller {
     since: Duration,
     last_verified: Duration,
     uncertain: bool,
+    diagnostic: Option<ActivationBlocker>,
     history: events::Journal,
 }
 pub(crate) fn source(doc: &Document) -> Result<[u8; 32], Error> {
@@ -404,9 +409,12 @@ impl Controller {
                 Uncertain
             }
         })?;
-        store.load().map_err(|_| Uncertain)?;
+        let diagnostic = match store.load() {
+            Ok(_) => None,
+            Err(_) => Some(store.origin_fault().ok_or(Uncertain)?),
+        };
         let since = now()?;
-        Ok(Self {
+        let mut controller = Self {
             store,
             runtime: Box::new(runtime),
             startup: None,
@@ -414,6 +422,7 @@ impl Controller {
             since,
             last_verified: since,
             uncertain: false,
+            diagnostic,
             history: events::Journal::new(),
             runner: runner::Runner::default(),
             setup: Default::default(),
@@ -423,7 +432,32 @@ impl Controller {
             migration: Default::default(),
             proposals: Default::default(),
             trials,
-        })
+        };
+        if diagnostic.is_some() {
+            controller.quarantine();
+        }
+        Ok(controller)
+    }
+    fn quarantine(&mut self) {
+        self.uncertain = true;
+        self.startup = None;
+        self.commissioning.clear();
+        self.proposals.clear();
+        self.runner.pause();
+        self.runtime.quarantine();
+        self.edits.clear();
+    }
+    // Once the pinned origin has been lost, even a byte-identical file
+    // cannot revive this controller. Only a new admission can recover.
+    fn origin_diagnostic(&mut self) -> Option<ActivationBlocker> {
+        if !self.uncertain && !self.trials.busy() {
+            if let Some(reason) = self.store.origin_fault() {
+                self.diagnostic = Some(reason);
+                self.history.record(Code::Uncertain);
+                self.quarantine();
+            }
+        }
+        self.diagnostic
     }
     fn prune(&mut self, at: Duration) {
         self.edits.retain(|_, r| at < r.expires);
@@ -434,6 +468,9 @@ impl Controller {
     fn tick(&mut self, deadline: Duration) {
         if !self.runtime.recovery_pending() {
             let _ = self.handle(Method::Status, None, b"{}", deadline);
+            return;
+        }
+        if self.origin_diagnostic().is_some() {
             return;
         }
         self.edits.clear();
@@ -478,6 +515,16 @@ impl Controller {
                 events: self.history.snapshot(),
             });
         }
+        if let Some(blocker) = self.origin_diagnostic() {
+            if method != Method::Status {
+                return Err(Uncertain);
+            }
+            let _: Empty = decode(payload)?;
+            if now()? >= end {
+                return Err(Error::Unavailable);
+            }
+            return Ok(Reply::Diagnostic { blocker });
+        }
         if matches!(
             method,
             Method::TrialReady
@@ -509,12 +556,9 @@ impl Controller {
             _ => (),
         }
         if matches!(result, Err(Uncertain)) {
-            self.uncertain = true;
-            self.commissioning.clear();
-            self.proposals.clear();
-            self.runner.pause();
-            self.runtime.quarantine();
-            self.edits.clear()
+            // Catch a grant change racing the pre-dispatch observation.
+            self.diagnostic = self.store.origin_fault();
+            self.quarantine();
         }
         result
     }
@@ -828,6 +872,91 @@ impl Controller {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn invalid_or_replaced_factory_authority_allows_diagnostics_only() {
+        use std::{fs, io::Write, os::unix::fs::OpenOptionsExt};
+        let path =
+            std::env::temp_dir().join(format!("minos-invalid-origin-{}", std::process::id()));
+        let open = || Store::open_for_test(&path).unwrap();
+        let write = |bytes: &[u8]| {
+            let name = path.join("replacement");
+            fs::OpenOptions::new()
+                .create_new(true)
+                .write(true)
+                .mode(0o600)
+                .open(&name)
+                .unwrap()
+                .write_all(bytes)
+                .unwrap();
+            fs::rename(name, path.join("runtime.json")).unwrap();
+        };
+        let check = |ctl: &mut Controller, code: &str| {
+            let end = now().unwrap() + REVIEW;
+            let response = ctl.handle(Method::Status, None, b"{}", end).unwrap();
+            assert_eq!(
+                serde_json::to_value(response).unwrap(),
+                serde_json::json!({"blocker":code})
+            );
+            assert!(ctl
+                .handle(Method::Status, None, br#"{"extra":1}"#, end)
+                .is_err());
+            assert!(matches!(
+                ctl.handle(Method::Events, None, b"{}", end),
+                Ok(Reply::Events { .. })
+            ));
+            for method in [
+                Method::Review,
+                Method::Submit,
+                Method::SetupReview,
+                Method::TrialReady,
+                Method::Catalog,
+                Method::Setup,
+                Method::Resolver,
+            ] {
+                assert!(matches!(
+                    ctl.handle(method, Some([1; 32]), b"{}", end),
+                    Err(Uncertain)
+                ));
+            }
+        };
+        drop(open());
+        write(br#"{"private":"must never escape"}"#);
+        let mut ctl = Controller::new(open(), Unavailable).unwrap();
+        check(&mut ctl, "configuration");
+        let valid = format!(
+            r#"{{"profile":"static-bridge-v1","xray_sha256":"{}","exclusive":true}}"#,
+            "ab".repeat(32)
+        );
+        write(valid.as_bytes());
+        check(&mut ctl, "configuration");
+        drop(ctl);
+        let mut ctl = Controller::new(open(), Unavailable).unwrap();
+        ctl.handle(
+            Method::Review,
+            Some([1; 32]),
+            br#"{"version":1,"base_revision":"0","patch":{"router_vpn":true}}"#,
+            now().unwrap() + REVIEW,
+        )
+        .unwrap();
+        assert_eq!(ctl.edits.len(), 1);
+        write(valid.as_bytes());
+        check(&mut ctl, "ownership");
+        assert!(ctl.edits.is_empty());
+        drop(ctl);
+        let store = open();
+        fs::remove_file(path.join("runtime.json")).unwrap();
+        check(
+            &mut Controller::new(store, Unavailable).unwrap(),
+            "ownership",
+        );
+        let mut ctl = Controller::new(open(), Unavailable).unwrap();
+        write(valid.as_bytes());
+        check(&mut ctl, "ownership");
+        fs::remove_file(path.join("runtime.json")).unwrap();
+        check(&mut ctl, "ownership");
+        drop(ctl);
+        fs::remove_dir_all(path).unwrap();
+    }
     #[test]
     fn activation_blocker_is_an_enum_and_never_grants_a_runtime() {
         let path = std::env::temp_dir().join(format!("minos-blocker-{}", std::process::id()));

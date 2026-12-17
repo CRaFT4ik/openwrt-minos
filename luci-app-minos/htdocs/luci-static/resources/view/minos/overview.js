@@ -225,7 +225,10 @@ async function request(method, ...args) {
 async function snapshot() {
 	const expires = Date.now() + 5000;
 	try {
-		const { revision, policy, runtime, blocker } = await request(status);
+		const result = await request(status);
+		const { revision, policy, runtime, blocker } = result;
+		if (Object.keys(result).length === 1 && ['configuration','ownership'].includes(blocker))
+			return { diagnostic: blocker, expires };
 		if (blocker != null)
 			return { data: { revision, policy, blocker, runtime: null, canApply: false }, expires };
 		const routes = ['vpn', 'direct', 'blocked', 'error'];
@@ -818,10 +821,20 @@ return view.extend({
 			}
 		}
 
-		function display({ data, error, expires }) {
+		function display({ data, error, expires, diagnostic }) {
 			window.clearTimeout(expiry);
-			freshUntil = expires || 0;
+			freshUntil = data ? expires : 0;
 			const remaining = Math.min(5000, expires - Date.now());
+			const restricted = !!diagnostic && remaining > 0;
+			controls.hidden = restricted;
+			notice.hidden = !restricted;
+			if (restricted) {
+				reason.textContent = diagnostic === 'ownership' ?
+					'Разрешение на первый запуск изменилось или недоступно.' :
+					'Не удалось проверить настройки первого запуска.';
+				rows.suspend(true);
+				expiry = window.setTimeout(() => display({data:null}), remaining);
+			}
 			if (data && remaining > 0) {
 				panel.update(data);
 				first.update(data,expires);
@@ -832,7 +845,7 @@ return view.extend({
 				expiry = window.setTimeout(() => display({data:null}), remaining);
 			}
 			else {
-				panel.update(null, error);
+				panel.update(null, restricted ? 'origin' : error);
 				first.update(null);
 				outage.update(null);
 				rows.update(null,0);
@@ -856,7 +869,13 @@ return view.extend({
 			else
 				refresh();
 		});
-		const dashboard=E('div',{id:'minos-dashboard'},[panel.node,first.node,outage.node,network.node,dns.node,inventory.node,project.node,rows.node,schedules.node,log.node]);
+		const reason = E('p');
+		const notice = E('section',{id:'minos-diagnostic',role:'alert',hidden:true},[
+			E('h2',{},['Minos · Только диагностика']), reason,
+			E('p',{},['Настройки DNS и состояние защиты не подтверждены. Изменения заблокированы. Проверьте журнал и восстановите настройки из доверенной резервной копии перед повторным запуском службы.'])
+		]);
+		const controls=E('div',{},[panel.node,first.node,outage.node,network.node,dns.node,inventory.node,project.node,rows.node,schedules.node]);
+		const dashboard=E('div',{id:'minos-dashboard'},[notice,controls,log.node]);
 		display(initial);
 		poll.add(()=>switching?undefined:log.refresh(), 3);
 		poll.add(refresh, 3);

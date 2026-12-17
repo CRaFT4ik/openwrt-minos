@@ -221,6 +221,29 @@ pub fn call(
 }
 
 #[test]
+fn diagnostic_transport_is_exact_and_status_only() {
+    for code in [
+        "configuration",
+        "ownership",
+        "resolver",
+        "no_observation",
+        "private",
+    ] {
+        let wire = format!(r#"{{"Ok":{{"blocker":"{code}"}}}}"#);
+        assert_eq!(
+            decode_reply(Method::Status, wire.as_bytes()).is_ok(),
+            matches!(code, "configuration" | "ownership")
+        );
+        assert!(decode_reply(Method::Events, wire.as_bytes()).is_err());
+    }
+    assert!(decode_reply(
+        Method::Status,
+        br#"{"Ok":{"blocker":"ownership","runtime":null}}"#
+    )
+    .is_err());
+}
+
+#[test]
 fn events_transport_bound_and_exact_shape() {
     use super::events::{Code, Event, LIMIT};
     let event = Event {
@@ -290,6 +313,10 @@ fn decode_reply(method: Method, bytes: &[u8]) -> Result<Reply, Error> {
     }
     let reply = result?;
     let valid = match (method, &reply) {
+        (Method::Status, Reply::Diagnostic { blocker }) => matches!(
+            blocker,
+            super::ActivationBlocker::Configuration | super::ActivationBlocker::Ownership
+        ),
         (
             Method::Status,
             Reply::Status {

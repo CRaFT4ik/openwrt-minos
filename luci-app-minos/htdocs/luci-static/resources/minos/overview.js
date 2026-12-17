@@ -236,6 +236,10 @@ return baseclass.extend({
 		}
 
 		function update(data, error) {
+			if (error === 'origin' && latest) {
+				targetRevision = null;
+				restore();
+			}
 			if (error === 'denied')
 				revoke();
 			let available = !!data && validRevision(data.revision) &&
