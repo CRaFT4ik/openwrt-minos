@@ -171,7 +171,7 @@ function sitePanel() {
 		['topology','Не удалось сверить устройства с данными ядра.'],
 		['lan','Проверьте привязку локальной сети к устройству.'],
 		['wan','Проверьте подключение к провайдеру.'],
-		['dynamic','Minos пока не может подтвердить маршрут при смене адреса.'],
+		['dynamic','Не удалось подтвердить динамическую настройку сети. При смене подключения дождитесь нового адреса и повторной проверки.'],
 		['dsa','Не удалось подтвердить привязку портов коммутатора DSA.'],
 		['bridge','Проверьте состав портов моста.'],
 		['mac_visibility','Minos не подтвердил видимость MAC-адреса клиента. Проверьте условия по MAC в правилах доступа и маршрутизации.'],
@@ -210,7 +210,7 @@ function sitePanel() {
 			!count(d.selectors,65536) || !count(d.matched,d.selectors) ||
 			(r.state==='unsupported' && !r.blockers.length) ||
 			(r.state==='observed' && (r.blockers.length || r.offload!=='clear' ||
-				r.lan.kind==='unknown' || r.wan.kind==='unknown')))
+				[r.lan,r.wan].some(side=>side.kind==='unknown' || !(side.ipv4 || side.ipv6)))))
 			throw 'malformed';
 		const reason = key=>key==='offload' && r.offload!=='enabled' ?
 			'Сверьте ускорение потоков с настройками межсетевого экрана. Minos не подтвердил его состояние.' : issues.get(key);

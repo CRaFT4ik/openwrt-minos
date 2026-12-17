@@ -371,6 +371,28 @@ test('site preflight explains conflicts on demand without granting activation',a
 	assert.equal(await section.locator('button').count(),0);
 });
 
+test('site preflight drops positive DSA status when WAN loses its lease',async t=>{
+	const [p,section]=await sitePanel(t);
+	await p.evaluate(()=>{
+		Object.assign(report,{state:'observed',offload:'clear',blockers:[],docker:{bridges:0,selectors:0,matched:0}});
+		report.wan.kind='dsa';
+	});
+	await section.locator('summary').click({timeout:1500});
+	await section.getByText(/WAN · DSA · IPv4 · динамическая настройка/).waitFor({timeout:1500});
+	await p.evaluate(()=>{report.wan.ipv4=false;});
+	await poll(p);
+	assert.match(await section.innerText(),/Нет актуальных данных/);
+	assert.doesNotMatch(await section.innerText(),/Наблюдение завершено|WAN · DSA/);
+	await p.evaluate(()=>Object.assign(report,{state:'unsupported',blockers:['dynamic','wan']}));
+	await poll(p);
+	assert.match(await section.innerText(),/дождитесь нового адреса/i);
+	assert.ok(await section.evaluate(s=>s.scrollWidth<=s.clientWidth+1));
+	await p.evaluate(()=>{report.wan.ipv4=true;report.state='observed';report.blockers=[];});
+	await poll(p);
+	assert.match(await section.innerText(),/Наблюдение завершено/);
+	assert.doesNotMatch(await section.innerText(),/дождитесь нового адреса/i);
+});
+
 test('site preflight rejects stale and untrusted reports',async t=>{
 	const [p,section]=await sitePanel(t);
 	await section.locator('summary').click({timeout:1500});
