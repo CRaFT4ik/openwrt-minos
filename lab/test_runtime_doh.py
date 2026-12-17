@@ -248,6 +248,8 @@ def main(kernel, image, *args, browser_action=None, lease_action=None):
         raise ValueError("the lease scenario needs LuCI commissioning")
     files = [] if fixture else inputs(*args)
     with tempfile.TemporaryDirectory() as d, Segment('lan', d) as lan, Segment('wan', d) as wan:
+        from test_arm_wire import control as wire_control
+        print("SAMPLE passive WAN positive control", wire_control(wan), flush=True)
         control = Path(d) / 'minos-doh-control'
         subprocess.run(["rustc", "--edition", "2021", "--target", "aarch64-unknown-linux-musl",
                         "-C", "linker=rust-lld", "-C", "opt-level=s", "-C", "strip=symbols",
@@ -256,18 +258,28 @@ def main(kernel, image, *args, browser_action=None, lease_action=None):
         files.extend([(control, control.name), (Path(d) / 'ca.pem', 'ca.pem')])
 
         baseline = ntp = wire_base = None
+        boot = -1
 
         @contextmanager
         def links():
-            nonlocal baseline, ntp, wire_base
+            nonlocal baseline, ntp, wire_base, boot
+            boot += 1
+            protected = boot >= (1 if fixture else 2)
             # A new context starts while this disposable guest is powered off.
             # Exclude first-boot DNS before synthetic settings were installed.
             baseline = wan.request('dns')
-            wire_base = wan.request('wire')
+            if protected and wire_base is None:
+                wire_base = wan.request('wire')
             if loopback:
                 ntp = wan.request('ntp')
-            with ports(lan,wan) as link:
-                yield link
+            try:
+                with ports(lan,wan) as link:
+                    yield link
+            finally:
+                # The guest has exited or been killed before its port context
+                # closes. Include the shutdown tail and every later cold boot.
+                if protected:
+                    verify_wire()
 
         def witness(_):
             if loopback:
@@ -292,12 +304,17 @@ def main(kernel, image, *args, browser_action=None, lease_action=None):
                         raise RuntimeError("no matching direct DoH evidence", action)
                 verify_wan()
 
-        def verify_wan():
+        def verify_wire():
+            if wire_base is None:
+                raise RuntimeError("protected WAN measurement was not started")
             wire = {key: value-wire_base[key] for key, value in wan.request('wire').items()}
             print("SAMPLE passive WAN", wire, flush=True)
             if wire['frames'] <= 0 or any(wire[key] for key in (
                     'udp4', 'tcp4', 'udp6', 'tcp6', 'fragment', 'malformed', 'dropped')):
                 raise RuntimeError("plain DNS or incomplete passive WAN evidence", wire)
+
+        def verify_wan():
+            verify_wire()
             current = wan.request('dns')
             counts = {key: [a-b for a,b in zip(value,baseline[key])]
                       if isinstance(value,list) else value-baseline[key]

@@ -12,11 +12,13 @@ def classify(frame):
     if len(frame) < 14:
         return "malformed"
     kind, offset = int.from_bytes(frame[12:14], "big"), 14
-    while kind in (0x8100, 0x88a8) and offset <= 22:
+    while kind in (0x8100, 0x88a8) and offset < 22:
         if len(frame) < offset + 4:
             return "malformed"
         kind, offset = int.from_bytes(frame[offset+2:offset+4], "big"), offset + 4
     packet = frame[offset:]
+    if kind in (0x8100, 0x88a8):
+        return "malformed"
     if kind == 0x0800:
         if (len(packet) < 20 or packet[0] >> 4 != 4 or packet[0] & 15 < 5
                 or not (20 <= int.from_bytes(packet[2:4], "big") <= len(packet))):
@@ -25,6 +27,8 @@ def classify(frame):
             return "fragment"
         proto, offset, family = packet[9], (packet[0] & 15) * 4, "4"
         packet = packet[:int.from_bytes(packet[2:4], "big")]
+        if offset > len(packet):
+            return "malformed"
     elif kind == 0x86dd:
         if (len(packet) < 40 or packet[0] >> 4 != 6
                 or 40 + int.from_bytes(packet[4:6], "big") > len(packet)):
@@ -44,11 +48,21 @@ def classify(frame):
                 return "malformed"
         else:
             return "malformed"
+    elif kind == 0x0806:
+        return None if len(packet) >= 28 else "malformed"
     else:
-        return None
+        return "malformed"
+    if proto == (1 if family == "4" else 58):
+        return None if len(packet) >= offset + 4 else "malformed"
     if proto not in (6, 17):
-        return None
+        return "malformed"
     if len(packet) < offset + (20 if proto == 6 else 8):
+        return "malformed"
+    if proto == 6:
+        size = (packet[offset+12] >> 4) * 4
+        if not (20 <= size <= len(packet)-offset):
+            return "malformed"
+    elif int.from_bytes(packet[offset+4:offset+6], "big") != len(packet)-offset:
         return "malformed"
     if packet[offset+2:offset+4] == b"\0\x35":
         return ("tcp" if proto == 6 else "udp") + family
@@ -78,11 +92,11 @@ class Wire:
     def _drain(self):
         while True:
             try:
-                frame = self.sock.recv(65536)
+                frame, _, flags, _ = self.sock.recvmsg(65568)
             except BlockingIOError:
                 return
             self.counts["frames"] += 1
-            key = classify(frame)
+            key = "malformed" if flags & socket.MSG_TRUNC else classify(frame)
             if key:
                 self.counts[key] += 1
 
