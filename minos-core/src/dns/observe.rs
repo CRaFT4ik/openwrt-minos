@@ -655,9 +655,8 @@ pub(super) fn stable(mut read: impl FnMut() -> Check<Snapshot>) -> Check<Snapsho
     let first = read()?;
     let second = read()?;
     if second != first {
-        #[cfg(all(test, feature = "isolated-rescue"))]
         eprintln!(
-            "DNS changed files={} services={} sockets={}",
+            "minos: DNS changed files={} services={} sockets={}",
             first.generation.files != second.generation.files,
             first.generation.processes != second.generation.processes,
             first.generation.listeners != second.generation.listeners
