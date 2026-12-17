@@ -66,7 +66,8 @@ fn settle_at<T, S: Eq>(
     // The first sample still has to arrive within the original admission
     // window. Its confirmation must be fresh, even on a fast initial boot.
     // A changed result cannot start another window after admission expires.
-    let cutoff = now() + Duration::from_secs(12);
+    let start = now();
+    let cutoff = start + Duration::from_secs(12);
     let mut previous: Option<(S, Instant)> = None;
     loop {
         let result = inspect();
@@ -79,6 +80,15 @@ fn settle_at<T, S: Eq>(
                 {
                     return Ok((platform, evidence));
                 }
+                eprintln!(
+                    "minos: DNS baseline elapsed-ms {} previous {}",
+                    at.saturating_duration_since(start).as_millis(),
+                    match previous.as_ref() {
+                        None => "none",
+                        Some((_, end)) if at >= *end => "expired",
+                        Some(_) => "changed",
+                    }
+                );
                 previous = Some((evidence, at + Duration::from_secs(5)));
                 Resolver
             }
@@ -317,7 +327,10 @@ pub(crate) fn activate(store: &Store) -> Admission<impl Runtime> {
     }
     // Engine qualification may outlive the observed DNS generation.
     // Reject drift before creating the journal or consuming runtime-new.
-    resolver.unchanged().map_err(|_| Resolver)?;
+    resolver.unchanged().map_err(|_| {
+        eprintln!("minos: DNS changed during engine qualification");
+        Resolver
+    })?;
     platform.lease.check().map_err(|_| Ownership)?;
     eprintln!("minos: runtime checks passed");
     let log = Log::open(writer, fresh).map_err(|_| Recovery)?;
