@@ -227,7 +227,8 @@ grep -q '^nameserver 198\.51\.100\.2$' /tmp/resolv.conf.d/resolv.conf.auto
 
 def check_dns(counts, rounds):
     direct = counts['direct']
-    if (len(direct) != 3 or min(direct) < rounds or sum(direct) < rounds * 5
+    # Three individual proxies and both transports on both primary loopbacks.
+    if (len(direct) != 3 or min(direct) < rounds or sum(direct) < rounds * 7
             or counts['tunnel'] != [0, 0, 0]
             or any(counts[k] for k in ('wrong', 'leaks', 'local', 'udp53', 'tcp53'))):
         raise RuntimeError("unexpected isolated WAN DNS activity", counts)

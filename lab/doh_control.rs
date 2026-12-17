@@ -1,6 +1,6 @@
 //! Guest-only DNS challenge on the disposable ARM guest's loopback interface.
 use std::io::{self, Read, Write};
-use std::net::{SocketAddr, TcpStream, UdpSocket};
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream, UdpSocket};
 use std::time::Duration;
 
 fn question(id: u16, name: &str) -> Vec<u8> {
@@ -29,8 +29,8 @@ fn answer(q: &[u8], a: &[u8], expected: &[[u8; 4]]) -> bool {
         && expected.iter().any(|ip| a[n + 12..] == *ip)
 }
 
-fn probe(port: u16, tcp: bool, local: bool, expected: &[[u8; 4]]) -> io::Result<()> {
-    let remote = SocketAddr::from(([127, 0, 0, 1], port));
+fn probe(remote: SocketAddr, tcp: bool, local: bool, expected: &[[u8; 4]]) -> io::Result<()> {
+    assert!(remote.ip().is_loopback());
     let timeout = Duration::from_secs(5);
     let mut seed = [0; 8];
     std::fs::File::open("/dev/urandom")?.read_exact(&mut seed)?;
@@ -59,7 +59,7 @@ fn probe(port: u16, tcp: bool, local: bool, expected: &[[u8; 4]]) -> io::Result<
         socket.read_exact(&mut buf[..n])?;
         n
     } else {
-        let socket = UdpSocket::bind("127.0.0.1:0")?;
+        let socket = UdpSocket::bind(SocketAddr::new(remote.ip(), 0))?;
         socket.connect(remote)?;
         socket.set_read_timeout(Some(timeout))?;
         socket.send(&q)?;
@@ -67,14 +67,14 @@ fn probe(port: u16, tcp: bool, local: bool, expected: &[[u8; 4]]) -> io::Result<
     };
     if !answer(&q, &buf[..n], expected) {
         println!(
-            "SAMPLE mismatch port={port} tcp={tcp} local={local} bytes={n} flags={:02x?} question_equal={}",
+            "SAMPLE mismatch remote={remote} tcp={tcp} local={local} bytes={n} flags={:02x?} question_equal={}",
             &buf[2..4],
             buf.get(12..q.len()) == Some(&q[12..])
         );
         return Err(io::Error::other("incorrect DNS answer"));
     }
     println!(
-        "SAMPLE DNS port={port} tcp={tcp} local={local} answer={}.{}.{}.{}",
+        "SAMPLE DNS remote={remote} tcp={tcp} local={local} answer={}.{}.{}.{}",
         buf[n - 4],
         buf[n - 3],
         buf[n - 2],
@@ -88,16 +88,22 @@ fn main() -> io::Result<()> {
         return Err(io::Error::other("missing disposable guest fixture"));
     }
     for i in 0..3 {
-        probe(5053 + i, false, false, &[[209, 0, 0, 11 + i as u8]])?;
-    }
-    for tcp in [false, true] {
         probe(
-            53,
-            tcp,
+            SocketAddr::from((Ipv4Addr::LOCALHOST, 5053 + i)),
             false,
-            &[[209, 0, 0, 11], [209, 0, 0, 12], [209, 0, 0, 13]],
+            false,
+            &[[209, 0, 0, 11 + i as u8]],
         )?;
-        probe(53, tcp, true, &[[192, 0, 2, 21]])?;
+    }
+    let public = [[209, 0, 0, 11], [209, 0, 0, 12], [209, 0, 0, 13]];
+    for primary in [
+        SocketAddr::from((Ipv4Addr::LOCALHOST, 53)),
+        SocketAddr::from((Ipv6Addr::LOCALHOST, 53)),
+    ] {
+        for tcp in [false, true] {
+            probe(primary, tcp, false, &public)?;
+            probe(primary, tcp, true, &[[192, 0, 2, 21]])?;
+        }
     }
     Ok(())
 }
