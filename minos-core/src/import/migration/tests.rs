@@ -1,7 +1,7 @@
 use super::*;
 use serde_json::{json, Value};
-const INPUT: &str = include_str!("../../../tests/support/passwall2.uci");
-fn capture(text: &str) -> (Vec<source::Raw>, Value) {
+pub(super) const INPUT: &str = include_str!("../../../tests/support/passwall2.uci");
+pub(super) fn capture(text: &str) -> (Vec<source::Raw>, Value) {
     let raw = source::parse(text.as_bytes()).unwrap();
     let mut exported = vec![];
     for (n, item) in raw.iter().enumerate() {

@@ -601,16 +601,24 @@ pub(super) fn convert(
     runtime: &Runtime,
     p: &mut Preview,
 ) -> Parsed<Document> {
-    parse(rows, Some(runtime), p)
+    parse(rows, Some(runtime), p).map(|(d, _)| d)
 }
 
-/// No generated runtime, bridge grants or local DoH destinations. Discard
-/// the temporary model here, even when every UCI section is recognized.
+/// Private comparison only. No generated runtime, bridge grants or local DoH destinations.
 #[cfg(target_os = "linux")]
-pub(super) fn inspect(rows: &mut [Section], p: &mut Preview) -> Parsed<()> {
-    parse(rows, None, p)?.validate().map_err(|_| InvalidPolicy)
+pub(super) fn inspect(
+    rows: &mut [Section],
+    p: &mut Preview,
+) -> Parsed<(Document, Option<Fragment>)> {
+    let parsed = parse(rows, None, p)?;
+    parsed.0.validate().map_err(|_| InvalidPolicy)?;
+    Ok(parsed)
 }
-fn parse(rows: &mut [Section], runtime: Option<&Runtime>, p: &mut Preview) -> Parsed<Document> {
+fn parse(
+    rows: &mut [Section],
+    runtime: Option<&Runtime>,
+    p: &mut Preview,
+) -> Parsed<(Document, Option<Fragment>)> {
     let g = global(rows, "global")?;
     g.expect("enabled", "1")?;
     let acl_enable = g.flag("acl_enable")?;
@@ -700,5 +708,5 @@ fn parse(rows: &mut [Section], runtime: Option<&Runtime>, p: &mut Preview) -> Pa
         inherit(&mut d, global)?;
     }
     p.mapped.sort_unstable();
-    Ok(d)
+    Ok((d, x.fragment))
 }

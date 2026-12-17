@@ -239,10 +239,13 @@ fn file() -> Result<File, Fault> {
         Err(e) if e.kind() == ErrorKind::NotFound => (),
         Err(_) => return Err(Fault::Source),
     }
+    regular(CONFIG, LIMIT)
+}
+fn regular(path: &str, limit: usize) -> Result<File, Fault> {
     let f = OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(CONFIG)
+        .open(path)
         .map_err(|e| {
             if e.kind() == ErrorKind::NotFound {
                 Fault::Missing
@@ -254,11 +257,11 @@ fn file() -> Result<File, Fault> {
     if !meta.is_file() || meta.uid() != 0 || meta.mode() & 0o7022 != 0 || meta.nlink() != 1 {
         return Err(Fault::Source);
     }
-    if meta.len() > LIMIT as u64 {
+    if meta.len() > limit as u64 {
         return Err(Fault::Invalid(Limit));
     }
     let mut bytes = Vec::new();
-    f.take(LIMIT as u64 + 1)
+    f.take(limit as u64 + 1)
         .read_to_end(&mut bytes)
         .map_err(|_| Fault::Source)?;
     if bytes.len() as u64 != meta.len() {
@@ -269,7 +272,41 @@ fn file() -> Result<File, Fault> {
         stamp: (meta.dev(), meta.ino(), meta.ctime(), meta.ctime_nsec()),
     })
 }
-fn capture() -> Result<Vec<Section>, Fault> {
+fn generated() -> Result<File, Fault> {
+    let mut path = std::path::PathBuf::from("/");
+    for component in ["tmp", "etc", "passwall2", "acl"] {
+        path.push(component);
+        let m = fs::symlink_metadata(&path).map_err(|e| {
+            if e.kind() == ErrorKind::NotFound {
+                Fault::Missing
+            } else {
+                Fault::Source
+            }
+        })?;
+        if !m.is_dir()
+            || m.uid() != 0
+            || (m.mode() & 0o022 != 0 && !(component == "tmp" && m.mode() & 0o1000 != 0))
+        {
+            return Err(Fault::Source);
+        }
+    }
+    regular("/tmp/etc/passwall2/acl/acl_default.json", 2 << 20)
+}
+fn routing(doc: &Document, tags: &Tags, fragment: Option<&Fragment>) -> Routing {
+    let before = match generated() {
+        Ok(file) => file,
+        Err(Fault::Missing) => return Routing::Missing,
+        Err(Fault::Invalid(_)) => return Routing::Unsupported,
+        Err(_) => return Routing::Unavailable,
+    };
+    let result = parity::compare(doc, tags, fragment, &before.bytes);
+    if generated().is_ok_and(|after| after == before) {
+        result
+    } else {
+        Routing::Unavailable
+    }
+}
+fn capture(rev: u64) -> Result<Report, Fault> {
     let before = file()?;
     let raw = parse(&before.bytes).map_err(Fault::Invalid)?;
     let mut cmd = Command::new("/usr/bin/ucode");
@@ -282,11 +319,16 @@ fn capture() -> Result<Vec<Section>, Fault> {
     if bytes == b"pending" {
         return Err(Fault::Pending);
     }
-    sections(raw, &bytes).map_err(Fault::Invalid)
+    let rows = sections(raw, &bytes).map_err(Fault::Invalid)?;
+    let report = Report::assess(rev, rows, routing);
+    if report.state == State::Observed && file()? != before {
+        return Err(Fault::Stale);
+    }
+    Ok(report)
 }
 pub(super) fn read(rev: u64) -> Report {
-    match capture() {
-        Ok(rows) => Report::inspect(rev, rows),
+    match capture(rev) {
+        Ok(report) => report,
         Err(Fault::Missing) => Report::empty(rev, State::Missing, Reason::None),
         Err(Fault::Pending) => Report::empty(rev, State::Pending, Reason::None),
         Err(Fault::Invalid(e)) => {

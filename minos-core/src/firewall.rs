@@ -33,7 +33,7 @@ type Result<T> = std::result::Result<T, Error>;
 
 // Reject duplicate keys before serde_json can overwrite earlier values.
 // Keep serde_json's recursion limit and cap total nodes before allocation.
-pub(crate) fn decode(bytes: &[u8]) -> Result<Vec<Value>> {
+pub(crate) fn strict_json(bytes: &[u8]) -> Result<Value> {
     if bytes.len() > MAX_BYTES
         || bytes
             .iter()
@@ -44,7 +44,11 @@ pub(crate) fn decode(bytes: &[u8]) -> Result<Vec<Value>> {
     {
         return Err(Error::Limit);
     }
-    let Strict(mut v) = serde_json::from_slice(bytes).map_err(|_| Error::Invalid)?;
+    let Strict(v) = serde_json::from_slice(bytes).map_err(|_| Error::Invalid)?;
+    Ok(v)
+}
+pub(crate) fn decode(bytes: &[u8]) -> Result<Vec<Value>> {
+    let mut v = strict_json(bytes)?;
     if v.as_object().map(|o| o.len()) != Some(1) {
         return Err(Error::Invalid);
     }

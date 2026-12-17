@@ -1,5 +1,8 @@
 //! On-demand fixed-source UCI inventory. No runtime, preview or candidate
 //! is returned. Only the aggregate report survives the worker.
+mod parity;
+#[cfg(test)]
+mod parity_tests;
 mod source;
 #[cfg(test)]
 mod tests;
@@ -35,12 +38,24 @@ enum Reason {
     Policy,
     Unknown,
 }
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum Routing {
+    Unchecked,
+    Missing,
+    Unavailable,
+    Unsupported,
+    Different,
+    Matched,
+}
+type Tags = std::collections::BTreeMap<String, String>;
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Report {
     revision: String,
     state: State,
     reason: Reason,
+    routing: Routing,
     sections: usize,
     nodes: usize,
     profiles: usize,
@@ -57,6 +72,7 @@ impl Report {
             revision: revision.to_string(),
             state,
             reason,
+            routing: Routing::Unchecked,
             sections: 0,
             nodes: 0,
             profiles: 0,
@@ -81,7 +97,20 @@ impl Report {
             InvalidPolicy => Reason::Policy,
         }
     }
-    fn inspect(revision: u64, mut rows: Vec<Section>) -> Self {
+    #[cfg(test)]
+    fn inspect(revision: u64, rows: Vec<Section>) -> Self {
+        Self::assess(revision, rows, |_, _, _| Routing::Missing)
+    }
+    fn assess(
+        revision: u64,
+        mut rows: Vec<Section>,
+        compare: impl FnOnce(&Document, &Tags, Option<&Fragment>) -> Routing,
+    ) -> Self {
+        let tags = rows
+            .iter()
+            .filter(|s| s.kind == "shunt_rules")
+            .filter_map(|s| Some((s.id.clone(), s.peek("remarks").ok()?.to_string())))
+            .collect();
         let mut r = Self::empty(revision, State::Observed, Reason::None);
         r.sections = rows.len();
         for row in &rows {
@@ -105,10 +134,10 @@ impl Report {
             .filter_map(|f| f.section)
             .collect::<BTreeSet<_>>()
             .len();
-        if let Err(e) = result {
-            r.failed(e)
-        } else if r.unknown != 0 || r.mapped != r.sections {
-            r.failed(Unsupported);
+        match result {
+            Err(e) => r.failed(e),
+            Ok(_) if r.unknown != 0 || r.mapped != r.sections => r.failed(Unsupported),
+            Ok((doc, fragment)) => r.routing = compare(&doc, &tags, fragment.as_ref()),
         }
         r
     }
@@ -117,6 +146,7 @@ impl Report {
             .revision
             .parse::<u64>()
             .is_ok_and(|r| r.to_string() == self.revision)
+            || (self.state == State::Observed) == (self.routing == Routing::Unchecked)
             || self.sections > 4096
             || self.mapped > self.sections
             || self.unknown > self.sections - self.mapped
