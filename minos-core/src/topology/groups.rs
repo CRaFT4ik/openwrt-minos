@@ -179,6 +179,10 @@ impl Reservation<'_> {
         apply(&self.writes)?;
         let mut current = Watch::subscribe()?.acquire()?;
         self.checks.verify()?;
+        current.docker = before.docker.take();
+        if let Some(s) = &current.docker {
+            s.recheck(current.inventory())?;
+        }
         current.openwrt = before.openwrt.take();
         if let Some(binding) = &current.openwrt {
             binding.recheck()?;

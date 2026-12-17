@@ -297,14 +297,87 @@ fn request(dump: Dump, seq: u32) -> Vec<u8> {
     bytes
 }
 
-pub(crate) fn collect(deadline: Instant, dumps: &[Dump], out: &mut impl Records) -> Result<()> {
-    let mut buf = vec![0u8; 65536];
-    let mut budget = 4usize << 20;
+/// Query only an existing peer ID. Never allocate one via RTM_NEWNSID.
+pub(crate) fn peer_id(ns: &std::fs::File, until: Instant) -> Result<i32> {
+    let (fd, kernel, port) = connection()?;
+    let size = std::mem::size_of_val(&kernel) as libc::socklen_t;
+    let mut request = [0u8; 28];
+    request[..4].copy_from_slice(&28u32.to_ne_bytes());
+    request[4..6].copy_from_slice(&libc::RTM_GETNSID.to_ne_bytes());
+    request[6..8].copy_from_slice(&(libc::NLM_F_REQUEST as u16).to_ne_bytes());
+    request[8..12].copy_from_slice(&1u32.to_ne_bytes());
+    request[20..22].copy_from_slice(&8u16.to_ne_bytes());
+    request[22..24].copy_from_slice(&3u16.to_ne_bytes()); // NETNSA_FD
+    request[24..].copy_from_slice(&ns.as_raw_fd().to_ne_bytes());
+    let mut from = kernel;
+    let mut len = size;
+    let mut buf = [0u8; 512];
+    let mut poll = libc::pollfd {
+        fd: fd.as_raw_fd(),
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    let ms = until
+        .checked_duration_since(Instant::now())
+        .ok_or(Limit)?
+        .as_millis()
+        .min(500);
+    // SAFETY: pinned namespace fd, live request/response buffers and initialized
+    // sockaddr lengths. Only a single matching kernel reply is accepted.
+    let n = unsafe {
+        if libc::sendto(
+            poll.fd,
+            request.as_ptr().cast(),
+            request.len(),
+            0,
+            (&raw const kernel).cast(),
+            size,
+        ) != 28
+            || libc::poll(&mut poll, 1, ms as i32) != 1
+            || poll.revents != libc::POLLIN
+        {
+            return Err(Io);
+        }
+        libc::recvfrom(
+            poll.fd,
+            buf.as_mut_ptr().cast(),
+            buf.len(),
+            libc::MSG_TRUNC,
+            (&raw mut from).cast(),
+            &mut len,
+        )
+    };
+    if n < 20
+        || n as usize > buf.len()
+        || len != size
+        || from.nl_family != kernel.nl_family
+        || from.nl_groups != 0
+        || from.nl_pid != 0
+        || word(&buf[..4])? != n as u32
+        || half(&buf[4..]) != libc::RTM_NEWNSID
+        || half(&buf[6..]) != 0
+        || word(&buf[8..12])? != 1
+        || word(&buf[12..16])? != port
+    {
+        return Err(Invalid);
+    }
+    let mut id = None;
+    attributes(&buf[20..n as usize], |k, v| {
+        if k != 1 {
+            return Err(Invalid);
+        }
+        id = Some(word(v)? as i32);
+        Ok(())
+    })?;
+    id.filter(|n| *n >= 0).ok_or(Invalid)
+}
+
+fn connection() -> Result<(OwnedFd, libc::sockaddr_nl, u32)> {
     let size = std::mem::size_of::<libc::sockaddr_nl>() as libc::socklen_t;
     // SAFETY: socket returns a fresh descriptor on success. A zeroed
     // sockaddr_nl with AF_NETLINK selects automatic local port allocation
     // on bind and the kernel as destination on sendto.
-    let (fd, kernel, port) = unsafe {
+    unsafe {
         let raw = libc::socket(
             libc::AF_NETLINK,
             libc::SOCK_RAW | libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC,
@@ -328,8 +401,14 @@ pub(crate) fn collect(deadline: Instant, dumps: &[Dump], out: &mut impl Records)
         {
             return Err(Io);
         }
-        (fd, kernel, local.nl_pid)
-    };
+        Ok((fd, kernel, local.nl_pid))
+    }
+}
+pub(crate) fn collect(deadline: Instant, dumps: &[Dump], out: &mut impl Records) -> Result<()> {
+    let mut buf = vec![0u8; 65536];
+    let mut budget = 4usize << 20;
+    let size = std::mem::size_of::<libc::sockaddr_nl>() as libc::socklen_t;
+    let (fd, kernel, port) = connection()?;
     let raw = fd.as_raw_fd();
     for (i, dump) in dumps.iter().copied().enumerate() {
         let seq = i as u32 + 1;

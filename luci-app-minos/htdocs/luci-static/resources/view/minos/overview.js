@@ -175,7 +175,7 @@ function sitePanel() {
 		['dsa','Не удалось подтвердить привязку портов коммутатора DSA.'],
 		['bridge','Проверьте состав портов моста.'],
 		['mac_visibility','Minos не подтвердил видимость MAC-адреса клиента. Проверьте условия по MAC в правилах доступа и маршрутизации.'],
-		['docker','Сверьте исключения Docker с подключёнными сетями контейнеров.'],
+		['docker','Сверьте исключения Docker и пробросы портов. Одного совпадения имени моста для переключения недостаточно.'],
 		['offload','Отключите ускорение потоков в настройках межсетевого экрана перед переключением.'],
 		['controls','Параметры сетевого стека несовместимы с выбранной маршрутизацией.'],
 		['unassigned','Уточните правила доступа для сетей без назначения.'],
@@ -204,7 +204,14 @@ function sitePanel() {
 	}
 	return observation(node,message,list,site,(r,clear)=>{
 		const d = r.docker;
+		const observed=d.state==='observed';
 		if (!['unsupported','observed','unavailable'].includes(r.state) || !Array.isArray(r.blockers) ||
+			!['absent','observed','unsupported','unavailable'].includes(d.state) ||
+			!count(d.endpoints,1024) || !count(d.publications,512) || !count(d.dormant,1) ||
+			(!observed && (d.endpoints || d.publications || d.dormant)) ||
+			(d.state==='absent' && d.bridges) || (d.publications && !d.endpoints) ||
+			(observed && (d.bridges>d.endpoints || (d.endpoints && !d.bridges))) ||
+			(r.state==='observed' && (d.bridges || (!observed && d.state!=='absent'))) ||
 			r.blockers.length>issues.size || new Set(r.blockers).size!==r.blockers.length || r.blockers.some(key=>!issues.has(key)) ||
 			!acceleration.has(r.offload) || !count(d.bridges,1024) ||
 			!count(d.selectors,65536) || !count(d.matched,d.selectors) ||
@@ -219,8 +226,15 @@ function sitePanel() {
 			list.replaceChildren(...r.blockers.map(key=>line(reason(key))));
 			return;
 		}
+		const docker = observed ? [
+			line('Подключений к сетям · '+d.endpoints),
+			line('Опубликовано портов · '+d.publications),
+			line('Неактивных сетей · '+d.dormant)
+		] : d.state==='unavailable' ? [line('Проверьте службу Docker. Нет актуальных данных о контейнерах.')] :
+			d.state==='unsupported' ? [line('Не удалось сопоставить сети Docker с устройствами OpenWrt.')] : [];
 		list.replaceChildren(link('LAN',r.lan),link('WAN',r.wan),
 			line('Docker · мостов '+d.bridges+' · совпало условий '+d.matched+' из '+d.selectors),
+			...docker,
 			line('Ускорение потоков · '+acceleration.get(r.offload)),
 			...r.blockers.map(key=>line(reason(key))));
 		message.textContent = r.state==='observed' ? 'Наблюдение завершено. Готовность VPN проверяется отдельно.' : 'Есть препятствия для переключения.';

@@ -76,19 +76,13 @@ impl Probe {
     }
     // A commissioned active path needs more frequent proof than the
     // initial two-engine startup window. Never retry a failed probe here.
-    #[cfg(feature = "isolated-rescue")]
     pub fn success(&self) -> Result<Instant, Fault> {
         if self.state(Instant::now()) != HealthState::Healthy {
             return Err(Fault::Payload);
         }
         self.last.ok_or(Fault::Payload)
     }
-    #[cfg(feature = "isolated-rescue")]
-    pub fn renew(&mut self, url: &str, ca: &Path, dir: &Path) -> Result<(), Fault> {
-        self.success()?;
-        self.measure(url, Some(ca), Some(dir), Instant::now() + self.timeout)
-    }
-    fn measure(
+    pub(super) fn measure(
         &mut self,
         url: &str,
         ca: Option<&Path>,
@@ -187,6 +181,56 @@ pub(super) struct Plan {
     pub url: String,
 }
 impl Plan {
+    pub fn oldest(&self) -> Result<Option<Instant>, Fault> {
+        let mut oldest = None;
+        for probe in self.probes.values() {
+            let at = probe.success()?;
+            oldest = Some(at.min(oldest.unwrap_or(at)));
+        }
+        Ok(oldest)
+    }
+
+    // At most four helpers per engine. All workers share one deadline,
+    // including subsequent chunks. Never detach workers on partial failure.
+    pub fn batch(
+        &mut self,
+        end: Instant,
+        measure: impl Fn(&mut Probe, &str) -> Result<(), Fault> + Sync,
+    ) -> Result<(), Fault> {
+        self.oldest()?;
+        let url = &self.url;
+        let measure = &measure;
+        let mut pending = self.probes.values_mut();
+        while pending.len() != 0 {
+            if Instant::now() >= end {
+                return Err(Fault::Timeout);
+            }
+            std::thread::scope(|scope| {
+                let mut jobs = Vec::with_capacity(4);
+                let mut result = Ok(());
+                for probe in pending.by_ref().take(4) {
+                    match std::thread::Builder::new().spawn_scoped(scope, move || {
+                        probe.success()?;
+                        measure(probe, url)
+                    }) {
+                        Ok(job) => jobs.push(job),
+                        Err(_) => {
+                            result = Err(Fault::Helper);
+                            break;
+                        }
+                    }
+                }
+                for job in jobs {
+                    result = result.and(job.join().unwrap_or(Err(Fault::Helper)));
+                }
+                result
+            })?;
+        }
+        if Instant::now() >= end {
+            return Err(Fault::Timeout);
+        }
+        self.oldest().map(|_| ())
+    }
     pub fn install(
         c: &mut PrivateConfig,
         h: &Health,
@@ -292,7 +336,48 @@ impl Plan {
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[cfg(feature = "isolated-rescue")]
+    #[test]
+    fn renewal_requires_every_selected_exit_and_keeps_oldest_stamp() {
+        let mut plan = Plan {
+            probes: BTreeMap::new(),
+            url: String::new(),
+        };
+        assert_eq!(plan.oldest(), Ok(None));
+        let old = Instant::now() - Duration::from_secs(5);
+        for port in 1..=9 {
+            plan.probes.insert(
+                port.to_string(),
+                Probe {
+                    port,
+                    timeout: Duration::from_secs(1),
+                    interval: Duration::from_secs(60),
+                    last: Some(if port == 7 { old } else { Instant::now() }),
+                    failures: 0,
+                    outcome: HealthState::Healthy,
+                    transient: None,
+                },
+            );
+        }
+        assert_eq!(plan.oldest(), Ok(Some(old)));
+        let end = Instant::now() + Duration::from_secs(2);
+        assert_eq!(
+            plan.batch(Instant::now(), |_, _| unreachable!()),
+            Err(Fault::Timeout)
+        );
+        assert_eq!(plan.oldest(), Ok(Some(old)));
+        plan.batch(end, |p, _| {
+            p.record(Ok(()));
+            Ok(())
+        })
+        .unwrap();
+        assert!(plan.oldest().unwrap().unwrap() > old);
+        plan.probes
+            .get_mut("7")
+            .unwrap()
+            .record(Err(Fault::Payload));
+        assert_eq!(plan.oldest(), Err(Fault::Payload));
+        assert_eq!(plan.batch(end, |_, _| unreachable!()), Err(Fault::Payload));
+    }
     #[test]
     fn qualification_never_restamps_cached_or_expired_success() {
         let interval = Duration::from_secs(60);
@@ -305,7 +390,7 @@ mod tests {
             outcome: HealthState::Unknown,
             transient: None,
         };
-        let check = |p: &mut Probe| p.renew("", Path::new(""), Path::new(""));
+        let check = |p: &mut Probe| p.success();
         assert_eq!(check(&mut p), Err(Fault::Payload));
         p.record(Ok(()));
         let last = p.last;

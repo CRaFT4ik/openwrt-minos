@@ -830,38 +830,35 @@ impl Supervisor {
         self.ca_dir = Some(empty);
         self
     }
-    #[cfg(feature = "isolated-rescue")]
-    pub(crate) fn peer_success(&self, id: &str) -> Result<Instant, Fault> {
-        let probes = &self
-            .running
-            .as_ref()
-            .ok_or(Fault::Engine)?
-            .candidate
-            .plan
-            .probes;
-        if probes.len() != 1 {
+    pub(crate) fn peer_success(&self, required: Option<&str>) -> Result<Option<Instant>, Fault> {
+        let plan = &self.running.as_ref().ok_or(Fault::Engine)?.candidate.plan;
+        if required.is_some_and(|id| {
+            plan.probes.len() != 1
+                || !plan.probes.contains_key(id)
+                || self.ca.is_none()
+                || self.ca_dir.is_none()
+        }) {
             return Err(Fault::Config);
         }
-        probes.get(id).ok_or(Fault::Config)?.success()
+        plan.oldest()
     }
-    #[cfg(feature = "isolated-rescue")]
-    pub(crate) fn renew_peer(
+    pub(crate) fn invalidate_clock(&mut self) {
+        let _ = self.clock(false);
+    }
+    /// Recheck the entire selected generation before its proof expires.
+    /// This does not retry failed probes or select alternative routes.
+    pub fn renew_peers(
         &mut self,
-        id: &str,
+        end: Instant,
         mut synced: impl FnMut() -> bool,
     ) -> Result<(), Fault> {
         self.live(synced())?;
         let plan = &mut self.running.as_mut().ok_or(Fault::Engine)?.candidate.plan;
-        if plan.probes.len() != 1 {
-            return Err(Fault::Config);
-        }
-        plan.probes.get_mut(id).ok_or(Fault::Config)?.renew(
-            &plan.url,
-            self.ca.as_deref().ok_or(Fault::Config)?,
-            self.ca_dir.as_deref().ok_or(Fault::Config)?,
-        )?;
+        let result = plan.batch(end, |p, url| {
+            p.measure(url, self.ca.as_deref(), self.ca_dir.as_deref(), end)
+        });
         self.live(synced())?;
-        Ok(())
+        result
     }
     pub fn check(&mut self, id: &str, mut synced: impl FnMut() -> bool) -> Result<(), Fault> {
         self.live(synced())?;

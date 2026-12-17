@@ -177,6 +177,12 @@ impl<'a> Prepared<'a> {
             return Err(Error::Listener);
         }
         let doc = self.doc;
+        // A shorter lifetime can expire before the next controller cycle.
+        // Do not silently lengthen the administrator's freshness limit.
+        let health = qualification.unwrap_or(&doc.health);
+        if health.enabled && health.interval_secs < ACTIVE_WINDOW_SECS {
+            return Err(Error::Unsupported);
+        }
         self.policy.router_vpn = doc.router_vpn;
         let plan = self
             .bindings
@@ -452,3 +458,5 @@ impl Bound {
         Ok((self.plan, transit, local, direct))
     }
 }
+
+pub(crate) const ACTIVE_WINDOW_SECS: u16 = 10;
