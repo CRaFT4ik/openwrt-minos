@@ -22,7 +22,7 @@ const notes = {
 };
 const failures = {
 	source:'Не удалось прочитать сохранённые настройки PassWall2.',
-	profiles:'Работающие профили Xray расходятся с настройками.',
+	profiles:'Не удалось сверить файлы Xray с настройками.',
 	sockets:'Не удалось подтвердить, что порты принадлежат ожидаемым процессам.',
 	bridges:'Не удалось сопоставить исключения мостов с действующими правилами.',
 	dns:'Выбранный путь DNS не подтверждён. Проверьте раздел DNS.',
@@ -67,7 +67,7 @@ function field(name,input) { return E('label',{},[name,input]); }
 return baseclass.extend({
 	create(api) {
 		const dns=select({original:'Как в PassWall2',local:'Локальный DNS over HTTPS',system:'Системный DNS'});
-		const bridges=select({saved:'Только записанные порты',effective:'Как сейчас в firewall4'});
+		const bridges=select({saved:'Только записанные порты',effective:'По правилам IPv4 PassWall2'});
 		const probe=E('input',{type:'url',autocomplete:'off',spellcheck:'false',placeholder:'https://…'});
 		const interval=E('input',{type:'number',min:10,value:60});
 		const timeout=E('input',{type:'number',min:1,max:30,value:5});
