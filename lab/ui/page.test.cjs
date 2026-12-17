@@ -353,7 +353,7 @@ async function sitePanel(t) {
 		window.report = {revision:snapshot.revision,state:'unsupported',
 			lan:{kind:'bridge',ipv4:true,ipv6:true,dynamic:false,ports:3},
 			wan:{kind:'ethernet',ipv4:true,ipv6:false,dynamic:true,ports:0},
-			docker:{bridges:3,selectors:2,matched:1},offload:'enabled',blockers:['docker','offload']};
+			docker:{bridges:3,selectors:2,matched:1,state:'observed',endpoints:3,publications:2,dormant:1},offload:'enabled',blockers:['docker','offload']};
 		window.siteReply = ()=>({result:report});
 	});
 	return [p,p.locator('#minos-site')];
@@ -373,16 +373,36 @@ test('site preflight explains conflicts on demand without granting activation',a
 	await p.evaluate(()=>Object.assign(report,{state:'checking',blockers:[]}));
 	await poll(p);
 	assert.doesNotMatch(await section.innerText(),/1 из 2|IPv4|Отключите/);
-	await p.evaluate(()=>Object.assign(report,{state:'observed',offload:'clear',docker:{bridges:3,matched:2,selectors:2}}));
+	await p.evaluate(()=>Object.assign(report,{state:'observed',offload:'clear',docker:{bridges:0,matched:0,selectors:0,state:'absent',endpoints:0,publications:0,dormant:0}}));
 	await poll(p);
 	assert.match(await section.innerText(),/Наблюдение завершено/);
 	assert.equal(await section.locator('button').count(),0);
 });
 
+test('site preflight distinguishes Docker endpoints from bridge selectors and drops stale claims',async t=>{
+	const [p,section]=await sitePanel(t);
+	await section.locator('summary').click({timeout:1500});
+	await section.getByText(/Подключений к сетям · 3/).waitFor({timeout:1500});
+	assert.match(await section.innerText(),/Опубликовано портов · 2/);
+	assert.match(await section.innerText(),/Неактивных сетей · 1/);
+	assert.ok(await section.evaluate(s=>s.scrollWidth<=s.clientWidth+1));
+	for (const patch of [{state:'private.invalid'},{endpoints:-1},{dormant:1.5},
+		{endpoints:1025},{publications:513},{dormant:2},{state:'absent'},{state:'unavailable'}]) {
+		await p.evaluate(patch=>window.siteReply=()=>({result:{...report,docker:{...report.docker,...patch}}}),patch);
+		await poll(p);
+		assert.match(await section.innerText(),/Нет актуальных данных/);
+		assert.doesNotMatch(await section.innerText(),/Опубликовано портов|private.invalid/);
+	}
+	await p.evaluate(()=>window.siteReply=()=>({result:{...report,docker:{...report.docker,state:'unavailable',endpoints:0,publications:0,dormant:0}}}));
+	await poll(p);
+	assert.match(await section.innerText(),/Проверьте службу Docker/);
+	assert.doesNotMatch(await section.innerText(),/Опубликовано портов/);
+});
+
 test('site preflight drops positive DSA status when WAN loses its lease',async t=>{
 	const [p,section]=await sitePanel(t);
 	await p.evaluate(()=>{
-		Object.assign(report,{state:'observed',offload:'clear',blockers:[],docker:{bridges:0,selectors:0,matched:0}});
+		Object.assign(report,{state:'observed',offload:'clear',blockers:[],docker:{bridges:0,selectors:0,matched:0,state:'absent',endpoints:0,publications:0,dormant:0}});
 		report.wan.kind='dsa';
 	});
 	await section.locator('summary').click({timeout:1500});
