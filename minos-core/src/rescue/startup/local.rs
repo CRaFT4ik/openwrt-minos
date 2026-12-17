@@ -165,11 +165,77 @@ fn stable(dir: &Path, uid: u32, payload: &[u8], install: bool) -> Result<()> {
 }
 
 type Hash = [u8; 32];
+
+// Keep section and list order, but normalize UCI quoting, comments and
+// independent option order. Retain every proxy option and unknown fields
+// in resolver sections. Reject duplicate scalars and mixed lists/scalars.
+fn dns_settings(bytes: &[u8], proxy: bool) -> Result<Hash> {
+    use std::collections::{BTreeMap, BTreeSet};
+    #[derive(Serialize)]
+    struct Section<'a> {
+        kind: &'a str,
+        name: Option<&'a str>,
+        options: BTreeMap<&'a str, (&'a str, Vec<&'a str>)>,
+    }
+    let text = std::str::from_utf8(bytes).map_err(|_| invalid())?;
+    require(!text.contains(['\0', '\r']))?;
+    let mut names = BTreeSet::new();
+    let mut sections: Vec<Section<'_>> = vec![];
+    let identifier = |v: &str| v.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_');
+    for mut line in text.split('\n') {
+        require(!line.trim_end().ends_with('\\'))?;
+        let Some(verb) = field(&mut line)? else {
+            continue;
+        };
+        let key = field(&mut line)?.ok_or_else(invalid)?;
+        let value = field(&mut line)?;
+        require(field(&mut line)?.is_none())?;
+        if verb == "config" {
+            require(key.split('-').all(identifier))?;
+            if let Some(name) = value {
+                require(identifier(name) && names.insert(name))?;
+            }
+            sections.push(Section {
+                kind: key,
+                name: value,
+                options: BTreeMap::new(),
+            });
+            continue;
+        }
+        require(matches!(verb, "option" | "list") && identifier(key))?;
+        let section = sections.last_mut().ok_or_else(invalid)?;
+        let val = value.ok_or_else(invalid)?;
+        let (kind, values) = section.options.entry(key).or_insert_with(|| (verb, vec![]));
+        require(*kind == verb && (verb == "list" || values.is_empty()))?;
+        values.push(val);
+    }
+    if !proxy {
+        sections.retain_mut(|s| match s.kind {
+            "host" | "odhcpd" => false,
+            "dhcp" => {
+                // Preserve announced resolvers and DHCP option overrides.
+                s.options.retain(|key, _| {
+                    !matches!(*key, "start" | "limit" | "leasetime" | "dynamicdhcp")
+                });
+                !s.options.is_empty()
+            }
+            "dnsmasq" => {
+                s.options
+                    .retain(|key, _| !matches!(*key, "leasefile" | "authoritative" | "logdhcp"));
+                true
+            }
+            _ => true,
+        });
+    }
+    Ok(Sha256::digest(serde_json::to_vec(&sections)?).into())
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Record {
     before: Hash,
     after: Hash,
+    semantic: Hash,
     // Review -> confirmation -> staging only. After reboot all that is
     // durable is content and owner metadata, including the resolver bytes.
     #[serde(skip)]
@@ -220,19 +286,28 @@ fn capture_in(config: &Path, deltas: &Path, overrides: &Path, uid: u32) -> Resul
             if name == "dhcp" {
                 source = Some((pin, bytes, m.mode() & 0o7777, m.gid()));
             } else {
-                proxy = Some(pin.chain_update(bytes).finalize());
+                proxy = Some((pin.chain_update(&bytes).finalize(), bytes, m.mode()));
             }
         },
     )?;
     unshadowed()?;
     let (pin, bytes, mode, gid) = source.ok_or_else(invalid)?;
-    require(mode & 0o7000 == 0)?;
+    let (proxy_pin, proxy_bytes, proxy_mode) = proxy.ok_or_else(invalid)?;
+    require((mode | proxy_mode) & 0o7000 == 0)?;
     let (next, payload) = project(&bytes)?;
+    let semantic = Sha256::new()
+        .chain_update(b"minos-router-dns-v2")
+        .chain_update(dns_settings(&next, false)?)
+        .chain_update(dns_settings(&proxy_bytes, true)?)
+        .chain_update(Sha256::digest(&payload))
+        .finalize()
+        .into();
     let pin = pin
         .chain_update(b"minos-router-dns-v1")
-        .chain_update(proxy.ok_or_else(invalid)?)
+        .chain_update(proxy_pin)
         .chain_update(Sha256::digest(&payload));
     let record = Record {
+        semantic,
         observation: Some(observation.finalize().into()),
         before: pin.clone().chain_update(&bytes).finalize().into(),
         after: pin.chain_update(&next).finalize().into(),
@@ -249,11 +324,12 @@ impl Record {
         Self {
             before,
             after,
+            semantic: after,
             observation: None,
         }
     }
     pub(super) fn pin(self) -> Hash {
-        self.after
+        self.semantic
     }
     pub(super) fn review() -> Result<Self> {
         let s = capture()?;
@@ -267,6 +343,7 @@ impl Record {
             .chain_update(digest)
             .chain_update(self.before)
             .chain_update(self.after)
+            .chain_update(self.semantic)
             .chain_update(self.observation.unwrap_or_default())
             .finalize()
             .into()
@@ -275,12 +352,15 @@ impl Record {
         require(self.accepts_source(capture()?.record))
     }
     fn accepts_source(self, actual: Self) -> bool {
-        self.before == actual.before
+        self.semantic == actual.semantic
+            && self.before == actual.before
             && self.after == actual.after
             && (self.observation.is_none() || self.observation == actual.observation)
     }
     fn final_image(self, actual: Self) -> bool {
-        actual.before == self.after && actual.after == self.after
+        self.semantic == actual.semantic
+            && actual.before == self.after
+            && actual.after == self.after
     }
     pub(super) fn installed(self) -> Result<()> {
         require(self.final_image(capture()?.record))
@@ -299,7 +379,7 @@ impl Record {
 // at review and protected boot. Periodic checks don't start a subprocess.
 impl Current {
     fn matches(&self, pin: Hash) -> Result<()> {
-        require(!self.edit.changed() && self.record.before == pin && self.record.after == pin)
+        require(!self.edit.changed() && self.record.pin() == pin)
     }
     fn cursor(&self) -> Result<()> {
         let mut cmd = Command::new("/usr/bin/ucode");
@@ -373,7 +453,7 @@ pub(super) fn verify(pin: Hash) -> Result<()> {
 pub(crate) fn verify_router_dns() -> Result<()> {
     router(
         authority::Grant::read()?
-            .router_dns_v1
+            .router_dns_v2
             .ok_or_else(invalid)?,
         false,
     )
@@ -383,7 +463,7 @@ mod tests {
     use super::*;
     const SOURCE:&str="# top\nconfig dnsmasq\n option domain 'lan'\n option noresolv '1'\n list server '127.0.0.1#5053'\nconfig dhcp 'lan'\n option localuse '1'\n";
     #[test]
-    fn only_a_sealed_transition_survives_reboot_and_unrelated_uci_drift_is_refused() {
+    fn replay_is_exact_but_durable_dns_allows_lease_changes() {
         use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
         let root = std::env::temp_dir().join(format!("minos-local-{}", std::process::id()));
         let config = root.join("config");
@@ -397,7 +477,8 @@ mod tests {
         let dhcp = config.join("dhcp");
         let proxy = config.join("https-dns-proxy");
         fs::write(&dhcp, SOURCE).unwrap();
-        fs::write(&proxy, b"config main\n").unwrap();
+        let package = "config main 'config'\n option force_dns '0'\n option dnsmasq_config_update '-'\nconfig https-dns-proxy\n option resolver_url 'https://dns.example/query'\n option listen_port '5053'\n";
+        fs::write(&proxy, package).unwrap();
         fs::set_permissions(&dhcp, fs::Permissions::from_mode(0o600)).unwrap();
         let first = observe().unwrap();
         let record = first.record;
@@ -441,13 +522,72 @@ mod tests {
         fs::set_permissions(&dhcp, fs::Permissions::from_mode(0o644)).unwrap();
         assert!(!record.final_image(observe().unwrap().record));
         fs::set_permissions(&dhcp, fs::Permissions::from_mode(0o600)).unwrap();
-        fs::write(&proxy, b"config main\n#\n").unwrap();
+        fs::write(&proxy, format!("{package}# comment\n")).unwrap();
         assert!(!record.final_image(observe().unwrap().record));
-        assert!(observe().unwrap().matches(pin).is_err());
-        fs::write(&proxy, b"config main\n").unwrap();
+        observe().unwrap().matches(pin).unwrap();
+        let reordered = "config dnsmasq\n list server '127.0.0.1#5053'\n option noresolv 1\n option domain \"lan\" # comment\n option localuse 0\n option leasefile '/tmp/dhcp.leases'\nconfig dhcp lan\n option localuse 1\n option start 120\nconfig host\n option name 'printer'\n option ip '192.168.1.3'\n";
+        fs::write(&dhcp, reordered).unwrap();
+        let formatted = package.replace(
+            " option force_dns '0'\n option dnsmasq_config_update '-'",
+            " option dnsmasq_config_update '-'\n option force_dns 0",
+        );
+        fs::write(&proxy, &formatted).unwrap();
+        let changed = observe().unwrap();
+        assert!(!durable.final_image(changed.record));
+        changed.matches(pin).unwrap();
+        for bad in [
+            reordered.replace("5053", "5054"),
+            reordered.replace("domain \"lan\"", "domain intranet"),
+            reordered.replace("localuse 0", "localuse 1"),
+            reordered.replace("config host", "config dnsmasq"),
+            reordered.replace("option start 120", "list dhcp_option '6,192.0.2.1'"),
+            reordered.replace(
+                "option localuse",
+                "list server '/zone/192.0.2.1'\n option localuse",
+            ),
+        ] {
+            fs::write(&dhcp, bad).unwrap();
+            assert!(observe().and_then(|s| s.matches(pin)).is_err());
+        }
+        fs::write(&dhcp, reordered).unwrap();
+        for bad in [
+            package.replace("dns.example", "other.example"),
+            package.replace("5053", "5054"),
+            package.replace("'-'", "'*'"),
+            package.replace("force_dns '0'", "force_dns '1'"),
+        ] {
+            fs::write(&proxy, bad).unwrap();
+            assert!(observe().and_then(|s| s.matches(pin)).is_err());
+        }
+        fs::write(&proxy, package).unwrap();
         fs::write(changes.join("dhcp"), b"pending").unwrap();
         assert!(observe().is_err());
         fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn durable_order_preserves_lists_and_providers() {
+        let servers =
+            "config dnsmasq\n list server '127.0.0.1#5053'\n list server '127.0.0.1#5054'\n";
+        let reversed =
+            "config dnsmasq\n list server '127.0.0.1#5054'\n list server '127.0.0.1#5053'\n";
+        assert_ne!(
+            dns_settings(servers.as_bytes(), false).unwrap(),
+            dns_settings(reversed.as_bytes(), false).unwrap()
+        );
+        let a = "config https-dns-proxy\n option listen_port 5053\n";
+        let b = "config https-dns-proxy\n option listen_port 5054\n";
+        assert_ne!(
+            dns_settings(format!("{a}{b}").as_bytes(), true).unwrap(),
+            dns_settings(format!("{b}{a}").as_bytes(), true).unwrap()
+        );
+        for extra in [
+            "option listen_port 5054",
+            "list listen_port 5053",
+            "option force_dns '1'; option foo bar",
+        ] {
+            assert!(dns_settings(format!("{a}{extra}").as_bytes(), true).is_err());
+        }
     }
 
     #[test]

@@ -481,7 +481,7 @@ fn commission(stage: &mut Stage) -> Result<()> {
             authority::Grant::factory(Path::new(authority::ROOT), 0)?.ok_or_else(invalid)?;
         require(current.digest == digest)?;
         if matches!(resolver, crate::model::Resolver::Dnsmasq { .. }) {
-            local::install(current.router_dns_v1.ok_or_else(invalid)?)?;
+            local::install(current.router_dns_v2.ok_or_else(invalid)?)?;
             true
         } else {
             false
@@ -505,8 +505,8 @@ fn matches_grant(gate: &Gate) -> Result<()> {
     match gate.grant {
         Some(hash) => {
             let current = authority::Grant::read()?;
-            require(current.digest == hash && gate.router_dns == current.router_dns_v1.is_some())?;
-            if let Some(pin) = current.router_dns_v1 {
+            require(current.digest == hash && gate.router_dns == current.router_dns_v2.is_some())?;
+            if let Some(pin) = current.router_dns_v2 {
                 local::verify(pin)?;
             }
             Ok(())

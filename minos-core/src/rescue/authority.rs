@@ -32,7 +32,7 @@ struct Settings {
         deserialize_with = "pin",
         skip_serializing_if = "Option::is_none"
     )]
-    router_dns_v1: Option<[u8; 32]>,
+    router_dns_v2: Option<[u8; 32]>,
 }
 fn pin<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Option<[u8; 32]>, D::Error> {
     <[u8; 32]>::deserialize(d).map(Some)
@@ -85,7 +85,7 @@ pub(super) fn render_with_dns(
         xray_sha256,
         exclusive: true,
         local_doh: local_doh.map(<[_]>::to_vec),
-        router_dns_v1: None,
+        router_dns_v2: None,
         probe: Some(ProbeSettings {
             url: url.to_owned(),
             ip,
@@ -105,8 +105,8 @@ pub(super) fn parse(bytes: &[u8]) -> Result<([u8; 32], Option<Probe>)> {
 
 pub(super) fn seal_local(bytes: &[u8], digest: [u8; 32]) -> Result<Vec<u8>> {
     let mut settings: Settings = serde_json::from_slice(bytes)?;
-    require(settings.local_doh.is_some() && settings.router_dns_v1.is_none())?;
-    settings.router_dns_v1 = Some(digest);
+    require(settings.local_doh.is_some() && settings.router_dns_v2.is_none())?;
+    settings.router_dns_v2 = Some(digest);
     let out = serde_json::to_vec(&settings)?;
     require(handover(&out)? == Some(digest))?;
     Ok(out)
@@ -116,7 +116,7 @@ pub(super) fn handover(bytes: &[u8]) -> Result<Option<[u8; 32]>> {
 }
 
 struct Parsed {
-    router_dns_v1: Option<[u8; 32]>,
+    router_dns_v2: Option<[u8; 32]>,
     engine: [u8; 32],
     probe: Option<Probe>,
     local_doh: Option<Vec<SocketAddr>>,
@@ -125,8 +125,8 @@ impl Parsed {
     // A legacy list identifies listeners for read-only inspection. It never
     // commissioned a change to the router's resolver or WAN admission.
     fn handover(&self) -> Result<Option<[u8; 32]>> {
-        require(self.local_doh.is_some() == self.router_dns_v1.is_some())?;
-        Ok(self.router_dns_v1)
+        require(self.local_doh.is_some() == self.router_dns_v2.is_some())?;
+        Ok(self.router_dns_v2)
     }
 }
 
@@ -134,7 +134,7 @@ fn decode(bytes: &[u8]) -> Result<Parsed> {
     require(bytes.len() <= MAX_BYTES as usize)?;
     let s: Settings = serde_json::from_slice(bytes)?;
     require(
-        s.router_dns_v1
+        s.router_dns_v2
             .is_none_or(|pin| pin != [0; 32] && s.local_doh.is_some()),
     )?;
     require(s.profile == PROFILE && s.exclusive)?;
@@ -160,7 +160,7 @@ fn decode(bytes: &[u8]) -> Result<Parsed> {
         None
     };
     Ok(Parsed {
-        router_dns_v1: s.router_dns_v1,
+        router_dns_v2: s.router_dns_v2,
         engine: out,
         probe,
         local_doh: s.local_doh,
@@ -185,7 +185,7 @@ pub(super) fn approved_digest(digest: &[u8]) -> Result<[u8; 32]> {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Grant {
-    pub(super) router_dns_v1: Option<[u8; 32]>,
+    pub(super) router_dns_v2: Option<[u8; 32]>,
     pub(crate) engine: [u8; 32],
     pub(crate) id: (u64, u64),
     pub(crate) digest: [u8; 32],
@@ -208,7 +208,7 @@ impl Grant {
         let parsed = decode(&bytes)?;
         Ok((
             Self {
-                router_dns_v1: parsed.router_dns_v1,
+                router_dns_v2: parsed.router_dns_v2,
                 engine: parsed.engine,
                 id,
                 digest: Sha256::digest(&bytes).into(),
@@ -320,6 +320,13 @@ mod tests {
         assert!(seal_local(&legacy, [0; 32]).is_err());
         let valid = seal_local(&legacy, [2; 32]).unwrap();
         assert_eq!(handover(&valid).unwrap(), Some([2; 32]));
+        let mut old: serde_json::Value = serde_json::from_slice(&valid).unwrap();
+        old["router_dns_v1"] = old
+            .as_object_mut()
+            .unwrap()
+            .remove("router_dns_v2")
+            .unwrap();
+        assert!(handover(&serde_json::to_vec(&old).unwrap()).is_err());
         assert!(seal_local(&valid, [3; 32]).is_err());
         for bytes in [&system, &legacy] {
             for bad in [
@@ -328,7 +335,7 @@ mod tests {
                 serde_json::json!(vec![0; 32]),
             ] {
                 let mut value: serde_json::Value = serde_json::from_slice(bytes).unwrap();
-                value["router_dns_v1"] = bad;
+                value["router_dns_v2"] = bad;
                 assert!(handover(&serde_json::to_vec(&value).unwrap()).is_err());
             }
         }
