@@ -1760,3 +1760,25 @@ for (const reply of ['09007199254740994','18446744073709551616','900719925474099
 		assert.equal(await p.evaluate(()=>calls.filter(c=>c.method==='submit').length),1);
 	});
 }
+test('activation blocker suppresses contradictory runtime and expires on fresh observation', async t => {
+	const p = await open(t, {width:320});
+	await p.evaluate(() => { snapshot.blocker = 'not_commissioned'; });
+	await poll(p);
+	assert.match(await view(p).innerText(), /Первичная настройка Minos не завершена/);
+	assert.doesNotMatch(await view(p).innerText(), /Сейчас · Через VPN/);
+	await box(p,'VPN для роутера').click();
+	await button(p,'Проверить изменения').click();
+	assert.ok(await button(p,'Подтвердить').isDisabled());
+	await button(p,'Отменить').click();
+	await p.evaluate(() => { snapshot.blocker = '<script>private-key</script>'; });
+	await poll(p);
+	assert.doesNotMatch(await view(p).innerText(), /private-key|Первичная настройка/);
+	assert.match(await view(p).innerText(), /Применение пока недоступно/);
+	assert.ok(await p.evaluate(()=>document.documentElement.scrollWidth<=innerWidth));
+	await p.evaluate(() => { delete snapshot.blocker; });
+	await poll(p);
+	assert.doesNotMatch(await view(p).innerText(), /Применение пока недоступно|Первичная настройка/);
+	await box(p,'VPN для роутера').click();
+	await button(p,'Проверить изменения').click();
+	assert.ok(await button(p,'Подтвердить').isEnabled());
+});

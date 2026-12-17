@@ -23,6 +23,16 @@ const errors = {
 	uncertain: 'Результат применения неизвестен. Сверьте настройки после обновления. Не отправляйте изменение повторно.'
 };
 
+const blockers = {
+	not_commissioned: 'Первичная настройка Minos не завершена. Проверьте параметры сети и DNS перед запуском.',
+	configuration: 'Minos не смог загрузить настройки. Проверьте конфигурацию службы.',
+	topology: 'Не удалось подтвердить сетевые интерфейсы. Проверьте WAN, LAN и сети Docker.',
+	resolver: 'Minos не подтвердил работу DNS. Сверьте выбранные серверы с активными в разделе DNS.',
+	engine: 'Minos не подтвердил готовность Xray. Проверьте установленную версию и журнал.',
+	ownership: 'Не удалось подтвердить, кто управляет маршрутизацией. Проверьте активные службы VPN.',
+	recovery: 'Восстановление не завершено. Проверьте состояние подключения и журнал.'
+};
+
 function lookup(map, key, fallback) {
 	return typeof key === 'string' && Object.prototype.hasOwnProperty.call(map, key) ? map[key] : fallback;
 }
@@ -67,7 +77,7 @@ return baseclass.extend({
 		let editable = canEdit === true && [review, prepare, cancel].every(fn => typeof fn === 'function');
 		let latest, base, selected, editId, busy, unavailable, reviewTimer;
 		let canApply = false, revoked = false;
-		let targetRevision, runtime, lostReply = false;
+		let targetRevision, runtime, blocker, lostReply = false;
 		let generation = 0;
 		let online = false, conflict = false, message = '';
 		const inputs = {}, facts = {}, changes = {};
@@ -137,7 +147,8 @@ return baseclass.extend({
 			if (!online && unavailable === 'unavailable')
 				hint = 'Нет связи со службой Minos. Проверьте доступ к роутеру. Если другие страницы LuCI открываются, уточните у администратора, включена ли служба.';
 			else if (online && !canApply)
-				hint = 'Нет подтверждённых данных о сети. ' + (editable ? 'Настройки можно проверить. Применение пока недоступно.' : 'Состояние защиты неизвестно.');
+				hint = lookup(blockers, blocker, 'Нет подтверждённых данных о сети.') + ' ' +
+					(editable ? 'Настройки можно проверить. Применение пока недоступно.' : 'Состояние защиты неизвестно.');
 			show(notice, hint);
 			const issue = !online && !hint && lookup(errors, unavailable, 'Данные недоступны. Ожидаем обновления.');
 			show(alert, [
@@ -211,13 +222,14 @@ return baseclass.extend({
 				available = false;
 				error = 'stale';
 			}
-			const allowed = available && data.canApply !== false;
+			const allowed = available && data.blocker == null && data.canApply !== false;
 			if (allowed !== canApply)
 				invalidate();
 			canApply = allowed;
 			online = available;
 			unavailable = error;
-			runtime = online ? Object.fromEntries(keys.map(k => [k, data.runtime?.[k]])) : null;
+			blocker = online ? data.blocker : null;
+			runtime = online && blocker == null ? Object.fromEntries(keys.map(k => [k, data.runtime?.[k]])) : null;
 			if (online) {
 				latest = { revision: data.revision, policy: Object.fromEntries(keys.map(k => [k, data.policy[k]])) };
 				reconcile();

@@ -244,6 +244,14 @@ fn decode_reply(method: Method, bytes: &[u8]) -> Result<Reply, Error> {
     }
     let reply = result?;
     let valid = match (method, &reply) {
+        (
+            Method::Status,
+            Reply::Status {
+                runtime: Some(_),
+                blocker: Some(_),
+                ..
+            },
+        ) => false,
         (Method::Status, Reply::Status { revision, .. })
         | (Method::Submit, Reply::Submitted { revision }) => revision
             .parse::<u64>()

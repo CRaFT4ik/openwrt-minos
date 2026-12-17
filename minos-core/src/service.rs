@@ -174,11 +174,30 @@ impl Observation {
 /// It cannot stage, commit, or approve an edit.
 pub struct Recovery<'a>(pub(crate) Authority<'a>);
 
+/// Public status vocabulary. No paths, provider errors or configuration values.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ActivationBlocker {
+    NotCommissioned,
+    Configuration,
+    Topology,
+    Resolver,
+    Engine,
+    Ownership,
+    Recovery,
+    NoObservation,
+}
+
 /// Trusted, private-to-controller code. All methods run on the single writer
 /// thread. Use bounded operations, no background mutations and no recursive
 /// calls. The transport never waits on clients while a transition is owned.
 /// A client timeout cannot cancel an already started durable transaction.
 pub trait Runtime: Send + 'static {
+    /// Public reason only. Never copy backend errors or private configuration.
+    fn blocker(&self) -> ActivationBlocker {
+        ActivationBlocker::NoObservation
+    }
+
     /// One shared deadline across preparation and completion, including
     /// verification and any rollback. Independent evidence expires as usual.
     fn activation_budget(&self) -> ActivationBudget {
@@ -240,6 +259,19 @@ pub trait Runtime: Send + 'static {
 }
 pub struct Unavailable;
 impl Runtime for Unavailable {
+    fn blocker(&self) -> ActivationBlocker {
+        ActivationBlocker::NotCommissioned
+    }
+    fn prepare(&mut self, _: Preparation<'_>) -> Prepared {
+        Prepared::Rejected
+    }
+}
+
+pub struct Blocked(pub ActivationBlocker);
+impl Runtime for Blocked {
+    fn blocker(&self) -> ActivationBlocker {
+        self.0
+    }
     fn prepare(&mut self, _: Preparation<'_>) -> Prepared {
         Prepared::Rejected
     }
@@ -259,6 +291,8 @@ pub enum Reply {
         revision: String,
         policy: Policy,
         runtime: Option<Facts>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        blocker: Option<ActivationBlocker>,
     },
     Events {
         events: Vec<Event>,
@@ -597,6 +631,7 @@ impl Controller {
                         router_vpn: d.router_vpn,
                         kill_switch: d.kill_switch,
                     },
+                    blocker: runtime.is_none().then(|| self.runtime.blocker()),
                     runtime,
                 })
             }
@@ -689,6 +724,28 @@ impl Controller {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn activation_blocker_is_an_enum_and_never_grants_a_runtime() {
+        let path = std::env::temp_dir().join(format!("minos-blocker-{}", std::process::id()));
+        for (blocker, code) in [
+            (ActivationBlocker::NotCommissioned, "not_commissioned"),
+            (ActivationBlocker::Resolver, "resolver"),
+            (ActivationBlocker::Ownership, "ownership"),
+        ] {
+            let mut ctl =
+                Controller::new(Store::open_for_test(&path).unwrap(), Blocked(blocker)).unwrap();
+            let reply = ctl
+                .handle(Method::Status, None, b"{}", now().unwrap() + REVIEW)
+                .unwrap();
+            let mut wire = serde_json::to_value(reply).unwrap();
+            assert_eq!(wire["blocker"], code);
+            assert!(wire["runtime"].is_null());
+            wire["blocker"] = "private details".into();
+            assert!(serde_json::from_value::<Reply>(wire).is_err());
+        }
+        std::fs::remove_dir_all(path).unwrap();
+    }
+
     #[test]
     fn suspend_expires_edits_and_observation() {
         let start = Duration::from_secs(10);

@@ -98,7 +98,9 @@ async function request(method, ...args) {
 async function snapshot() {
 	const expires = Date.now() + 5000;
 	try {
-		const { revision, policy, runtime } = await request(status);
+		const { revision, policy, runtime, blocker } = await request(status);
+		if (blocker != null)
+			return { data: { revision, policy, blocker, runtime: null, canApply: false }, expires };
 		const routes = ['vpn', 'direct', 'blocked', 'error'];
 		const canApply = routes.includes(runtime?.client_vpn) && routes.includes(runtime?.router_vpn) &&
 			['active', 'off', 'error'].includes(runtime?.kill_switch);
