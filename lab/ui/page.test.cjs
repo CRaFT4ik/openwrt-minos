@@ -88,6 +88,8 @@ async function open(t, { width = 1100, missing = '', mode = '', secure = false }
 				return {access:args[2] !== missing && args[2] !== window.revoked};
 			}
 			if (method === 'status') {
+				if (statusMode === 'configuration' || statusMode === 'ownership')
+					return {result:{blocker:statusMode}};
 				if (statusMode === 'offline') throw new Error('private');
 				if (statusMode === 'wait') return new Promise(resolve => { window.pollDone = resolve; });
 				if (statusMode === 'partial') return { result: { ...snapshot, runtime: { client_vpn: 'vpn' } } };
@@ -107,7 +109,7 @@ async function open(t, { width = 1100, missing = '', mode = '', secure = false }
 		};
 		await L.require('view.minos.overview');
 	}, {sources,revision,missing,mode});
-	await p.locator('#minos-overview').waitFor();
+	await p.locator(mode==='configuration' || mode==='ownership' ? '#minos-diagnostic' : '#minos-overview').waitFor();
 	return p;
 }
 const button = (p,name) => p.getByRole('button',{name});
@@ -1886,6 +1888,48 @@ for (const reply of ['09007199254740994','18446744073709551616','900719925474099
 		assert.equal(await p.evaluate(()=>calls.filter(c=>c.method==='submit').length),1);
 	});
 }
+test('DNS diagnostic status hides editors and keeps events and status polling live',async t=>{
+	const p=await open(t,{width:320,mode:'configuration'});
+	const notice=p.locator('#minos-diagnostic');
+	const log=p.locator('#minos-events');
+	async function diagnostic(reason) {
+		assert.ok(await notice.isVisible());
+		assert.match(await notice.innerText(),/Только диагностика/);
+		assert.match(await notice.innerText(),reason);
+		assert.ok(await view(p).isHidden());
+		assert.ok(await p.locator('#minos-access').isHidden());
+		assert.equal(await p.locator('#minos-dashboard :is(input,select,textarea,button):not(#minos-events *):visible').count(),0);
+		assert.doesNotMatch(await p.locator('#minos-dashboard').innerText(),/9007199254740993|Сейчас · Через VPN/);
+		assert.ok(await p.evaluate(()=>document.documentElement.scrollWidth<=innerWidth));
+	}
+	await diagnostic(/Не удалось проверить настройки первого запуска/);
+	await p.evaluate(()=>{
+		window.rows=[{at:0,code:'started'}];
+		window.eventReply=()=>({result:{events:rows}});
+	});
+	await log.locator('summary').click();
+	await log.getByText('Служба Minos запущена').waitFor();
+	await p.evaluate(()=>{window.rows=[{at:0,code:'rejected'}];});
+	await poll(p,'ownership');
+	await diagnostic(/Разрешение на первый запуск изменилось или недоступно/);
+	assert.doesNotMatch(await notice.innerText(),/Не удалось проверить настройки первого запуска/);
+	assert.match(await log.innerText(),/отклонены/);
+	await poll(p);
+	assert.ok(await notice.isHidden());
+	assert.ok(await box(p,'VPN для роутера').isEnabled());
+	await box(p,'VPN для роутера').click();
+	await poll(p,'configuration');
+	await diagnostic(/Не удалось проверить настройки первого запуска/);
+	await p.evaluate(()=>{window.snapshot={blocker:'ownership',extra:'private-marker'};});
+	await poll(p);
+	assert.ok(await notice.isHidden());
+	assert.doesNotMatch(await p.locator('#minos-dashboard').innerText(),/private-marker/);
+	const methods=await p.evaluate(()=>calls.filter(c=>c.object!=='session').map(c=>c.method));
+	assert.equal(methods.filter(m=>m==='status').length,5);
+	assert.ok(methods.filter(m=>m==='events').length>=2);
+	assert.deepEqual([...new Set(methods)],['status','events']);
+});
+
 test('activation blocker suppresses contradictory runtime and expires on fresh observation', async t => {
 	const p = await open(t, {width:320});
 	await p.evaluate(() => { snapshot.blocker = 'not_commissioned'; });
