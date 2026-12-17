@@ -19,6 +19,11 @@ pub(crate) enum CommissionError {
 
 pub(crate) struct RuntimeCandidate(Vec<u8>);
 impl RuntimeCandidate {
+    pub(super) fn resume(bytes: &[u8], expected: [u8; 32]) -> std::io::Result<Self> {
+        let (digest, probe) = authority::parse(bytes)?;
+        super::require(digest == expected && probe.is_some())?;
+        Ok(Self(bytes.to_vec()))
+    }
     pub(crate) fn bytes(&self) -> &[u8] {
         &self.0
     }

@@ -57,7 +57,7 @@ pub(super) fn render(engine: [u8; 32], url: &str, ip: Option<std::net::IpAddr>) 
     require(digest == engine && probe.is_some())?;
     Ok(bytes)
 }
-fn parse(bytes: &[u8]) -> Result<([u8; 32], Option<Probe>)> {
+pub(super) fn parse(bytes: &[u8]) -> Result<([u8; 32], Option<Probe>)> {
     require(bytes.len() <= MAX_BYTES as usize)?;
     let s: Settings = serde_json::from_slice(bytes)?;
     require(s.profile == PROFILE && s.exclusive)?;

@@ -18,6 +18,7 @@ struct Image {
 }
 pub(super) struct Original {
     pub(super) id: [u8; 32],
+    firewall: [u8; 32],
     network: Image,
     rescue: Image,
 }
@@ -29,7 +30,7 @@ pub(super) fn capture() -> Check<Original> {
 fn capture_in(dir: &Path, deltas: &Path, uid: u32) -> Check<Original> {
     eligibility::pending(deltas, uid)?;
     let mut stamp = Sha256::new();
-    let (mut network, mut rescue) = (None, None);
+    let (mut network, mut rescue, mut firewall) = (None, None, None);
     let digest = scan_config(dir, deltas, uid, |name, m, bytes| {
         stamp.update(m.dev().to_be_bytes());
         stamp.update(m.ino().to_be_bytes());
@@ -43,6 +44,7 @@ fn capture_in(dir: &Path, deltas: &Path, uid: u32) -> Check<Original> {
             gid: m.gid(),
         };
         match name {
+            "firewall" => firewall = Some(img.hash(&img.bytes)),
             "network" => network = Some(img),
             "minos_rescue" => rescue = Some(img),
             _ => {}
@@ -56,16 +58,55 @@ fn capture_in(dir: &Path, deltas: &Path, uid: u32) -> Check<Original> {
     }
     Ok(Original {
         id: stamp.finalize().into(),
+        firewall: firewall.ok_or(Files)?,
         network,
         rescue: rescue.ok_or(Files)?,
     })
 }
 
+impl Image {
+    fn hash(&self, bytes: &[u8]) -> [u8; 32] {
+        Sha256::new()
+            .chain_update(self.mode.to_be_bytes())
+            .chain_update(self.gid.to_be_bytes())
+            .chain_update(bytes)
+            .finalize()
+            .into()
+    }
+}
+
 impl Original {
+    // At boot an interrupted transaction may already have enabled the
+    // guard. Reconstruct the disabled input only after comparing real
+    // bytes with libuci. No file is written by this projection.
+    #[allow(dead_code)]
+    pub(super) fn resume(mut self, mut cursor: Value) -> Result<Edits> {
+        let enabled = cursor["minos_rescue"][0]["enabled"] == "1";
+        if enabled {
+            let Patch::Digit(index) = scan(
+                &self.rescue.bytes,
+                &cursor["minos_rescue"],
+                "main",
+                "enabled",
+            )?
+            else {
+                return Err(invalid());
+            };
+            self.rescue.bytes[index] = b'0';
+            cursor["minos_rescue"][0]["enabled"] = json!("0");
+        }
+        let mut edits = self.verify(cursor).map_err(|_| invalid())?;
+        if enabled {
+            edits.rescue.source.bytes.clone_from(&edits.rescue.proposed);
+        }
+        Ok(edits)
+    }
+
     pub(super) fn verify(self, cursor: Value) -> Check<Edits> {
         let (network, rescue) =
             project(&self.network.bytes, &self.rescue.bytes, cursor).map_err(|_| Files)?;
         Ok(Edits {
+            firewall: self.firewall,
             network: Edit {
                 source: self.network,
                 proposed: network,
@@ -82,8 +123,31 @@ impl Original {
 /// compare exact preimages under exclusion and verify the installed cursor.
 #[allow(dead_code)]
 pub(crate) struct Edits {
+    firewall: [u8; 32],
     pub(crate) network: Edit,
     pub(crate) rescue: Edit,
+}
+
+impl Edits {
+    // Filesystem identity can change across reboot. Bind all bytes,
+    // groups and modes in each permitted write order instead.
+    #[allow(dead_code)]
+    pub(super) fn images(&self) -> [[u8; 32]; 3] {
+        let hash = |guard: &[u8], network: &[u8]| -> [u8; 32] {
+            Sha256::new()
+                .chain_update(b"minos-config-v1")
+                .chain_update(self.rescue.source.hash(guard))
+                .chain_update(self.network.source.hash(network))
+                .chain_update(self.firewall)
+                .finalize()
+                .into()
+        };
+        [
+            hash(self.rescue.original(), self.network.original()),
+            hash(self.rescue.replacement(), self.network.original()),
+            hash(self.rescue.replacement(), self.network.replacement()),
+        ]
+    }
 }
 
 pub(crate) struct Edit {
@@ -407,5 +471,59 @@ mod tests {
         let mut state = cursor(None);
         state["defaults"][0]["flow_offloading_hw"] = json!("1");
         assert!(project(NETWORK.as_bytes(), RESCUE.as_bytes(), state).is_err());
+    }
+    #[test]
+    fn replay_derives_only_remaining_edits_from_each_actual_cursor() {
+        for initial in [None, Some("0"), Some("1")] {
+            let input = match initial {
+                None => NETWORK.to_owned(),
+                Some(digit) => format!("{NETWORK} option auto '{digit}'\n"),
+            };
+            let original = |net: &[u8], rescue: &[u8]| Original {
+                id: [0; 32],
+                firewall: [1; 32],
+                network: Image {
+                    bytes: net.into(),
+                    mode: 0o640,
+                    gid: 17,
+                },
+                rescue: Image {
+                    bytes: rescue.into(),
+                    mode: 0o600,
+                    gid: 0,
+                },
+            };
+            let plan = original(input.as_bytes(), RESCUE.as_bytes())
+                .verify(cursor(initial))
+                .unwrap();
+            let states = plan.images();
+            assert_ne!(states[0], states[1]);
+            assert_eq!(states[1] == states[2], initial == Some("0"));
+            for step in 0..=2 {
+                let ready = step == 2;
+                let net = if ready {
+                    plan.network.replacement()
+                } else {
+                    plan.network.original()
+                };
+                let guard = if step == 0 {
+                    plan.rescue.original()
+                } else {
+                    plan.rescue.replacement()
+                };
+                let mut live = cursor(if ready { Some("0") } else { initial });
+                if step != 0 {
+                    live["minos_rescue"][0]["enabled"] = json!("1");
+                }
+                let pending = original(net, guard).resume(live.clone()).unwrap();
+                assert_eq!(pending.images()[0], states[step]);
+                assert_eq!(pending.images()[2], states[2]);
+                let mut drift = original(net, guard);
+                drift.firewall = [2; 32];
+                assert_ne!(drift.resume(live.clone()).unwrap().images()[2], states[2]);
+                live["minos_rescue"][0]["enabled"] = json!(if step == 0 { "1" } else { "0" });
+                assert!(original(net, guard).resume(live).is_err());
+            }
+        }
     }
 }
