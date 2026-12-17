@@ -1,6 +1,7 @@
 """Offline static-bridge ARM rehearsal with three real https-dns-proxy listeners.
 
-Run with KERNEL IMAGE --fixture for just OpenWrt, or KERNEL IMAGE FEED KEY
+Run with KERNEL IMAGE --fixture for just OpenWrt, --loopback to exercise
+the early resolver handover on a disposable disk, or KERNEL IMAGE FEED KEY
 [CURL_REPO] for signed Minos activation. Both require the isolated arm_network
 dependencies, MINOS_TOOLS and the Rust aarch64-unknown-linux-musl target.
 """
@@ -9,6 +10,7 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
+import time
 
 from arm_guest import guest
 from arm_network import Segment, ports
@@ -60,10 +62,31 @@ sha256sum /etc/config/dhcp /etc/config/https-dns-proxy /etc/hosts /etc/minos-ca.
 
 
 PROBE = r"""set -e
+resolver_sample() {
+ # Follow the host and jail chains independently. A guest-absolute symlink
+ # under /proc/PID/root would otherwise resolve relative to the caller.
+ for pid in host $(pidof ntpd || :); do
+  prefix=
+  if test "$pid" != host; then prefix=/proc/$pid/root; fi
+  file=/etc/resolv.conf
+  for step in 1 2 3 4 5; do
+   target=$(readlink "$prefix$file" 2>/dev/null || :)
+   inode=$(ls -id "$prefix$file" 2>/dev/null | awk '{print $1}')
+   echo "SAMPLE resolver pid=$pid path=$file inode=$inode link=$target"
+   case "$target" in
+    '') awk '$1=="nameserver"{ print "SAMPLE nameserver " $2 }' "$prefix$file" 2>/dev/null || :; break;;
+    /*) file=$target;;
+    ../dev/*) file=/dev/${target#../dev/};;
+    *) file=${file%/*}/$target;;
+   esac
+  done
+ done
+}
 probe() {
  sha256sum -c /root/dns.before
+ resolver_sample
  for i in $(seq 1 24); do
-  if /tmp/minos-doh-control; then return 0; fi
+  if /tmp/minos-doh-control; then resolver_sample; return 0; fi
   if test "$i" = 4; then
    logread | grep -E 'dnsmasq.*(nameserver|rebind|private|upstream)' |tail -12 |sed 's/^/SAMPLE /'
   fi
@@ -76,12 +99,54 @@ probe
 """
 
 
-def scripts(fixture):
+LOOPBACK = r"""
+# Only the standalone fixture has a route to the synthetic time server.
+uci set network.clock=route
+uci set network.clock.interface='wan'
+uci set network.clock.target='209.0.0.6/32'
+uci set network.clock.gateway='198.51.100.2'
+uci commit network
+uci set dhcp.@dnsmasq[0].localuse=0
+uci commit dhcp
+sha256sum /etc/config/dhcp /etc/config/https-dns-proxy /etc/hosts /etc/minos-ca.pem >/root/dns.before
+cat >/etc/init.d/loopback-fixture <<'EARLY'
+#!/bin/sh /etc/rc.common
+START=13
+start() {
+ dir=/tmp/resolv.conf.d
+ ls -ldn "$dir" "$dir"/resolv.conf* >/tmp/early.before
+ test "$(readlink "$dir/resolv.conf")" = resolv.conf.auto || return 1
+ test "$(uci get dhcp.@dnsmasq[0].localuse)" = 0 || return 1
+ test "$(uci get dhcp.@dnsmasq[0].domain)" = lan || return 1
+ printf 'search lan\nnameserver 127.0.0.1\nnameserver ::1\n' >"$dir/fixture.next" || return 1
+ chmod 644 "$dir/fixture.next" || return 1
+ mv -f "$dir/fixture.next" "$dir/resolv.conf" || return 1
+ ls -id "$dir/resolv.conf" >/tmp/early.resolver
+}
+EARLY
+chmod 755 /etc/init.d/loopback-fixture
+/etc/init.d/loopback-fixture enable
+test -L /etc/rc.d/S13loopback-fixture
+"""
+
+STABLE = r"""
+sed 's/^/SAMPLE before /' /tmp/early.before
+ls -ldn /tmp/resolv.conf.d /tmp/resolv.conf.d/resolv.conf* | sed 's/^/SAMPLE after /'
+test "$(ls -id /tmp/resolv.conf.d/resolv.conf)" = "$(cat /tmp/early.resolver)"
+test "$(cat /etc/resolv.conf)" = "$(printf 'search lan\nnameserver 127.0.0.1\nnameserver ::1\n')"
+grep -q '^nameserver 198\.51\.100\.2$' /tmp/resolv.conf.d/resolv.conf.auto
+pidof ntpd >/dev/null
+"""
+
+
+def scripts(fixture, loopback=False):
     # Reuse the exact runtime network without the usual DoH package removal.
     _, network = STATIC_STANDBY.split(PREREQUISITES + SYSTEM_DNS + INSTALL +
                                        "\ntest -d /usr/share/xray\n")
     if fixture:
         setup = configure() + network.replace("option auto '0'", "option auto '1'")
+        if loopback:
+            setup += LOOPBACK
         setup += "sync\necho 'TEST=> prepared'\n"
         check = PROBE + r"""
 # Native restart is a procd reload with an unchanged instance definition.
@@ -139,6 +204,8 @@ echo "SAMPLE DNS replacement $after"
 probe
 test "$(generation)" = "$after"
 """
+        if loopback:
+            check += STABLE
     else:
         setup = configure() + PREREQUISITES + INSTALL + network
         setup += "sync\necho 'TEST=> prepared'\n"
@@ -157,10 +224,11 @@ def check_dns(counts, rounds):
 
 
 def main(kernel, image, *args):
-    fixture = args == ('--fixture',)
+    loopback = args == ('--loopback',)
+    fixture = args == ('--fixture',) or loopback
     if not fixture and len(args) not in (2, 3):
-        raise SystemExit("expected KERNEL IMAGE --fixture or KERNEL IMAGE FEED KEY [CURL_REPO]")
-    setup, check = scripts(fixture)
+        raise SystemExit("expected KERNEL IMAGE --fixture, --loopback or FEED KEY [CURL_REPO]")
+    setup, check = scripts(fixture, loopback)
     files = [] if fixture else inputs(*args)
     with tempfile.TemporaryDirectory() as d, Segment('lan', d) as lan, Segment('wan', d) as wan:
         control = Path(d) / 'minos-doh-control'
@@ -170,18 +238,31 @@ def main(kernel, image, *args):
                        check=True, timeout=60)
         files.extend([(control, control.name), (Path(d) / 'ca.pem', 'ca.pem')])
 
-        baseline = None
+        baseline = ntp = None
 
         @contextmanager
         def links():
-            nonlocal baseline
+            nonlocal baseline, ntp
             # A new context starts while this disposable guest is powered off.
             # Exclude first-boot DNS before synthetic settings were installed.
             baseline = wan.request('dns')
+            if loopback:
+                ntp = wan.request('ntp')
             with ports(lan,wan) as link:
                 yield link
 
         def witness(_):
+            if loopback:
+                deadline = time.monotonic() + 90
+                while True:
+                    sample = wan.request('ntp')
+                    if (sum(sample['doh']) > sum(ntp['doh']) and sample['requests'] > ntp['requests']
+                            and sample['replies'] > ntp['replies'] and sample['bad'] == ntp['bad']):
+                        print("SAMPLE NTP via DoH", sample, flush=True)
+                        break
+                    if time.monotonic() >= deadline:
+                        raise RuntimeError("no NTP round trip after local DNS start", sample)
+                    time.sleep(2)
             current = wan.request('dns')
             counts = {key: [a-b for a,b in zip(value,baseline[key])]
                       if isinstance(value,list) else value-baseline[key]
