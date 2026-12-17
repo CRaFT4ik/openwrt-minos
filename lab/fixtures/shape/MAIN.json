@@ -1,0 +1,669 @@
+{
+  "log": {
+    "loglevel": "error"
+  },
+  "dns": {
+    "disableFallback": true,
+    "queryStrategy": "UseIP",
+    "disableFallbackIfMatch": true,
+    "servers": [
+      {
+        "queryStrategy": "UseIPv4",
+        "port": 443,
+        "tag": "dns-in-default",
+        "address": "https://resolver.invalid/dns-query"
+      },
+      {
+        "port": 2003,
+        "address": "127.0.0.1",
+        "queryStrategy": "UseIP",
+        "finalQuery": true,
+        "domains": [
+          "domain:dns0.invalid",
+          "domain:dns1.invalid",
+          "domain:dns2.invalid",
+          "domain:dns3.invalid"
+        ],
+        "tag": "dns-in-dns"
+      },
+      {
+        "port": 2003,
+        "address": "127.0.0.1",
+        "queryStrategy": "UseIP",
+        "finalQuery": true,
+        "domains": [
+          "geosite:google"
+        ],
+        "tag": "dns-in-private"
+      },
+      {
+        "port": 443,
+        "address": "https://resolver.invalid/dns-query",
+        "queryStrategy": "UseIPv4",
+        "finalQuery": true,
+        "domains": [
+          "domain:warp0.invalid",
+          "domain:warp1.invalid",
+          "domain:warp2.invalid",
+          "domain:warp3.invalid",
+          "domain:warp4.invalid",
+          "domain:warp5.invalid",
+          "domain:warp6.invalid",
+          "domain:warp7.invalid",
+          "domain:warp8.invalid",
+          "domain:warp9.invalid",
+          "domain:warp10.invalid",
+          "domain:warp11.invalid",
+          "domain:warp12.invalid",
+          "domain:warp13.invalid",
+          "domain:warp14.invalid",
+          "domain:warp15.invalid",
+          "domain:warp16.invalid"
+        ],
+        "tag": "dns-in-warp"
+      },
+      {
+        "port": 443,
+        "address": "https://resolver.invalid/dns-query",
+        "queryStrategy": "UseIPv4",
+        "finalQuery": true,
+        "domains": [
+          "geosite:google",
+          "geosite:google",
+          "domain:de2.invalid",
+          "domain:de3.invalid"
+        ],
+        "tag": "dns-in-de"
+      },
+      {
+        "port": 443,
+        "address": "https://resolver.invalid/dns-query",
+        "queryStrategy": "UseIPv4",
+        "finalQuery": true,
+        "domains": [
+          "geosite:google"
+        ],
+        "tag": "dns-in-blocked"
+      },
+      {
+        "port": 2003,
+        "address": "127.0.0.1",
+        "queryStrategy": "UseIP",
+        "finalQuery": true,
+        "domains": [
+          "geosite:google",
+          "geosite:google"
+        ],
+        "tag": "dns-in-ru"
+      },
+      {
+        "serveStale": true,
+        "address": "localhost",
+        "finalQuery": true,
+        "disableCache": false,
+        "domains": [
+          "full:private.invalid"
+        ],
+        "tag": "dns-in-vpslist"
+      }
+    ],
+    "hosts": {
+      "resolver.invalid": "192.0.2.2",
+      "three.invalid": "192.0.2.3",
+      "two.invalid": "192.0.2.2",
+      "one.invalid": "192.0.2.1"
+    },
+    "disableCache": false,
+    "tag": "dns-global"
+  },
+  "policy": {
+    "levels": {
+      "0": {
+        "statsUserUplink": false,
+        "statsUserDownlink": false
+      }
+    }
+  },
+  "inbounds": [
+    {
+      "port": 10800,
+      "protocol": "socks",
+      "sniffing": {
+        "enabled": true,
+        "routeOnly": true,
+        "destOverride": [
+          "http",
+          "tls",
+          "quic"
+        ]
+      },
+      "settings": {
+        "udp": true,
+        "auth": "noauth"
+      },
+      "listen": "0.0.0.0",
+      "tag": "socks-in"
+    },
+    {
+      "port": 2002,
+      "protocol": "tunnel",
+      "settings": {
+        "allowedNetwork": "tcp,udp"
+      },
+      "tag": "dns-in",
+      "listen": "127.0.0.1"
+    },
+    {
+      "port": 2001,
+      "protocol": "tunnel",
+      "streamSettings": {
+        "sockopt": {
+          "tproxy": "tproxy"
+        }
+      },
+      "sniffing": {
+        "enabled": true,
+        "routeOnly": true,
+        "destOverride": [
+          "http",
+          "tls",
+          "quic",
+          "fakedns"
+        ],
+        "metadataOnly": false
+      },
+      "settings": {
+        "allowedNetwork": "tcp",
+        "followRedirect": true
+      },
+      "tag": "tcp_redir"
+    },
+    {
+      "port": 2001,
+      "protocol": "tunnel",
+      "streamSettings": {
+        "sockopt": {
+          "tproxy": "tproxy"
+        }
+      },
+      "sniffing": {
+        "enabled": true,
+        "routeOnly": true,
+        "destOverride": [
+          "http",
+          "tls",
+          "quic",
+          "fakedns"
+        ],
+        "metadataOnly": false
+      },
+      "settings": {
+        "allowedNetwork": "udp",
+        "followRedirect": true
+      },
+      "tag": "udp_redir"
+    }
+  ],
+  "outbounds": [
+    {
+      "mux": {
+        "enabled": false
+      },
+      "settings": {
+        "flow": "xtls-rprx-vision",
+        "encryption": "none",
+        "id": "12345678-1234-1234-1234-123456789abc",
+        "port": 443,
+        "address": "198.51.100.13",
+        "level": 0
+      },
+      "streamSettings": {
+        "method": "raw",
+        "finalmask": {
+          "tcp": [
+            {
+              "settings": {
+                "packets": "tlshello",
+                "maxSplit": "100-200",
+                "delays": [
+                  "10-20"
+                ],
+                "lengths": [
+                  "100-200"
+                ]
+              },
+              "type": "fragment"
+            }
+          ]
+        },
+        "sockopt": {
+          "domainStrategy": "UseIP",
+          "mark": 255
+        },
+        "realitySettings": {
+          "publicKey": "hSDwCYkwp1R0i33ctD73Wg2_Og0mOBr066SpjqqbTmo",
+          "fingerprint": "chrome",
+          "spiderX": "/",
+          "serverName": "private.invalid",
+          "shortId": "abcd"
+        },
+        "security": "reality"
+      },
+      "protocol": "vless",
+      "tag": "default:sample-n3"
+    },
+    {
+      "mux": {
+        "enabled": false
+      },
+      "settings": {
+        "flow": "xtls-rprx-vision",
+        "encryption": "none",
+        "id": "12345678-1234-1234-1234-123456789abc",
+        "port": 443,
+        "address": "198.51.100.11",
+        "level": 0
+      },
+      "streamSettings": {
+        "method": "raw",
+        "finalmask": {
+          "tcp": [
+            {
+              "settings": {
+                "packets": "tlshello",
+                "maxSplit": "100-200",
+                "delays": [
+                  "10-20"
+                ],
+                "lengths": [
+                  "100-200"
+                ]
+              },
+              "type": "fragment"
+            }
+          ]
+        },
+        "sockopt": {
+          "domainStrategy": "UseIP",
+          "mark": 255
+        },
+        "realitySettings": {
+          "publicKey": "hSDwCYkwp1R0i33ctD73Wg2_Og0mOBr066SpjqqbTmo",
+          "fingerprint": "chrome",
+          "spiderX": "/",
+          "serverName": "private.invalid",
+          "shortId": "abcd"
+        },
+        "security": "reality"
+      },
+      "protocol": "vless",
+      "tag": "warp:sample-n1"
+    },
+    {
+      "mux": {
+        "enabled": false
+      },
+      "settings": {
+        "flow": "xtls-rprx-vision",
+        "encryption": "none",
+        "id": "12345678-1234-1234-1234-123456789abc",
+        "port": 443,
+        "address": "198.51.100.12",
+        "level": 0
+      },
+      "streamSettings": {
+        "method": "raw",
+        "finalmask": {
+          "tcp": [
+            {
+              "settings": {
+                "packets": "tlshello",
+                "maxSplit": "100-200",
+                "delays": [
+                  "10-20"
+                ],
+                "lengths": [
+                  "100-200"
+                ]
+              },
+              "type": "fragment"
+            }
+          ]
+        },
+        "sockopt": {
+          "domainStrategy": "UseIP",
+          "mark": 255
+        },
+        "realitySettings": {
+          "publicKey": "hSDwCYkwp1R0i33ctD73Wg2_Og0mOBr066SpjqqbTmo",
+          "fingerprint": "chrome",
+          "spiderX": "/",
+          "serverName": "private.invalid",
+          "shortId": "abcd"
+        },
+        "security": "reality"
+      },
+      "protocol": "vless",
+      "tag": "de:sample-n2"
+    },
+    {
+      "settings": {
+        "rewriteNetwork": "udp",
+        "rules": [
+          {
+            "domain": [
+              "domain:dns0.invalid",
+              "domain:dns1.invalid",
+              "domain:dns2.invalid",
+              "domain:dns3.invalid"
+            ],
+            "action": "hijack",
+            "qType": "1,28"
+          },
+          {
+            "domain": [
+              "geosite:google"
+            ],
+            "action": "return",
+            "rCode": 0
+          },
+          {
+            "domain": [
+              "geosite:google"
+            ],
+            "action": "hijack",
+            "qType": "1,28"
+          },
+          {
+            "domain": [
+              "domain:warp0.invalid",
+              "domain:warp1.invalid",
+              "domain:warp2.invalid",
+              "domain:warp3.invalid",
+              "domain:warp4.invalid",
+              "domain:warp5.invalid",
+              "domain:warp6.invalid",
+              "domain:warp7.invalid",
+              "domain:warp8.invalid",
+              "domain:warp9.invalid",
+              "domain:warp10.invalid",
+              "domain:warp11.invalid",
+              "domain:warp12.invalid",
+              "domain:warp13.invalid",
+              "domain:warp14.invalid",
+              "domain:warp15.invalid",
+              "domain:warp16.invalid"
+            ],
+            "action": "hijack",
+            "qType": "1,28"
+          },
+          {
+            "domain": [
+              "geosite:google",
+              "geosite:google",
+              "domain:de2.invalid",
+              "domain:de3.invalid"
+            ],
+            "action": "hijack",
+            "qType": "1,28"
+          },
+          {
+            "domain": [
+              "geosite:google"
+            ],
+            "action": "hijack",
+            "qType": "1,28"
+          },
+          {
+            "domain": [
+              "geosite:google",
+              "geosite:google"
+            ],
+            "action": "hijack",
+            "qType": "1,28"
+          },
+          {
+            "qType": "1,28",
+            "action": "hijack"
+          },
+          {
+            "rCode": 0,
+            "qType": 65,
+            "action": "return"
+          },
+          {
+            "action": "direct"
+          }
+        ],
+        "rewriteAddress": "127.0.0.1",
+        "rewritePort": 2003
+      },
+      "streamSettings": {
+        "sockopt": {
+          "dialerProxy": "direct"
+        }
+      },
+      "protocol": "dns",
+      "tag": "dns-out"
+    },
+    {
+      "streamSettings": {
+        "sockopt": {
+          "mark": 255,
+          "domainStrategy": "UseIP"
+        }
+      },
+      "settings": {
+        "finalRules": [
+          {
+            "action": "allow"
+          }
+        ]
+      },
+      "protocol": "freedom",
+      "tag": "direct"
+    },
+    {
+      "protocol": "blackhole",
+      "tag": "blackhole"
+    }
+  ],
+  "fakedns": [
+    {
+      "ipPool": "198.18.0.0/16",
+      "poolSize": 65535
+    }
+  ],
+  "env": {
+    "XRAY_LOCATION_ASSET": "/usr/share/v2ray/"
+  },
+  "version": {
+    "min": "26.9.9"
+  },
+  "routing": {
+    "rules": [
+      {
+        "inboundTag": [
+          "dns-in-default"
+        ],
+        "outboundTag": "direct"
+      },
+      {
+        "inboundTag": [
+          "dns-in-dns"
+        ],
+        "outboundTag": "direct"
+      },
+      {
+        "inboundTag": [
+          "dns-in-private"
+        ],
+        "outboundTag": "direct"
+      },
+      {
+        "inboundTag": [
+          "dns-in-warp"
+        ],
+        "outboundTag": "direct"
+      },
+      {
+        "inboundTag": [
+          "dns-in-de"
+        ],
+        "outboundTag": "direct"
+      },
+      {
+        "inboundTag": [
+          "dns-in-blocked"
+        ],
+        "outboundTag": "direct"
+      },
+      {
+        "inboundTag": [
+          "dns-in-ru"
+        ],
+        "outboundTag": "direct"
+      },
+      {
+        "inboundTag": [
+          "dns-in"
+        ],
+        "outboundTag": "dns-out"
+      },
+      {
+        "domains": [
+          "domain:dns0.invalid",
+          "domain:dns1.invalid",
+          "domain:dns2.invalid",
+          "domain:dns3.invalid"
+        ],
+        "network": "tcp,udp",
+        "ruleTag": "sample-dns Domains",
+        "outboundTag": "direct"
+      },
+      {
+        "ip": [
+          "192.0.2.0",
+          "192.0.2.1",
+          "192.0.2.2",
+          "192.0.2.3",
+          "192.0.2.4",
+          "192.0.2.5",
+          "192.0.2.6",
+          "192.0.2.7",
+          "192.0.2.8"
+        ],
+        "network": "tcp,udp",
+        "ruleTag": "sample-dns IP",
+        "outboundTag": "direct"
+      },
+      {
+        "ruleTag": "sample-torrent",
+        "outboundTag": "direct",
+        "protocol": [
+          "bittorrent"
+        ],
+        "network": "tcp,udp"
+      },
+      {
+        "domains": [
+          "geosite:google"
+        ],
+        "network": "tcp,udp",
+        "ruleTag": "sample-ad Domains",
+        "outboundTag": "blackhole"
+      },
+      {
+        "domains": [
+          "geosite:google"
+        ],
+        "network": "tcp,udp",
+        "ruleTag": "sample-private Domains",
+        "outboundTag": "direct"
+      },
+      {
+        "ip": [
+          "geoip:private"
+        ],
+        "network": "tcp,udp",
+        "ruleTag": "sample-private IP",
+        "outboundTag": "direct"
+      },
+      {
+        "domains": [
+          "domain:warp0.invalid",
+          "domain:warp1.invalid",
+          "domain:warp2.invalid",
+          "domain:warp3.invalid",
+          "domain:warp4.invalid",
+          "domain:warp5.invalid",
+          "domain:warp6.invalid",
+          "domain:warp7.invalid",
+          "domain:warp8.invalid",
+          "domain:warp9.invalid",
+          "domain:warp10.invalid",
+          "domain:warp11.invalid",
+          "domain:warp12.invalid",
+          "domain:warp13.invalid",
+          "domain:warp14.invalid",
+          "domain:warp15.invalid",
+          "domain:warp16.invalid"
+        ],
+        "network": "tcp,udp",
+        "ruleTag": "sample-warp Domains",
+        "outboundTag": "warp:sample-n1"
+      },
+      {
+        "domains": [
+          "geosite:google",
+          "geosite:google",
+          "domain:de2.invalid",
+          "domain:de3.invalid"
+        ],
+        "network": "tcp,udp",
+        "ruleTag": "sample-de Domains",
+        "outboundTag": "de:sample-n2"
+      },
+      {
+        "domains": [
+          "geosite:google"
+        ],
+        "network": "tcp,udp",
+        "ruleTag": "sample-blocked Domains",
+        "outboundTag": "default:sample-n3"
+      },
+      {
+        "ip": [
+          "geoip:private"
+        ],
+        "network": "tcp,udp",
+        "ruleTag": "sample-blocked IP",
+        "outboundTag": "default:sample-n3"
+      },
+      {
+        "domains": [
+          "geosite:google",
+          "geosite:google"
+        ],
+        "network": "tcp,udp",
+        "ruleTag": "sample-ru Domains",
+        "outboundTag": "direct"
+      },
+      {
+        "ip": [
+          "geoip:private"
+        ],
+        "network": "tcp,udp",
+        "ruleTag": "sample-ru IP",
+        "outboundTag": "direct"
+      },
+      {
+        "port": "1-65535",
+        "ruleTag": "default",
+        "outboundTag": "default:sample-n3"
+      }
+    ],
+    "domainStrategy": "IPIfNonMatch",
+    "domainMatcher": "hybrid"
+  }
+}

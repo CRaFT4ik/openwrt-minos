@@ -1,0 +1,496 @@
+config global
+ option acl_enable '1'
+ option client_proxy '1'
+ option direct_dns '192.0.2.1'
+ option direct_dns_protocol 'tcp'
+ option direct_dns_query_strategy 'UseIP'
+ option dns_hosts 'one.invalid 192.0.2.1
+two.invalid 192.0.2.2
+three.invalid 192.0.2.3'
+ option dns_redirect '1'
+ option enabled '1'
+ option localhost_proxy '1'
+ option loglevel 'error'
+ option node 'main'
+ option node_socks_bind_local '0'
+ option node_socks_port '10800'
+ option remote_dns_client_ip '192.0.2.0/24'
+ option remote_dns_detour 'direct'
+ option remote_dns_doh 'https://resolver.invalid/dns-query,192.0.2.2'
+ option remote_dns_protocol 'doh'
+ option remote_dns_query_strategy 'UseIPv4'
+ option socks_enabled '1'
+ option log_node '1'
+ option timestamp '123'
+
+config global_delay
+ option start_daemon '1'
+ option start_delay '20'
+
+config global_xray
+ option fragment '1'
+ option fragment_delays '10-20'
+ option fragment_lengths '100-200'
+ option fragment_maxSplit '100-200'
+ option fragment_packets 'tlshello'
+ option noise '0'
+ option sniffing_override_dest '0'
+
+config global_rules
+ option auto_update '1'
+ option geoip_update '1'
+ option geoip_url 'https://github.com/runetfreedom/russia-v2ray-rules-dat/releases/latest/download/geoip.dat'
+ option geosite_update '1'
+ option geosite_url 'https://github.com/runetfreedom/russia-v2ray-rules-dat/releases/latest/download/geosite.dat'
+ option time_update '3'
+ option update_time_mode '6:00'
+ option update_week_mode '6'
+ option week_update '1'
+ option v2ray_location_asset '/usr/share/v2ray/'
+
+config subscribe_list 'sub'
+ option access_mode 'direct'
+ option allowInsecure '1'
+ option filter_keyword_mode '5'
+ option hwid 'private-id'
+ option remark 'private-group'
+ option update_time_mode '4:00'
+ option update_week_mode '5'
+ option url 'https://private.invalid/private-token'
+ option user_agent 'private-agent'
+ option boot_update '0'
+ option expired_date 'test'
+ option hysteria2_type 'global'
+ option hysteria_down_mbps '0'
+ option hysteria_up_mbps '0'
+ option md5 'test'
+ option rem_traffic 'test'
+ option ss_type 'global'
+ option trojan_type 'global'
+ option vless_type 'global'
+ option vmess_type 'global'
+
+config nodes 'main'
+ option ad '_blackhole'
+ option blocked '_default'
+ option canary2_fakedns '1'
+ option de 'n2'
+ option default_node 'n3'
+ option dns '_direct'
+ option domainMatcher 'hybrid'
+ option domainStrategy 'IPIfNonMatch'
+ option enable_geoview_ip '1'
+ option fakedns '1'
+ option private '_direct'
+ option protocol '_shunt'
+ option ru '_direct'
+ option torrent '_direct'
+ option type 'Xray'
+ option warp 'n1'
+ option write_ipset_direct '1'
+ option remarks 'sample-main'
+
+config nodes 'alias'
+ option domainMatcher 'hybrid'
+ option domainStrategy 'IPOnDemand'
+ option enable_geoview_ip '0'
+ option protocol '_shunt'
+ option type 'Xray'
+ option write_ipset_direct '0'
+ option remarks 'sample-alias'
+
+config nodes 's'
+ option address 'private.invalid'
+ option password 'private-pw'
+ option port '1080'
+ option protocol 'socks'
+ option tls '0'
+ option transport 'raw'
+ option type 'Xray'
+ option username 'u'
+ option group 'x'
+ option remarks 'sample-s'
+ option tcpMptcp '0'
+ option tcp_fast_open '0'
+ option tcp_guise 'none'
+
+config socks 'proxy'
+ option enabled '1'
+ option http_port '10802'
+ option node 'alias'
+ option port '10801'
+
+config nodes 'n1'
+ option add_mode '2'
+ option address '198.51.100.11'
+ option encryption 'none'
+ option fingerprint 'chrome'
+ option flow 'xtls-rprx-vision'
+ option group 'private-group'
+ option port '443'
+ option protocol 'vless'
+ option reality '1'
+ option reality_publicKey 'hSDwCYkwp1R0i33ctD73Wg2_Og0mOBr066SpjqqbTmo'
+ option reality_shortId 'abcd'
+ option timeout '60'
+ option tls '1'
+ option tls_allowInsecure '1'
+ option tls_serverName 'private.invalid'
+ option transport 'raw'
+ option type 'Xray'
+ option utls '1'
+ option uuid '12345678-1234-1234-1234-123456789abc'
+ option remarks 'sample-n1'
+ option tcp_guise 'none'
+
+config nodes 'n2'
+ option add_mode '2'
+ option address '198.51.100.12'
+ option encryption 'none'
+ option fingerprint 'chrome'
+ option flow 'xtls-rprx-vision'
+ option group 'private-group'
+ option port '443'
+ option protocol 'vless'
+ option reality '1'
+ option reality_publicKey 'hSDwCYkwp1R0i33ctD73Wg2_Og0mOBr066SpjqqbTmo'
+ option reality_shortId 'abcd'
+ option timeout '60'
+ option tls '1'
+ option tls_allowInsecure '1'
+ option tls_serverName 'private.invalid'
+ option transport 'raw'
+ option type 'Xray'
+ option utls '1'
+ option uuid '12345678-1234-1234-1234-123456789abc'
+ option remarks 'sample-n2'
+ option tcp_guise 'none'
+
+config nodes 'n3'
+ option add_mode '2'
+ option address '198.51.100.13'
+ option encryption 'none'
+ option fingerprint 'chrome'
+ option flow 'xtls-rprx-vision'
+ option group 'private-group'
+ option port '443'
+ option protocol 'vless'
+ option reality '1'
+ option reality_publicKey 'hSDwCYkwp1R0i33ctD73Wg2_Og0mOBr066SpjqqbTmo'
+ option reality_shortId 'abcd'
+ option timeout '60'
+ option tls '1'
+ option tls_allowInsecure '1'
+ option tls_serverName 'private.invalid'
+ option transport 'raw'
+ option type 'Xray'
+ option utls '1'
+ option uuid '12345678-1234-1234-1234-123456789abc'
+ option remarks 'sample-n3'
+ option tcp_guise 'none'
+
+config nodes 'n4'
+ option add_mode '2'
+ option address '198.51.100.14'
+ option encryption 'none'
+ option fingerprint 'chrome'
+ option flow 'xtls-rprx-vision'
+ option group 'private-group'
+ option port '443'
+ option protocol 'vless'
+ option reality '1'
+ option reality_publicKey 'hSDwCYkwp1R0i33ctD73Wg2_Og0mOBr066SpjqqbTmo'
+ option reality_shortId 'abcd'
+ option timeout '60'
+ option tls '1'
+ option tls_allowInsecure '1'
+ option tls_serverName 'private.invalid'
+ option transport 'raw'
+ option type 'Xray'
+ option utls '1'
+ option uuid '12345678-1234-1234-1234-123456789abc'
+ option remarks 'sample-n4'
+ option tcp_guise 'none'
+
+config nodes 'n5'
+ option add_mode '2'
+ option address '198.51.100.15'
+ option encryption 'none'
+ option fingerprint 'chrome'
+ option flow 'xtls-rprx-vision'
+ option group 'private-group'
+ option port '443'
+ option protocol 'vless'
+ option reality '1'
+ option reality_publicKey 'hSDwCYkwp1R0i33ctD73Wg2_Og0mOBr066SpjqqbTmo'
+ option reality_shortId 'abcd'
+ option timeout '60'
+ option tls '1'
+ option tls_allowInsecure '1'
+ option tls_serverName 'private.invalid'
+ option transport 'raw'
+ option type 'Xray'
+ option utls '1'
+ option uuid '12345678-1234-1234-1234-123456789abc'
+ option remarks 'sample-n5'
+ option tcp_guise 'none'
+
+config nodes 'n6'
+ option add_mode '2'
+ option address '198.51.100.16'
+ option encryption 'none'
+ option fingerprint 'firefox'
+ option flow 'xtls-rprx-vision'
+ option group 'private-group'
+ option port '443'
+ option protocol 'vless'
+ option reality '1'
+ option reality_publicKey 'hSDwCYkwp1R0i33ctD73Wg2_Og0mOBr066SpjqqbTmo'
+ option reality_shortId 'abcd'
+ option timeout '60'
+ option tls '1'
+ option tls_allowInsecure '1'
+ option tls_serverName 'private.invalid'
+ option transport 'raw'
+ option type 'Xray'
+ option utls '1'
+ option uuid '12345678-1234-1234-1234-123456789abc'
+ option remarks 'sample-n6'
+ option tcp_guise 'none'
+
+config nodes 'n7'
+ option add_mode '2'
+ option address '198.51.100.17'
+ option encryption 'none'
+ option fingerprint 'firefox'
+ option flow 'xtls-rprx-vision'
+ option group 'private-group'
+ option port '443'
+ option protocol 'vless'
+ option reality '1'
+ option reality_publicKey 'hSDwCYkwp1R0i33ctD73Wg2_Og0mOBr066SpjqqbTmo'
+ option reality_shortId 'abcd'
+ option timeout '60'
+ option tls '1'
+ option tls_allowInsecure '1'
+ option tls_serverName 'private.invalid'
+ option transport 'raw'
+ option type 'Xray'
+ option utls '1'
+ option uuid '12345678-1234-1234-1234-123456789abc'
+ option remarks 'sample-n7'
+ option tcp_guise 'none'
+
+config shunt_rules 'dns'
+ option domain_list 'domain:dns0.invalid
+domain:dns1.invalid
+domain:dns2.invalid
+domain:dns3.invalid'
+ option ip_list '192.0.2.0
+192.0.2.1
+192.0.2.2
+192.0.2.3
+192.0.2.4
+192.0.2.5
+192.0.2.6
+192.0.2.7
+192.0.2.8'
+ option network 'tcp,udp'
+ option remarks 'sample-dns'
+
+config shunt_rules 'canary'
+ option domain_list 'full:0.invalid
+full:1.invalid
+domain:canary2.invalid
+domain:canary3.invalid'
+ option network 'tcp,udp'
+ option remarks 'sample-canary'
+
+config shunt_rules 'canary2'
+ option domain_list 'domain:canary20.invalid
+domain:canary21.invalid
+domain:canary22.invalid
+domain:canary23.invalid
+domain:canary24.invalid
+domain:canary25.invalid
+domain:canary26.invalid
+domain:canary27.invalid'
+ option network 'tcp,udp'
+ option remarks 'sample-canary2'
+
+config shunt_rules 'torrent'
+ option network 'tcp,udp'
+ option protocol 'bittorrent'
+ option remarks 'sample-torrent'
+
+config shunt_rules 'ad'
+ option domain_list 'geosite:google'
+ option network 'tcp,udp'
+ option remarks 'sample-ad'
+
+config shunt_rules 'private'
+ option domain_list 'geosite:google'
+ option ip_list 'geoip:private'
+ option network 'tcp,udp'
+ option remarks 'sample-private'
+
+config shunt_rules 'warp'
+ option domain_list 'domain:warp0.invalid
+domain:warp1.invalid
+domain:warp2.invalid
+domain:warp3.invalid
+domain:warp4.invalid
+domain:warp5.invalid
+domain:warp6.invalid
+domain:warp7.invalid
+domain:warp8.invalid
+domain:warp9.invalid
+domain:warp10.invalid
+domain:warp11.invalid
+domain:warp12.invalid
+domain:warp13.invalid
+domain:warp14.invalid
+domain:warp15.invalid
+domain:warp16.invalid'
+ option network 'tcp,udp'
+ option remarks 'sample-warp'
+
+config shunt_rules 'de'
+ option domain_list 'geosite:google
+geosite:google
+domain:de2.invalid
+domain:de3.invalid'
+ option network 'tcp,udp'
+ option remarks 'sample-de'
+
+config shunt_rules 'blocked'
+ option domain_list 'geosite:google'
+ option ip_list 'geoip:private'
+ option network 'tcp,udp'
+ option remarks 'sample-blocked'
+
+config shunt_rules 'sanctions'
+ option domain_list 'geosite:google
+geosite:google
+domain:sanctions2.invalid
+domain:sanctions3.invalid
+domain:sanctions4.invalid
+domain:sanctions5.invalid
+domain:sanctions6.invalid
+domain:sanctions7.invalid
+domain:sanctions8.invalid
+domain:sanctions9.invalid
+domain:sanctions10.invalid
+domain:sanctions11.invalid
+domain:sanctions12.invalid
+domain:sanctions13.invalid
+domain:sanctions14.invalid
+domain:sanctions15.invalid
+domain:sanctions16.invalid
+domain:sanctions17.invalid
+domain:sanctions18.invalid
+domain:sanctions19.invalid
+domain:sanctions20.invalid
+domain:sanctions21.invalid
+domain:sanctions22.invalid
+domain:sanctions23.invalid
+domain:sanctions24.invalid
+domain:sanctions25.invalid
+domain:sanctions26.invalid
+domain:sanctions27.invalid
+domain:sanctions28.invalid
+domain:sanctions29.invalid
+domain:sanctions30.invalid
+domain:sanctions31.invalid
+domain:sanctions32.invalid
+domain:sanctions33.invalid
+domain:sanctions34.invalid
+domain:sanctions35.invalid
+domain:sanctions36.invalid
+domain:sanctions37.invalid
+domain:sanctions38.invalid
+domain:sanctions39.invalid
+domain:sanctions40.invalid
+domain:sanctions41.invalid
+domain:sanctions42.invalid
+domain:sanctions43.invalid
+domain:sanctions44.invalid
+domain:sanctions45.invalid
+domain:sanctions46.invalid'
+ option network 'tcp,udp'
+ option remarks 'sample-sanctions'
+
+config shunt_rules 'ru'
+ option domain_list 'geosite:google
+geosite:google'
+ option ip_list 'geoip:private'
+ option network 'tcp,udp'
+ option remarks 'sample-ru'
+
+config acl_rule 'acl0'
+ option dns_hosts_mode 'disable'
+ option enabled '1'
+ option interface 'br-dkr-lan'
+ option tcp_no_redir_ports '53'
+ option udp_no_redir_ports '53'
+ option remarks 'sample-acl0'
+
+config acl_rule 'acl1'
+ option dns_hosts_mode 'disable'
+ option enabled '1'
+ option interface 'br-dkr-gw-dir'
+ option tcp_no_redir_ports '1:65535'
+ option udp_no_redir_ports '1:65535'
+ option remarks 'sample-acl1'
+
+config acl_rule 'acl2'
+ option dns_hosts_mode 'disable'
+ option enabled '0'
+ option interface 'docker0'
+ option tcp_no_redir_ports '1:65535'
+ option udp_no_redir_ports '1:65535'
+ option remarks 'sample-acl2'
+
+config acl_rule 'acl3'
+ option dns_hosts_mode 'disable'
+ option enabled '0'
+ option sources '02:00:00:00:00:01'
+ option tcp_no_redir_ports '1:65535'
+ option udp_no_redir_ports '1:65535'
+ option remarks 'sample-acl3'
+
+config acl_rule 'acl4'
+ option dns_hosts_mode 'disable'
+ option enabled '0'
+ option sources '02:00:00:00:00:01'
+ option tcp_no_redir_ports '1:65535'
+ option udp_no_redir_ports '1:65535'
+ option remarks 'sample-acl4'
+
+config global_forwarding
+ option accept_icmp '0'
+ option accept_icmpv6 '0'
+ option ipv6_tproxy '0'
+ option prefer_nft '1'
+ option tcp_proxy_way 'tproxy'
+ option tcp_redir_ports '1:65535'
+ option udp_redir_ports '1:65535'
+
+config global_haproxy
+ option balancing_enable '0'
+
+config global_other
+ option auto_detection_time '0'
+ option show_node_info '1'
+ option url_test_url 'https://test.invalid/'
+
+config global_subscribe
+ option filter_keyword_mode '1'
+
+config global_singbox
+
+config global_app
+ option geoview_file '/usr/bin/geoview'
+ option hysteria_file 'h'
+ option sing_box_file 's'
+ option xray_file '/usr/bin/xray'
