@@ -13,6 +13,7 @@ pub(crate) enum CommissionError {
     NotRoot,
     Exclusive,
     Probe,
+    Dns,
     Changed,
     Ineligible(Ineligible),
 }
@@ -42,7 +43,23 @@ impl Eligibility {
     ) -> Result<RuntimeCandidate, CommissionError> {
         // SAFETY: both credential queries are read-only and take no arguments.
         let root = unsafe { libc::getuid() == 0 && libc::geteuid() == 0 };
-        prepare(self, url, ip, local_doh, exclusive, root, eligibility)
+        if !root {
+            return Err(CommissionError::NotRoot);
+        }
+        if !exclusive {
+            return Err(CommissionError::Exclusive);
+        }
+        let mut document = crate::model::Document::default();
+        if let Some(servers) = &local_doh {
+            document.dns[0].resolver = crate::model::Resolver::Dnsmasq {
+                local_doh: servers.to_vec(),
+            };
+        }
+        let snapshot =
+            crate::transaction::check_dns_settings(&document).map_err(|_| CommissionError::Dns)?;
+        let result = prepare(self, url, ip, local_doh, exclusive, root, eligibility)?;
+        snapshot.unchanged().map_err(|_| CommissionError::Dns)?;
+        Ok(result)
     }
 }
 

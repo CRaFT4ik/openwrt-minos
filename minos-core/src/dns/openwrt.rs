@@ -105,8 +105,31 @@ struct Dns {
     #[serde(flatten)]
     extra: std::collections::BTreeMap<String, Value>,
 }
+#[derive(Default, Deserialize)]
+struct Tuning {
+    tcp_client_limit: Option<String>,
+    polling_interval: Option<String>,
+    max_idle_time: Option<String>,
+    conn_loss_time: Option<String>,
+    statistic_interval: Option<String>,
+    log_limit: Option<String>,
+}
+impl Tuning {
+    fn values(&self) -> [Option<&str>; 6] {
+        [
+            self.tcp_client_limit.as_deref(),
+            self.polling_interval.as_deref(),
+            self.max_idle_time.as_deref(),
+            self.conn_loss_time.as_deref(),
+            self.statistic_interval.as_deref(),
+            self.log_limit.as_deref(),
+        ]
+    }
+}
 #[derive(Deserialize)]
 struct Main {
+    #[serde(flatten)]
+    tuning: Tuning,
     dnsmasq_config_update: String,
     force_dns: String,
     #[serde(default = "default_notrack")]
@@ -123,6 +146,8 @@ fn default_notrack() -> String {
 }
 #[derive(Deserialize)]
 struct Instance {
+    #[serde(flatten)]
+    tuning: Tuning,
     listen_port: String,
     listen_addr: Option<String>,
     resolver_url: String,
@@ -267,7 +292,33 @@ fn endpoint(main: &Main, i: Instance, running: &[ProxyProcess]) -> Check<Endpoin
             expected.extend(["-C", path.as_str()]);
         }
         expected.extend(["-u", user, "-g", group]);
-        if p.argv != expected || addr != "127.0.0.1" {
+        let defaults = ["20", "120", "118", "15", "0", "0"];
+        let instance = i.tuning.values();
+        let global = main.tuning.values();
+        let values: Vec<_> = instance
+            .iter()
+            .zip(global)
+            .zip(defaults)
+            .map(|((local, global), default)| local.or(global).unwrap_or(default))
+            .collect();
+        if values
+            .iter()
+            .any(|v| v.parse::<u32>().ok().is_none_or(|n| n.to_string() != *v))
+        {
+            return Err(err());
+        }
+        let mut current = expected[..7].to_vec();
+        current.extend(["-T", values[0], "-i", values[1]]);
+        if force_http1 {
+            current.push("-x");
+        }
+        current.extend(["-m", values[2], "-L", values[3]]);
+        if let Some(path) = &main.ca_certs_file {
+            current.extend(["-C", path.as_str()]);
+        }
+        current.extend(["-u", user, "-g", group, "-s", values[4], "-F", values[5]]);
+        let unconfigured = instance.iter().chain(global.iter()).all(Option::is_none);
+        if (p.argv != current && !(unconfigured && p.argv == expected)) || addr != "127.0.0.1" {
             return Err(err());
         }
     }
@@ -308,9 +359,9 @@ fn package(rows: Vec<Value>, running: &[ProxyProcess]) -> Check<Package> {
     for (index, row) in rows.iter().enumerate() {
         for key in row.as_object().ok_or(Uci)?.keys() {
             let allowed = match key.as_str() {
-                ".name" | ".type" | ".anonymous" | ".index" | "user" | "group" | "listen_addr" => {
-                    true
-                }
+                ".name" | ".type" | ".anonymous" | ".index" | "user" | "group" | "listen_addr"
+                | "tcp_client_limit" | "polling_interval" | "max_idle_time" | "conn_loss_time"
+                | "statistic_interval" | "log_limit" => true,
                 "dnsmasq_config_update"
                 | "force_http1"
                 | "ca_certs_file"

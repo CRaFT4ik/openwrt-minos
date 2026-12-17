@@ -224,7 +224,8 @@ impl Manifest {
         active: Option<(&Receipt, Scope)>,
         held: Option<&crate::rescue::Held>,
     ) -> Result<()> {
-        self.validate(d)?;
+        self.validate(d)
+            .inspect_err(|_| eprintln!("minos: DNS audit manifest"))?;
         policy.validate_policy().map_err(|_| Error::Invalid)?;
         require(
             self.services.is_empty()
@@ -242,9 +243,13 @@ impl Manifest {
             }
         };
         let inv = extensions::observe()?;
-        super::foreign::inspect_entries(policy.mask(), active, inv.objects().to_vec())?;
-        dns_hooks(inv.objects(), !self.resolver_ports.is_empty())?;
-        self.expected()?.compare(&inv, held)?;
+        super::foreign::inspect_entries(policy.mask(), active, inv.objects().to_vec())
+            .inspect_err(|_| eprintln!("minos: DNS audit foreign"))?;
+        dns_hooks(inv.objects(), !self.resolver_ports.is_empty())
+            .inspect_err(|_| eprintln!("minos: DNS audit hooks"))?;
+        self.expected()?
+            .compare(&inv, held)
+            .inspect_err(|_| eprintln!("minos: DNS audit native rules"))?;
         evidence.reobserve().map_err(|_| Error::Changed)
     }
 

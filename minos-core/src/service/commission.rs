@@ -44,6 +44,7 @@ impl Source for Eligibility {
             .map_err(|why| match why {
                 CommissionError::NotRoot | CommissionError::Exclusive => Error::Denied,
                 CommissionError::Probe => Error::Malformed,
+                CommissionError::Dns => Error::UnsupportedDns,
                 CommissionError::Changed | CommissionError::Ineligible(_) => Error::Conflict,
             })
     }

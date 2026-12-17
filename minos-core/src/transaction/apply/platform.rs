@@ -16,8 +16,7 @@ use crate::{
 };
 #[cfg(test)]
 use installed::product_grant;
-use installed::system_resolver;
-pub(crate) use installed::{activate, probe_dependencies, StartupToken};
+pub(crate) use installed::{activate, check_dns_settings, probe_dependencies, StartupToken};
 use std::{
     fs,
     io::{Read, Write},
@@ -43,6 +42,7 @@ const TIMEOUT: Duration = Duration::from_millis(300);
 #[cfg(any(test, feature = "isolated-rescue"))]
 fn base_policy(d: &Document) -> bool {
     installed::base_policy(d)
+        && matches!(d.dns[0].resolver, crate::model::Resolver::System)
         && d.listeners[0].port == 10800
         && d.listeners[0].kind == ListenerKind::Mixed
         && d.listeners[1..].iter().all(|l| {
@@ -182,12 +182,18 @@ impl Platform {
         }
         Ok(())
     }
-    fn resolver(&self) -> Result<()> {
+    fn resolver(&self, doc: &Document) -> Result<()> {
         self.lease.check()?;
-        if self.lease.installation.is_some() {
-            system_resolver()?;
+        let snapshot = if self.lease.installation.is_some() {
+            Some(check_dns_settings(doc)?)
+        } else {
+            None
+        };
+        dns().inspect_err(|_| eprintln!("minos: DNS localhost probe"))?;
+        if let Some(snapshot) = snapshot {
+            verified(snapshot.unchanged())?;
         }
-        dns().inspect_err(|_| eprintln!("minos: DNS localhost probe"))
+        Ok(())
     }
 
     #[cfg(feature = "isolated-rescue")]
@@ -428,6 +434,9 @@ impl Environment for Platform {
         }
         self.verify_target(candidate, inv)
             .map_err(|_| Refusal::UnsupportedNodes)?;
+        if serde_json::to_vec(&confirmed.dns).ok() != serde_json::to_vec(&candidate.dns).ok() {
+            check_dns_settings(candidate).map_err(|_| Refusal::UnsupportedDns)?;
+        }
         check_ports(confirmed, candidate).map_err(|e| match e.kind() {
             ErrorKind::AddrInUse => Refusal::PortBusy,
             _ => Refusal::Unavailable,
@@ -441,7 +450,7 @@ impl Environment for Platform {
     ) -> Result<()> {
         self.verify_target(d, inv)?;
         check_ports(confirmed, d)?;
-        self.resolver()
+        self.resolver(d)
     }
     fn measure(&self, d: &Document, pids: [Option<u32>; 2]) -> Result<[Option<Route>; 2]> {
         let [Some(transit), Some(local)] = pids else {
@@ -487,16 +496,16 @@ impl Safety for Platform {
         }
         vacant(&[listeners, &[17991, 17992]].concat())
     }
-    fn services(&self, _: &Document, _: bool) -> Result<()> {
+    fn services(&self, doc: &Document, _: bool) -> Result<()> {
         self.lease.check()?;
-        self.resolver()
+        self.resolver(doc)
     }
     fn intent(
         &self,
         e: &mut Evidence,
         doc: &Document,
         active: Option<(&Receipt, Scope)>,
-        _: Option<&Held>,
+        held: Option<&Held>,
     ) -> Result<Intent> {
         self.lease.check()?;
         self.check_links(e.inventory())?;
@@ -569,6 +578,22 @@ impl Safety for Platform {
                     .iter()
                     .all(|role| live.assignments.contains(role)),
         )?;
+        let resolved = verified(policy::resolve(e.inventory(), doc, live.clone()))?
+            .policy()
+            .clone();
+        let dns_snapshot = check_dns_settings(doc)?;
+        let manifest = crate::firewall::publications::Manifest {
+            resolver_ports: verified(dns_snapshot.resolver_ports())?,
+            wan: "eth1".into(),
+            wan_masquerade: true,
+            ..Default::default()
+        };
+        verified(
+            manifest
+                .audit_dns(e, doc, &resolved, active, held)
+                .inspect_err(|reason| eprintln!("minos: DNS firewall {reason:?}")),
+        )?;
+        verified(dns_snapshot.unchanged())?;
         Ok(live)
     }
     fn lifetime(&self, g: &Generation) -> Result<()> {

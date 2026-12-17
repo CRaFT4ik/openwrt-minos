@@ -13,35 +13,20 @@ pub(super) fn product_grant(e: Error) -> ActivationBlocker {
         Configuration
     }
 }
-pub(super) fn system_resolver() -> Result<crate::dns::openwrt::Capture> {
+pub(crate) fn check_dns_settings(doc: &Document) -> Result<crate::dns::openwrt::Capture> {
     use crate::dns::{self, openwrt};
     let snapshot = verified(
         openwrt::capture().inspect_err(|reason| eprintln!("minos: DNS observation {reason:?}")),
     )?;
-    // The commissioning owner guarantees no foreign DNS redirects or
-    // unguarded resolver changes. Verify the selected system path independently.
-    let report = verified(
-        snapshot
-            .report(openwrt::Attestation {
-                generation: 1,
-                guarded_restart: true,
-                firewall: openwrt::Firewall::Clear,
-                exclusive: true,
-            })
-            .inspect_err(|reason| eprintln!("minos: DNS settings {reason:?}")),
-    )?;
-    let inventory = &report.inventory;
-    if inventory.active.domains.iter().any(|d| d.target.is_some()) {
-        eprintln!("minos: DNS custom upstream");
-        return Err(invalid());
-    }
-    let approval = dns::Approval {
-        domains: inventory.active.domains.clone(),
-        system_confirmed: true,
-        guarded: false,
-    };
+    let resolver = &doc
+        .dns
+        .iter()
+        .find(|p| p.id == doc.default_dns)
+        .ok_or_else(invalid)?
+        .resolver;
+    let report = verified(snapshot.report(openwrt::Attestation::default()))?;
     verified(
-        dns::preflight(&crate::model::Resolver::System, &approval, inventory)
+        dns::aligned(resolver, &report.inventory)
             .inspect_err(|reason| eprintln!("minos: DNS selection {reason:?}")),
     )?;
     Ok(snapshot)
@@ -181,6 +166,14 @@ pub(super) fn base_policy(d: &Document) -> bool {
     };
     // Only the protocol and port vary on the primary. Keep its exact
     // identity and route through the main profile, even without a peer.
+    let resolver = &d.dns[0].resolver;
+    match resolver {
+        crate::model::Resolver::System => (),
+        crate::model::Resolver::Dnsmasq { local_doh }
+            if crate::dns::check_local_servers(local_doh).is_ok() => {}
+        _ => return false,
+    }
+    expected.dns[0].resolver = resolver.clone();
     expected.listeners[0].port = d.listeners[0].port;
     expected.listeners[0].kind = d.listeners[0].kind;
     for extra in &d.listeners[1..] {
@@ -385,8 +378,16 @@ fn preflight(
 ) -> std::result::Result<(Writer, Platform, bool), Failure> {
     let terminal = |reason| (reason, None);
     let root = Path::new(installation::ROOT);
-    let (grant, probe) =
-        installation::Grant::settings().map_err(|e| StartupToken::grant_error(previous, e))?;
+    let (grant, probe) = installation::Grant::settings().map_err(|e| {
+        if store.had_grant() {
+            terminal(Ownership)
+        } else {
+            StartupToken::grant_error(previous, e)
+        }
+    })?;
+    if !store.owns_grant(grant) {
+        return Err(terminal(Ownership));
+    }
     let dependencies = probe
         .as_ref()
         .map(|_| Dependencies::read())
@@ -467,7 +468,7 @@ fn qualify(
                 .quiesce(&listener_ports(doc))
                 .map_err(|_| Ownership)?;
             platform.lease.check().map_err(|_| Ownership)?;
-            let evidence = system_resolver().map_err(|_| Resolver)?;
+            let evidence = check_dns_settings(doc).map_err(|_| Resolver)?;
             dns().map_err(|_| Resolver)?;
             Ok((platform, evidence))
         },
@@ -532,6 +533,21 @@ fn launch(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn local_doh_is_admitted_without_relaxing_the_rest_of_the_policy() {
+        let mut d = Document::default();
+        d.dns[0].resolver = crate::model::Resolver::Dnsmasq {
+            local_doh: vec![
+                "127.0.0.1:5053".parse().unwrap(),
+                "127.0.0.1:5054".parse().unwrap(),
+                "127.0.0.1:5055".parse().unwrap(),
+            ],
+        };
+        assert!(base_policy(&d));
+        d.dns[0].intercept_53 = false;
+        assert!(!base_policy(&d));
+    }
+
     #[test]
     fn lost_control_or_shutdown_during_preflight_cannot_open_a_journal() {
         use std::cell::Cell;

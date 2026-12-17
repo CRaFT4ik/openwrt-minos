@@ -404,3 +404,25 @@ fn explicit_tls_endpoint_requires_exact_live_flags() {
         assert!(inspect(v.clone(), &p, verified()).is_err());
     }
 }
+
+#[test]
+fn current_proxy_command_preserves_operational_defaults_and_rejects_mismatches() {
+    let mut processes = running();
+    processes[0].argv = "/usr/sbin/https-dns-proxy -r https://secret.test/dns-query -p 5053 -b 192.0.2.2,2001:db8::1 -T 20 -i 120 -m 118 -L 15 -u nobody -g nogroup -s 0 -F 0".split_whitespace().map(str::to_owned).collect();
+    assert!(inspect(manual(), &processes, Attestation::default()).is_ok());
+    let mut altered = running();
+    altered[0].argv = processes[0].argv.clone();
+    *altered[0]
+        .argv
+        .iter_mut()
+        .find(|arg| arg.as_str() == "120")
+        .unwrap() = "121".into();
+    assert!(inspect(manual(), &altered, Attestation::default()).is_err());
+    let mut configured = manual();
+    configured["proxy"][0]["polling_interval"] = json!("121");
+    assert!(inspect(configured, &altered, Attestation::default()).is_ok());
+    processes[0]
+        .argv
+        .extend(["-t".into(), "127.0.0.1:10800".into()]);
+    assert!(inspect(manual(), &processes, Attestation::default()).is_err());
+}

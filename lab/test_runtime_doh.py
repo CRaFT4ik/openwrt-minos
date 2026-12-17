@@ -4,7 +4,7 @@ Run with KERNEL IMAGE --fixture for just OpenWrt, or KERNEL IMAGE FEED KEY
 [CURL_REPO] for signed Minos activation. Both require the isolated arm_network
 dependencies, MINOS_TOOLS and the Rust aarch64-unknown-linux-musl target.
 """
-from functools import partial
+from contextlib import contextmanager
 from pathlib import Path
 import subprocess
 import sys
@@ -14,6 +14,7 @@ from arm_guest import guest
 from arm_network import Segment, ports
 from test_runtime_apk import INSTALL, PREREQUISITES, inputs
 from test_runtime_boot import PREPARE, STATIC_STANDBY, SYSTEM_DNS, VERIFY
+from test_runtime_setup import stage_checks
 
 
 def configure():
@@ -139,11 +140,8 @@ probe
 test "$(generation)" = "$after"
 """
     else:
-        _, activate = PREPARE.split(STATIC_STANDBY)
-        prefix, suffix = activate.split('"exclusive":true,')
-        setup = (configure() + PREREQUISITES + INSTALL + network + prefix +
-                 '"exclusive":true,"local_doh":["127.0.0.1:5053","127.0.0.1:5054","127.0.0.1:5055"],'
-                 + suffix)
+        setup = configure() + PREREQUISITES + INSTALL + network
+        setup += "sync\necho 'TEST=> prepared'\n"
         # netifd starts the proxy on an interface event. Allow the same
         # bounded retry for transient admission as on a late dnsmasq boot.
         check = VERIFY.replace("no_observation)", "no_observation|resolver|topology)") + PROBE
@@ -172,13 +170,32 @@ def main(kernel, image, *args):
                        check=True, timeout=60)
         files.extend([(control, control.name), (Path(d) / 'ca.pem', 'ca.pem')])
 
+        baseline = None
+
+        @contextmanager
+        def links():
+            nonlocal baseline
+            # A new context starts while this disposable guest is powered off.
+            # Exclude first-boot DNS before synthetic settings were installed.
+            baseline = wan.request('dns')
+            with ports(lan,wan) as link:
+                yield link
+
         def witness(_):
-            counts = wan.request('dns')
+            current = wan.request('dns')
+            counts = {key: [a-b for a,b in zip(value,baseline[key])]
+                      if isinstance(value,list) else value-baseline[key]
+                      for key,value in current.items()}
             print("SAMPLE WAN DNS", counts, flush=True)
+            if counts["udp53"] or counts["tcp53"]:
+                print("SAMPLE plain DNS",wan.request("dns_plain_questions"),flush=True)
             check_dns(counts, 3 if fixture else 1)
 
-        guest(kernel, image, setup, b'TEST=> prepared', files, recovery=(check, b'TEST=> doh'),
-              port_factory=partial(ports, lan, wan), after=witness)
+        review = (stage_checks(local_doh=[f"127.0.0.1:{port}" for port in (5053,5054,5055)]), b'TEST=> staged')
+        guest(kernel, image, setup, b'TEST=> prepared', files,
+              recovery=(check, b'TEST=> doh') if fixture else review,
+              subsequent=[] if fixture else [(check, b'TEST=> doh')],
+              port_factory=links, after=witness)
 
 
 if __name__ == '__main__':

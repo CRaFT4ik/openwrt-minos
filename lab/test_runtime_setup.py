@@ -9,19 +9,24 @@ from test_runtime_apk import inputs
 from test_runtime_boot import STATIC_STANDBY, VERIFY
 
 
-def review_checks(stage=False, wan=False):
+def review_checks(stage=False, wan=False, local_doh=None):
     tab, other, operation = (secrets.token_hex(16) for _ in range(3))
 
     def call(method, scope=tab, **params):
         body = json.dumps(dict(operation=operation, **params))
         env = json.dumps(dict(tab=scope, payload=body, ubus_rpc_session='SESSION'))
         return "ubus call minos setup_" + method + " " + shlex.quote(env).replace(
-            'SESSION', """'"$session"'""") + " >/tmp/proposal"
+            'SESSION', """'"$session"'""") + (
+                " >/tmp/proposal\n"
+                "error=$(jsonfilter -i /tmp/proposal -e '@.error' || :)\n"
+                f'if test -n "$error"; then echo "SAMPLE setup_{method} $error"; fi'
+            )
 
+    dns = {} if local_doh is None else dict(local_doh=local_doh)
     reviewed = f"""
 session=$(ubus call session create '{{"timeout":120}}' | jsonfilter -e '@.ubus_rpc_session')
 test "${{#session}}" = 32
-{call("review", url="https://209.0.0.4:9443/health", exclusive=True)}
+{call("review", url="https://209.0.0.4:9443/health", exclusive=True, **dns)}
 test "$(jsonfilter -i /tmp/proposal -e '@.result.operation')" = "{operation}"
 {call("poll", other)}
 test "$(jsonfilter -i /tmp/proposal -e '@.error')" = expired_edit
@@ -129,6 +134,11 @@ for i in $(seq 1 20); do
  sleep 1
 done
 echo "SAMPLE setup $result"
+case "$result" in eligible|wan_change|staged) ;; *)
+ ubus call network.interface dump |sed 's/^/SAMPLE net /'
+ ip -j addr show |sed 's/^/SAMPLE addr /'
+ uci export network |sed 's/^/SAMPLE uci /'
+ ;; esac
 """
 CHECK = INITIAL + 'test "$result" = eligible\n' + review_checks() + r"""
 snapshot >/tmp/after
@@ -146,12 +156,12 @@ echo 'TEST=> checked standby'
 """
 
 
-def stage_checks(wan=False):
+def stage_checks(wan=False, local_doh=None):
     expected = "wan_change" if wan else "eligible"
     return INITIAL + f'test "$result" = {expected}\n' + (
         "sha256sum /etc/config/network /etc/config/minos_rescue /etc/config/firewall "
         "/etc/config/dhcp /etc/minos/state /etc/minos/runtime-new >/tmp/original\n"
-    ) + review_checks(True, wan)
+    ) + review_checks(True, wan, local_doh)
 
 
 def main(kernel, image, feed, key, mode=None):
