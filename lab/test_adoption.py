@@ -15,8 +15,7 @@ import time
 
 
 FIXTURE = Path(__file__).parent / "fixtures/shape/shape.uci"
-GUEST = """set -e
-chmod 700 /tmp/check-arm
+SETUP = """set -e
 ubus wait_for network
 uci -q delete network.lan.ip6assign || :
 uci set network.lan.ip6addr='2001:db8:1::1/64'
@@ -53,6 +52,8 @@ cp /tmp/shape.uci /etc/config/passwall2
 /etc/init.d/passwall2 restart
 sleep 4
 netstat -lnpt |grep 1080
+"""
+GUEST = SETUP + """chmod 700 /tmp/check-arm
 ip rule >/tmp/before.rules
 nft list tables >/tmp/before.tables
 pidof xray >/tmp/before.pids
@@ -94,7 +95,7 @@ def until(proc, marker, seconds):
     raise RuntimeError("guest did not reach checkpoint", marker, data[-1024:])
 
 
-def exercise(proc):
+def exercise(proc, checkpoint=b"TEST=> adoption OK"):
     until(proc, b"entered forwarding state", 240)
     proc.stdin.write(b"\n")
     proc.stdin.flush()
@@ -107,7 +108,10 @@ def exercise(proc):
     proc.stdin.write(command.encode())
     proc.stdin.flush()
     log = until(proc, b"\n" + marker.encode(), 540)
-    if b"VERIFY_OK" not in log or b"TEST=> adoption OK" not in log:
+    for line in log:
+        if line.startswith(b"SAMPLE "):
+            print(line.decode("ascii", "replace"), flush=True)
+    if b"VERIFY_OK" not in log or checkpoint not in log:
         raise RuntimeError("guest verification failed", log[-18:])
     proc.stdin.write(b"poweroff\n")
     proc.stdin.flush()
@@ -115,15 +119,15 @@ def exercise(proc):
         raise RuntimeError("unclean guest exit")
 
 
-def main(kernel, image, test):
+def guest(kernel, image, script, checkpoint, files):
     if os.geteuid() == 0:
         raise SystemExit("Run QEMU unprivileged")
     with tempfile.TemporaryDirectory() as work:
         stage = Path(work) / "verify"
-        stage.write_text(GUEST)
+        stage.write_text(script)
         disk = Path(work) / "test.tar"
         with tarfile.open(disk, "w", format=tarfile.USTAR_FORMAT) as pack:
-            for path, dest in [(FIXTURE, "shape.uci"), (test, "check-arm"), (stage, "verify")]:
+            for path, dest in [(FIXTURE, "shape.uci"), *files, (stage, "verify")]:
                 if not Path(path).is_file() or Path(path).is_symlink():
                     raise ValueError("expected regular file", path)
                 pack.add(path, arcname=dest)
@@ -145,11 +149,15 @@ def main(kernel, image, test):
         with subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                               stderr=subprocess.STDOUT) as proc:
             try:
-                exercise(proc)
+                exercise(proc, checkpoint)
             finally:
                 if proc.poll() is None:
                     proc.kill()
                     proc.wait()
+
+
+def main(kernel, image, test):
+    guest(kernel, image, GUEST, b"TEST=> adoption OK", [(test, "check-arm")])
     print("PassWall2 proposal, consent and stale source checks passed")
 
 

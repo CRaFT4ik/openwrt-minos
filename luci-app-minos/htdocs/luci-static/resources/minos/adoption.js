@@ -109,6 +109,9 @@ return baseclass.extend({
 		function check(job,r,states) {
 			if(current!==job || !fresh() || Date.now()>=job.deadline)throw 'expired';
 			if(r.id!==job.key.id || r.base_revision!==revision || !states.includes(r.state))throw 'invalid';
+			const extra={review:['summary','review_id'],prepared:['summary','ticket'],failed:['reason']};
+			const fields=['id','base_revision','state',...(extra[r.state] || [])];
+			if(Object.keys(r).length!==fields.length || !fields.every(k=>Object.hasOwn(r,k)))throw 'invalid';
 		}
 		async function begin() {
 			if(current || !fresh())return;
@@ -142,13 +145,13 @@ return baseclass.extend({
 				}
 				if(!valid(r.summary,job.choices))throw 'invalid';
 				if(job.confirming){
-					if(!nonce(r.ticket) || r.ticket===job.key.id || r.ticket===job.review || r.review_id!=null)throw 'invalid';
+					if(!nonce(r.ticket) || r.ticket===job.key.id || r.ticket===job.review)throw 'invalid';
 					if(JSON.stringify(job.summary)!==JSON.stringify(r.summary))throw 'changed';
 					job.ticket=r.ticket;
 					message.textContent='Проект подтверждён. Трафик по-прежнему обслуживает PassWall2.';
 					return;
 				}
-				if(!nonce(r.review_id) || r.review_id===job.key.id || r.ticket!=null)throw 'invalid';
+				if(!nonce(r.review_id) || r.review_id===job.key.id)throw 'invalid';
 				job.review=r.review_id;
 				job.summary=r.summary;
 				show(job,r.review_id);

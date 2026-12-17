@@ -222,6 +222,31 @@ test('adoption blocks inconsistent DNS, counts, warnings and empty nonces',async
 	}
 });
 
+test('adoption rejects replies mixing incompatible stages',async t=>{
+	const [p,a]=await adoptionPanel(t);
+	await p.evaluate(()=>{
+		const original=proposals;
+		window.proposals=(m,b)=>{
+			const r=original(m,b);
+			if(r.result.state===window.phase)Object.assign(r.result,window.extra);
+			return r;
+		};
+	});
+	for(const [phase,extra] of [['checking',{ticket:'c'.repeat(32)}],['review',{reason:'expired'}],
+		['confirming',{review_id:'b'.repeat(32)}],['prepared',{reason:'expired'}]]){
+		await p.evaluate(([stage,fields])=>{window.phase=stage;window.extra=fields;},[phase,extra]);
+		await button(a,'Проверить настройки').click();
+		if(['confirming','prepared'].includes(phase)){
+			const ok=button(a,'Подтвердить проект');
+			await ok.waitFor();
+			for(const c of await a.getByRole('checkbox').all())await c.check();
+			await ok.click();
+		}
+		await a.getByText(/Повторите проверку/).waitFor();
+		assert.equal(await a.getByRole('checkbox').count(),0);
+	}
+});
+
 test('adoption accepts only a distinct private preparation ticket and never echoes it',async t=>{
 	const [p,a]=await adoptionPanel(t);
 	await p.evaluate(()=>{
