@@ -459,7 +459,7 @@ fn qualify(
                 platform.check_links(&live)?;
                 // Reject unsupported topology before committing the one-time permit.
                 let mut evidence = verified(verified(Watch::subscribe())?.acquire())?;
-                platform.intent(&mut evidence, doc, None, None)?;
+                platform.roles(&mut evidence, doc, None)?;
                 Ok(platform)
             })()
             .map_err(|_| Topology)?;

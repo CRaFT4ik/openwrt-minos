@@ -157,6 +157,86 @@ struct Platform {
     started: Instant,
 }
 impl Platform {
+    fn roles(
+        &self,
+        e: &mut Evidence,
+        doc: &Document,
+        active: Option<(&Receipt, Scope)>,
+    ) -> Result<Intent> {
+        self.lease.check()?;
+        self.check_links(e.inventory())?;
+        self.verify_target(doc, e.inventory())?;
+        let [lan, wan] = self.ports;
+        let intent = Intent {
+            assignments: vec![
+                Assignment {
+                    index: lan,
+                    name: "eth0".into(),
+                    role: Role::Port,
+                    master: Some(self.bridge),
+                },
+                Assignment {
+                    index: wan,
+                    name: "eth1".into(),
+                    role: Role::Wan,
+                    master: None,
+                },
+                Assignment {
+                    index: self.bridge,
+                    name: "br-lan".into(),
+                    role: Role::Client {
+                        mac_visible: self.lease.installation.is_none(),
+                    },
+                    master: None,
+                },
+            ],
+            policy: transit::Policy::default(),
+            // The owner attests residual exclusive custody, fixed firmware and
+            // disabled bypass paths. No wildcard or publication authority.
+            verified: Verified {
+                fw4_dual_stack: vec![],
+                continuous_identity: true,
+                privileged_services: true,
+                exclusive_marks: true,
+                offload_disabled: true,
+                native_nat: true,
+                loopback_isolated: true,
+                listeners: true,
+                connected_routes: true,
+                docker_ownership: true,
+                source_validation: true,
+            },
+        };
+        if self.lease.installation.is_none() {
+            return Ok(intent);
+        }
+        // No other caller may reuse a previous role layout for initial
+        // admission. With a receipt, the transaction already runs a fresh
+        // full scan on each side of this pure role comparison.
+        let live = if active.is_some() {
+            Intent {
+                assignments: verified(topology::site::watched_roles(e))?,
+                policy: intent.policy,
+                verified: intent.verified,
+            }
+        } else {
+            verified(policy::openwrt_intent(
+                e,
+                intent.policy,
+                intent.verified,
+                &[],
+            ))?
+        };
+        require(
+            live.assignments.len() == intent.assignments.len()
+                && intent
+                    .assignments
+                    .iter()
+                    .all(|role| live.assignments.contains(role)),
+        )?;
+        Ok(live)
+    }
+
     fn digest(&self) -> [u8; 32] {
         if let Some(grant) = self.lease.installation {
             return grant.engine;
@@ -507,77 +587,7 @@ impl Safety for Platform {
         active: Option<(&Receipt, Scope)>,
         held: Option<&Held>,
     ) -> Result<Intent> {
-        self.lease.check()?;
-        self.check_links(e.inventory())?;
-        self.verify_target(doc, e.inventory())?;
-        let [lan, wan] = self.ports;
-        let intent = Intent {
-            assignments: vec![
-                Assignment {
-                    index: lan,
-                    name: "eth0".into(),
-                    role: Role::Port,
-                    master: Some(self.bridge),
-                },
-                Assignment {
-                    index: wan,
-                    name: "eth1".into(),
-                    role: Role::Wan,
-                    master: None,
-                },
-                Assignment {
-                    index: self.bridge,
-                    name: "br-lan".into(),
-                    role: Role::Client {
-                        mac_visible: self.lease.installation.is_none(),
-                    },
-                    master: None,
-                },
-            ],
-            policy: transit::Policy::default(),
-            // The owner attests residual exclusive custody, fixed firmware and
-            // disabled bypass paths. No wildcard or publication authority.
-            verified: Verified {
-                fw4_dual_stack: vec![],
-                continuous_identity: true,
-                privileged_services: true,
-                exclusive_marks: true,
-                offload_disabled: true,
-                native_nat: true,
-                loopback_isolated: true,
-                listeners: true,
-                connected_routes: true,
-                docker_ownership: true,
-                source_validation: true,
-            },
-        };
-        if self.lease.installation.is_none() {
-            return Ok(intent);
-        }
-        // No other caller may reuse a previous role layout for initial
-        // admission. With a receipt, the transaction already runs a fresh
-        // full scan on each side of this pure role comparison.
-        let live = if active.is_some() {
-            Intent {
-                assignments: verified(topology::site::watched_roles(e))?,
-                policy: intent.policy,
-                verified: intent.verified,
-            }
-        } else {
-            verified(policy::openwrt_intent(
-                e,
-                intent.policy,
-                intent.verified,
-                &[],
-            ))?
-        };
-        require(
-            live.assignments.len() == intent.assignments.len()
-                && intent
-                    .assignments
-                    .iter()
-                    .all(|role| live.assignments.contains(role)),
-        )?;
+        let live = self.roles(e, doc, active)?;
         let resolved = verified(policy::resolve(e.inventory(), doc, live.clone()))?
             .policy()
             .clone();
