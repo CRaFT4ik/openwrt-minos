@@ -703,7 +703,10 @@ struct Inputs {
 }
 
 pub(crate) fn clean_inputs() -> Check<()> {
-    check_sources(Path::new("/"), 0, DnsRead::Admission)
+    clean_inputs_at(Path::new("/"), 0)
+}
+pub(crate) fn clean_inputs_at(root: &Path, uid: u32) -> Check<()> {
+    check_sources(root, uid, DnsRead::Admission)
 }
 
 fn check_sources(root: &Path, uid: u32, mode: DnsRead) -> Check<()> {

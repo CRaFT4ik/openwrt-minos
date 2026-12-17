@@ -17,7 +17,18 @@ pub(crate) struct Replacement<'a> {
 }
 impl Replacement<'_> {
     pub(crate) fn check(&mut self, final_inventory: Option<&crate::rescue::Held>) -> Result<()> {
-        (self.probe)(final_inventory)
+        self.check_at(final_inventory, std::path::Path::new("/"), 0)
+    }
+    fn check_at(
+        &mut self,
+        final_inventory: Option<&crate::rescue::Held>,
+        root: &std::path::Path,
+        uid: u32,
+    ) -> Result<()> {
+        (self.probe)(final_inventory)?;
+        // A LuCI delta may arrive after the full inventory probe. Check
+        // after every proof, including before each route or table removal.
+        verified(crate::dns::openwrt::clean_inputs_at(root, uid))
     }
     #[cfg(test)]
     pub(crate) fn disarmed(&self) -> bool {
@@ -328,6 +339,7 @@ impl<S: Environment> Adapter<S> {
             require(self.bind(phase.staged())? == target)?;
             verified(phase.check())?;
             require(incumbent.timely())?;
+            verified(crate::dns::openwrt::clean_inputs())?;
             self.pending = Some(Pending::Disarm {
                 target,
                 previous: old,
@@ -347,6 +359,7 @@ impl<S: Environment> Adapter<S> {
         self.current(&guard, ticket)?;
         if accepted {
             require(self.bind(phase.staged())? == target)?;
+            verified(crate::dns::openwrt::clean_inputs())?;
             self.pending = Some(Pending::Activate(target, ticket));
             Ok(Prepared::Guarded)
         } else {
@@ -565,4 +578,33 @@ impl<S: Environment> Runtime for Adapter<S> {
             Err(_) => Decision::Uncertain,
         }
     }
+}
+
+#[test]
+fn pending_after_inventory_refuses_each_release_step() {
+    use std::fs;
+    use std::os::unix::fs::MetadataExt;
+    let root = std::env::temp_dir().join(format!("minos-release-{}", std::process::id()));
+    fs::create_dir(&root).unwrap();
+    let uid = fs::metadata(&root).unwrap().uid();
+    fs::create_dir_all(root.join("tmp/.uci")).unwrap();
+    let delta = root.join("tmp/.uci/dhcp");
+    let stage_during_probe = std::cell::Cell::new(false);
+    let mut proof = Replacement {
+        probe: &mut |_| {
+            if stage_during_probe.get() {
+                fs::write(&delta, b"+dhcp.cfg01=host\n")?;
+            }
+            Ok(())
+        },
+        disarmed: false,
+    };
+    proof.check_at(None, &root, uid).unwrap();
+    // Pending at entry to a fast callback, or staged during a slower proof.
+    fs::write(&delta, b"+dhcp.cfg01=host\n").unwrap();
+    assert!(proof.check_at(None, &root, uid).is_err());
+    fs::remove_file(&delta).unwrap();
+    stage_during_probe.set(true);
+    assert!(proof.check_at(None, &root, uid).is_err());
+    fs::remove_dir_all(root).unwrap();
 }

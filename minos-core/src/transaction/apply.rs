@@ -319,7 +319,7 @@ fn fenced(log: &Log, s: &impl Safety) -> Result<()> {
     if let Some(held) = &log.writer.shield {
         held.check()?;
     }
-    Ok(())
+    verified(crate::dns::openwrt::clean_inputs())
 }
 struct Live {
     e: Evidence,
