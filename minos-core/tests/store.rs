@@ -453,3 +453,70 @@ fn legacy_upgrade_pins_once_and_never_admits_partial_current_records() {
         assert!(Store::open_for_test(&t.0).is_err());
     }
 }
+
+#[test]
+fn grant_dns_follows_factory_only_until_the_first_confirmed_slot() {
+    use minos_core::model::Resolver;
+    use std::{
+        fs,
+        io::Write,
+        os::unix::fs::{DirBuilderExt, OpenOptionsExt},
+    };
+    let root = std::env::temp_dir().join(format!("minos-dns-origin-{}", std::process::id()));
+    fs::DirBuilder::new().mode(0o700).create(&root).unwrap();
+    let grant = |list: &str| {
+        let bytes = format!(
+            r#"{{"profile":"static-bridge-v1","xray_sha256":"{}","exclusive":true{list}}}"#,
+            "ab".repeat(32)
+        );
+        let path = root.join("grant-next");
+        fs::OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .mode(0o600)
+            .open(&path)
+            .unwrap()
+            .write_all(bytes.as_bytes())
+            .unwrap();
+        fs::rename(path, root.join("runtime.json")).unwrap();
+    };
+    let open = || minos_core::store::Store::open_for_test(&root).unwrap();
+    let pinned = |doc: &minos_core::model::Document| {
+        let Resolver::Dnsmasq { local_doh } = &doc.dns[0].resolver else {
+            panic!("lost selected DoH path")
+        };
+        assert_eq!(
+            local_doh
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>(),
+            ["127.0.0.1:5053", "127.0.0.1:5054", "127.0.0.1:5055"]
+        );
+    };
+    grant("");
+    assert!(matches!(
+        open().load().unwrap().dns[0].resolver,
+        Resolver::System
+    ));
+    let local = r#","local_doh":["127.0.0.1:5053","127.0.0.1:5054","127.0.0.1:5055"]"#;
+    grant(local);
+    let mut store = open();
+    let mut doc = store.load().unwrap();
+    pinned(&doc);
+    doc.router_vpn = true;
+    let r = store.stage(doc.clone(), 0).unwrap();
+    store.rollback(r).unwrap();
+    pinned(&store.load().unwrap());
+    store.stage(doc.clone(), 0).unwrap();
+    drop(store);
+    let mut store = open();
+    pinned(&store.load().unwrap());
+    let r = store.stage(doc, 0).unwrap();
+    store.confirm(r).unwrap();
+    drop(store);
+    grant("");
+    let doc = open().load().unwrap();
+    assert_eq!(doc.revision, r);
+    pinned(&doc);
+    fs::remove_dir_all(root).unwrap();
+}

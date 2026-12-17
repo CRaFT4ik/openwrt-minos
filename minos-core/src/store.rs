@@ -96,6 +96,7 @@ impl State {
 }
 
 pub struct Store {
+    origin: Result<Option<(crate::rescue::authority::Grant, crate::model::Resolver)>>,
     root: PathBuf,
     directory: File,
     uid: u32,
@@ -293,6 +294,8 @@ impl Store {
         })?;
         // Ensure Drop unlocks even if the first durability barrier fails.
         let mut s = Self {
+            origin: crate::rescue::authority::Grant::factory(root, uid)
+                .map_err(|_| StoreError::Invalid),
             root: root.into(),
             directory,
             uid,
@@ -485,6 +488,56 @@ impl Store {
                 .load()
                 .is_ok_and(|d| d.revision == revision && !d.kill_switch)
     }
+    pub(crate) fn origin_fault(&self) -> Option<crate::service::ActivationBlocker> {
+        use crate::service::ActivationBlocker::{Configuration, Ownership};
+        if self.state.current() != 0 {
+            return None;
+        }
+        let pinned = match self.origin.as_ref() {
+            Ok(pinned) => pinned,
+            Err(_) => return Some(Configuration),
+        };
+        let observed = match crate::rescue::authority::Grant::factory(&self.root, self.uid) {
+            Ok(observed) => observed,
+            Err(_) => return Some(Ownership),
+        };
+        match (pinned, observed) {
+            (None, None) => None,
+            (Some((before, _)), Some((after, _))) if *before == after => None,
+            _ => Some(Ownership),
+        }
+    }
+
+    pub(crate) fn owns_grant(&self, grant: crate::rescue::authority::Grant) -> bool {
+        matches!(&self.origin, Ok(Some((pinned,_))) if *pinned == grant)
+    }
+
+    pub(crate) fn had_grant(&self) -> bool {
+        matches!(&self.origin, Ok(Some(_)))
+    }
+
+    // Only the implicit revision uses the owner-approved factory resolver.
+    // Once confirmed, a normal slot authenticates its own DNS selection.
+    fn selected(&self, revision: u64, bytes: Option<&[u8]>) -> Result<Document> {
+        let mut doc = document(revision, bytes)?;
+        if revision == 0 {
+            let initial = self.origin.as_ref().map_err(|_| StoreError::Invalid)?;
+            let current = crate::rescue::authority::Grant::factory(&self.root, self.uid)
+                .map_err(|_| StoreError::Unsafe)?;
+            if initial.is_none() && current.is_some() {
+                return Err(StoreError::Unsafe);
+            }
+            if let Some((pinned, resolver)) = initial {
+                if !matches!(current,Some((grant,_)) if grant == *pinned) {
+                    return Err(StoreError::Unsafe);
+                }
+                doc.dns[0].resolver = resolver.clone();
+                doc.validate().map_err(|_| StoreError::Invalid)?;
+            }
+        }
+        Ok(doc)
+    }
+
     pub fn load(&self) -> Result<Document> {
         if self.poisoned {
             return Err(StoreError::Io);
@@ -497,7 +550,7 @@ impl Store {
         } else {
             self.confirmed_bytes()?
         };
-        document(self.state.current(), bytes.as_deref())
+        self.selected(self.state.current(), bytes.as_deref())
     }
 
     /// Refresh admission must reject any pending operation and compare the

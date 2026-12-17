@@ -165,7 +165,7 @@ impl Store {
         self.check_locked()?;
         if self.state.current() == 0 {
             // Restore still requires the retained trial slot to be intact.
-            return document(0, None);
+            return self.selected(0, None);
         }
         Ok(candidate)
     }
