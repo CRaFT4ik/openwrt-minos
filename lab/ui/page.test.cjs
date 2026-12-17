@@ -257,24 +257,35 @@ test('migration inventory reads only on demand and drops stale or malformed coun
 	const p=await open(t,{width:320});
 	const section=p.locator('#minos-migration');
 	assert.equal(await p.evaluate(()=>calls.some(c=>c.method==='migration')),false);
-	await p.evaluate(()=>window.inventory={revision:snapshot.revision,state:'observed',reason:'none',
+	await p.evaluate(()=>window.inventory={revision:snapshot.revision,state:'observed',reason:'none',routing:'missing',
 		sections:7,nodes:1,profiles:1,rules:1,acls:0,listeners:0,subscriptions:0,mapped:7,unknown:0});
 	await section.locator('summary').click({timeout:1500});
 	await section.getByText(/Узлы · 1/).waitFor({timeout:1500});
-	assert.match(await section.innerText(),/Работающие правила Xray ещё не сверены/);
+	assert.match(await section.innerText(),/Файл маршрутизации Xray не найден/);
+	for (const [routing,label] of [['matched',/Правила в файле Xray совпадают/],
+		['different',/Правила в файле Xray расходятся/],['unsupported',/Не удалось сопоставить/],
+		['unavailable',/Файл Xray недоступен/]]) {
+		await p.evaluate(r=>inventory.routing=r,routing);
+		await poll(p);
+		const text=await section.innerText();
+		assert.match(text,label);
+		if(routing!=='matched') assert.doesNotMatch(text,/Правила в файле Xray совпадают/);
+	}
 	assert.ok(await section.evaluate(s=>s.scrollWidth<=s.clientWidth+1));
 	for (const patch of [{nodes:8},{mapped:-1},{revision:'stale'},{reason:'private.invalid'},{unknown:1},
-		{mapped:6},{state:'unsupported',reason:'unknown',mapped:6,unknown:2},{state:'unsupported',mapped:6}]) {
+		{routing:'private.invalid'},{routing:'unchecked'},{mapped:6},
+		{state:'unsupported',reason:'unknown',routing:'matched',mapped:6,unknown:1},
+		{state:'unsupported',reason:'unknown',routing:'unchecked',mapped:6,unknown:2},{state:'unsupported',mapped:6}]) {
 		await p.evaluate(patch=>{window.good=inventory;window.inventory={...inventory,...patch};},patch);
 		await poll(p);
 		assert.match(await section.innerText(),/Нет актуальных данных/);
 		assert.doesNotMatch(await section.innerText(),/Узлы ·|private.invalid/);
 		await p.evaluate(()=>window.inventory=good);
 	}
-	await p.evaluate(()=>Object.assign(inventory,{state:'unsupported',reason:'unknown',mapped:6,unknown:1}));
+	await p.evaluate(()=>Object.assign(inventory,{state:'unsupported',reason:'unknown',routing:'unchecked',mapped:6,unknown:1}));
 	await poll(p);
 	assert.match(await section.innerText(),/Требуют проверки · 1/);
-	await p.evaluate(()=>window.inventory={revision:snapshot.revision,state:'pending',reason:'none',
+	await p.evaluate(()=>window.inventory={revision:snapshot.revision,state:'pending',reason:'none',routing:'unchecked',
 		sections:0,nodes:0,profiles:0,rules:0,acls:0,listeners:0,subscriptions:0,mapped:0,unknown:0});
 	await poll(p);
 	assert.match(await section.innerText(),/несохранённые изменения/);

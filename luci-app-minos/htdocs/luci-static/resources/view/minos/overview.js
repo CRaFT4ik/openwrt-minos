@@ -267,8 +267,15 @@ function migrationPanel() {
 	const message=E('p',{role:'status'}), list=E('ul');
 	const node=E('details',{id:'minos-migration'},[
 		E('summary',{},'Проверка настроек PassWall2'),
-		E('p',{},'Перед переносом сверьте количество записей. Minos только читает сохранённые настройки. Работающие правила Xray ещё не сверены.'),
+		E('p',{},'Minos сверяет сохранённые настройки с файлом основного профиля Xray. Проверка не показывает, какой маршрут использует работающий VPN.'),
 		message,list
+	]);
+	const routing=new Map([
+		['matched','Правила в файле Xray совпадают с настройками основного профиля.'],
+		['different','Правила в файле Xray расходятся с настройками основного профиля. Отложите перенос и проверьте порядок правил и выходы.'],
+		['missing','Файл маршрутизации Xray не найден. Проверьте, включён ли основной профиль PassWall2.'],
+		['unsupported','Не удалось сопоставить все правила или выходы Xray. Отложите перенос.'],
+		['unavailable','Файл Xray недоступен. Повторим проверку автоматически.']
 	]);
 	const states=new Map([
 		['missing','Конфигурация PassWall2 не найдена.'],
@@ -281,7 +288,8 @@ function migrationPanel() {
 	const fields=[['nodes','Узлы'],['profiles','Профили маршрутизации'],['rules','Правила'],
 		['acls','Правила доступа'],['listeners','Секции локальных прокси (socks)'],['subscriptions','Подписки']];
 	return observation(node,message,list,migration,(r,clear)=>{
-		if (!states.has(r.state) || !Number.isInteger(r.sections) || r.sections<0 || r.sections>4096 ||
+		if (!states.has(r.state) || (r.state==='observed' ? !routing.has(r.routing) : r.routing!=='unchecked') ||
+			!Number.isInteger(r.sections) || r.sections<0 || r.sections>4096 ||
 			['mapped','unknown',...fields.map(([key])=>key)].some(k=>!Number.isInteger(r[k]) || r[k]<0 || r[k]>r.sections) ||
 			fields.reduce((n,[k])=>n+r[k],0)>r.sections || r.mapped+r.unknown>r.sections ||
 			(['pending','missing'].includes(r.state) && (r.sections || r.reason!=='none')) ||
@@ -293,7 +301,7 @@ function migrationPanel() {
 		if (!['observed','unsupported'].includes(r.state))
 			return clear(r.reason==='limit' ? 'Превышен допустимый размер конфигурации.' :
 				r.reason==='duplicate' ? 'Проверьте повторяющиеся записи PassWall2.' : states.get(r.state));
-		message.textContent=states.get(r.state);
+		message.textContent=r.state==='observed' ? routing.get(r.routing) : states.get(r.state);
 		list.replaceChildren(E('li',{},'Распознано секций · '+r.mapped+' из '+r.sections),
 			...fields.map(([k,label])=>E('li',{},label+' · '+r[k])),
 			...(r.unknown ? [E('li',{},'Требуют проверки · '+r.unknown)] : []));
