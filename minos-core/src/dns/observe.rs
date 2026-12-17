@@ -186,26 +186,45 @@ impl Sources<'_> {
     // A package-triggered reload may atomically replace the generated
     // file while ujail still holds a bind mount of the unlinked inode.
     // Never generalize this to includes, linked copies or resolv files.
-    #[cfg(feature = "isolated-rescue")]
-    fn generated_pair(&mut self, path: &str, host: File, jail: File) -> Check<String> {
+    fn generated_pair(
+        &mut self,
+        instance: &str,
+        host: File,
+        jail: File,
+        owner: u32,
+    ) -> Check<String> {
+        if !valid_instance(instance) {
+            return Err(UnsafePath);
+        }
+        let path = &format!("/var/etc/dnsmasq.conf.{instance}");
         let a = host.metadata()?;
         let b = jail.metadata()?;
-        if stamp(host.metadata()?) == stamp(jail.metadata()?) {
+        if a.dev() == b.dev() && a.ino() == b.ino() {
+            if stamp(a) != stamp(b) {
+                return Err(Stale);
+            }
             return self.read_text(path, jail, 1);
         }
-        if a.dev() != b.dev()
-            || a.uid() != b.uid()
+        if !a.is_file()
+            || !b.is_file()
+            || a.dev() != b.dev()
+            || a.uid() != owner
+            || b.uid() != owner
+            || a.gid() != b.gid()
             || a.mode() != b.mode()
-            || a.mode() & 0o022 != 0
+            || a.mode() & 0o7022 != 0
             || a.len() != b.len()
             || b.nlink() != 0
             || a.nlink() != 1
         {
             return Err(Stale);
         }
-        let host_text = self.read_text(path, host, 1)?;
-        let active = self.read_text(path, jail, 0)?;
-        if host_text != active {
+        let host_text = self.read_text(path, host.try_clone()?, 1)?;
+        let active = self.read_text(path, jail.try_clone()?, 0)?;
+        if host_text != active
+            || stamp(a) != stamp(host.metadata()?)
+            || stamp(b) != stamp(jail.metadata()?)
+        {
             return Err(Stale);
         }
         Ok(active)
@@ -268,14 +287,12 @@ impl Sources<'_> {
     }
     fn configuration(&mut self, instance: &str) -> Check<Configuration> {
         let path = format!("/var/etc/dnsmasq.conf.{instance}");
-        #[cfg(feature = "isolated-rescue")]
         let contents = self.generated_pair(
-            &path,
+            instance,
             Self::view(&self.host, &path)?,
             Self::view(&self.jail, &path)?,
+            0,
         )?;
-        #[cfg(not(feature = "isolated-rescue"))]
-        let contents = self.text(&path)?;
         let parsed = syntax::parse(&contents)?;
         let servers = match parsed.resolv_file.as_deref() {
             Some(path @ "/tmp/resolv.conf.d/resolv.conf.auto") => {
@@ -340,6 +357,10 @@ struct Configuration {
     servers: Vec<SocketAddr>,
 }
 
+fn valid_instance(id: &str) -> bool {
+    !id.is_empty() && id.len() <= 64 && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+}
+
 fn instance(argv: &[String]) -> Check<&str> {
     let [exe, c, conf, k, x, pid] = argv else {
         return Err(Process);
@@ -349,9 +370,7 @@ fn instance(argv: &[String]) -> Check<&str> {
         || c != "-C"
         || k != "-k"
         || x != "-x"
-        || id.is_empty()
-        || id.len() > 64
-        || !id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        || !valid_instance(id)
         || pid != &format!("/var/run/dnsmasq/dnsmasq.{id}.pid")
     {
         return Err(Process);
@@ -667,13 +686,17 @@ pub(super) fn stable(mut read: impl FnMut() -> Check<Snapshot>) -> Check<Snapsho
 }
 
 #[test]
-#[cfg(feature = "isolated-rescue")]
 fn only_detached_identical_generated_dnsmasq_text_is_acceptable() {
+    use std::os::unix::fs::PermissionsExt;
     let root = std::env::temp_dir().join(format!("minos-jail-{}", std::process::id()));
     fs::create_dir(&root).unwrap();
-    let pinned_pair = |bytes: &str, detached: bool, budget: usize| {
+    let uid = fs::metadata(&root).unwrap().uid();
+    let pinned_pair = |bytes: &str, detached: bool, budget: usize, mode: u32| {
         fs::write(root.join("host"), "no-resolv\n").unwrap();
         fs::write(root.join("jail"), bytes).unwrap();
+        for path in ["host", "jail"] {
+            fs::set_permissions(root.join(path), fs::Permissions::from_mode(mode)).unwrap();
+        }
         let dir = File::open(&root).unwrap();
         let host = descend(&dir, "/host").unwrap();
         let jail = descend(&dir, "/jail").unwrap();
@@ -688,15 +711,41 @@ fn only_detached_identical_generated_dnsmasq_text_is_acceptable() {
             generation: &mut generation,
             remaining: budget,
         };
-        sources.generated_pair("/var/etc/dnsmasq.conf.cfg01411c", host, jail)?;
+        sources.generated_pair("cfg01411c", host, jail, uid)?;
         Ok::<_, ObserveError>((generation, keep))
     };
-    assert!(pinned_pair("no-resolv\n", false, 20).is_err());
-    assert!(pinned_pair("no-resolv\r", true, 20).is_err());
-    assert!(pinned_pair("no-resolv\n", true, 19).is_err());
-    let a = pinned_pair("no-resolv\n", true, 20).unwrap();
+    assert!(pinned_pair("no-resolv\n", false, 20, 0o644).is_err());
+    assert!(pinned_pair("no-resolv\r", true, 20, 0o644).is_err());
+    assert!(pinned_pair("no-resolv\n", true, 19, 0o644).is_err());
+    let a = pinned_pair("no-resolv\n", true, 20, 0o644).unwrap();
     assert_eq!(a.0.files.len(), 2);
-    let b = pinned_pair("no-resolv\n", true, 20).unwrap();
+    let b = pinned_pair("no-resolv\n", true, 20, 0o644).unwrap();
     assert!(a.0 != b.0);
+    fs::hard_link(root.join("host"), root.join("extra")).unwrap();
+    assert!(pinned_pair("no-resolv\n", true, 20, 0o644).is_err());
+    fs::remove_file(root.join("extra")).unwrap();
+    for mode in [0o666, 0o4644] {
+        assert!(pinned_pair("no-resolv\n", true, 20, mode).is_err());
+    }
+    fs::set_permissions(root.join("host"), fs::Permissions::from_mode(0o644)).unwrap();
+    let dir = File::open(&root).unwrap();
+    let host = descend(&dir, "/host").unwrap();
+    let mut generation = Generation::default();
+    let mut sources = Sources {
+        host: dir.try_clone().unwrap(),
+        jail: dir,
+        generation: &mut generation,
+        remaining: 100,
+    };
+    for (instance, owner) in [("../resolv.conf", uid), ("cfg01411c", uid ^ 1)] {
+        assert!(sources
+            .generated_pair(
+                instance,
+                host.try_clone().unwrap(),
+                a.1.try_clone().unwrap(),
+                owner
+            )
+            .is_err());
+    }
     fs::remove_dir_all(&root).unwrap();
 }
