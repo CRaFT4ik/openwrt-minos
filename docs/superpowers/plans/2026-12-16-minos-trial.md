@@ -14,9 +14,9 @@
 - [x] Test real disk state at each cut, full disk or failed writes, reissue after rollback and secret drift after preparation. QA and architecture review before continuing.
 
 ### Task 2. Run an explicit time-bounded activation and restore workflow
-- [ ] Separate trial start, backend validation, client confirmation and cancel. Enforce an absolute boot-time deadline in the controller independently of LuCI polling. Protect loss of controller and restore before normal service startup. Require recovery of actual service ownership before deleting recovery intent.
-- [ ] Exclude configuration, job and reconnect writes while pending. Require continuous verified candidate evidence for final commitment. On missed deadline, session loss, cancellation or observed failures restore original ownership under rescue. Handle ambiguous outcomes without retrying a change.
-- [ ] Exercise the real service loop, process loss, reboot of a disposable guest, loss of a browser, double submission, expiry during I/O and evidence changes. No reliance on test acknowledgements for real authorization. Independent QA and architecture review.
+- [x] Separate trial start, backend validation, client confirmation and cancel. Enforce an absolute boot-time deadline in the controller independently of LuCI polling. Protect loss of controller and restore before normal service startup. Require recovery of actual service ownership before deleting recovery intent.
+- [x] Exclude configuration, job and reconnect writes while pending. Require continuous verified candidate evidence for final commitment. On missed deadline, session loss, cancellation or observed failures restore original ownership under rescue. Handle ambiguous outcomes without retrying a change.
+- [x] Exercise the real service loop, process loss, reboot of a disposable guest, loss of a browser, double submission, expiry during I/O and evidence changes. No reliance on test acknowledgements for real authorization. Independent QA and architecture review.
 
 ### Task 3. Wire trial administration through LuCI
 - [ ] Present a distinct trial action only for a capable runtime with a verified fallback. Show who currently owns traffic, remaining time, next checks, explicit permanent confirmation and immediate rollback.
