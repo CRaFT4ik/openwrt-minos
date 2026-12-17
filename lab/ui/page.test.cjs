@@ -37,6 +37,7 @@ async function open(t, { width = 1100, missing = '', mode = '', secure = false }
 	await p.addScriptTag({ path: asset('luci.js') });
 	const sources = {
 		'minos/adoption.js': fs.existsSync(app+'minos/adoption.js') ? fs.readFileSync(app+'minos/adoption.js','utf8') : '',
+		'minos/setup.js': fs.readFileSync(app+'minos/setup.js','utf8'),
 		'minos/trial.js': fs.existsSync(app+'minos/trial.js') ? fs.readFileSync(app+'minos/trial.js','utf8') : '',
 		'view/minos/overview.js': fs.readFileSync(app + 'view/minos/overview.js', 'utf8'),
 		'minos/overview.js': fs.readFileSync(app + 'minos/overview.js', 'utf8'),
@@ -66,6 +67,7 @@ async function open(t, { width = 1100, missing = '', mode = '', secure = false }
 			const { object,method,params } = options;
 			calls.push({object,method,params,args});
 			if (method === 'setup') return window.setupReply();
+			if (method.startsWith('setup_')) return window.ownerReply(method,JSON.parse(args[1]));
 			if (method === 'events') return window.eventReply();
 			if (method === 'jobs') return window.jobsReply(JSON.parse(args[0]));
 			if (method === 'site') return window.siteReply();
@@ -1816,3 +1818,225 @@ test('first setup checks the system only on request, never starts protection or 
 	assert.ok(await panel.isHidden());
 	assert.equal(await p.evaluate(() => calls.filter(c => c.method === 'submit').length), 0);
 });
+
+async function startOwner(t, missing) {
+	const p = await open(t,{width:320, missing});
+	await p.evaluate(() => {
+		snapshot.revision = '0';
+		snapshot.blocker = 'not_commissioned';
+		snapshot.runtime = null;
+		window.setupReply = () => ({result:{setup:'wan_change'}});
+		window.ownerReply = (method, body) => {
+			const operation = body.operation;
+			const review = 'a'.repeat(32);
+			switch (method) {
+			case 'setup_review': return {result:{operation,review:null,wan_change:null}};
+			case 'setup_poll': return {result:{operation,review,wan_change:true}};
+			case 'setup_confirm': return {result:{operation,staged:false}};
+			case 'setup_finish': return {result:{operation,staged:true}};
+			case 'setup_cancel': return {result:{}};
+			}
+		};
+	});
+	await poll(p);
+	const panel = p.locator('#minos-setup');
+	await panel.getByRole('button',{name:'Проверить систему'}).click();
+	await panel.getByText(/автозапуск WAN/).first().waitFor();
+	return {p,panel};
+}
+
+async function requestOwnerPlan(panel) {
+	const url='https://209.0.0.4:9443/health';
+	await panel.getByLabel('HTTPS-адрес проверки').fill(url);
+	const check=panel.getByRole('button',{name:'Проверить план'});
+	await panel.getByLabel(/Исключительное управление/).check();
+	await check.click();
+	return url;
+}
+
+async function prepareOwner(t) {
+	const {p,panel} = await startOwner(t);
+	const url=await requestOwnerPlan(panel);
+	const confirm=panel.getByRole('button',{name:'Подтвердить запуск после перезагрузки'});
+	await confirm.waitFor();
+	assert.ok((await panel.innerText()).includes(url));
+	assert.ok(await p.evaluate(()=>document.documentElement.scrollWidth <= innerWidth));
+	assert.ok(await confirm.isDisabled());
+	await panel.getByLabel(/Изменить автозапуск WAN/).check();
+	return {p,panel,confirm};
+}
+
+test('owner setup requires fresh authority, explicit WAN consent and a single finish', async t=>{
+	const {p,panel,confirm}=await prepareOwner(t);
+	await confirm.click();
+	await panel.getByText(/План сохранён/).waitFor();
+	const requests=await p.evaluate(()=>calls.filter(c=>c.method.startsWith('setup_')));
+	assert.deepEqual(requests.map(c=>c.method),['setup_review','setup_poll','setup_confirm','setup_finish']);
+	const [start,,approve,finish]=requests.map(c=>JSON.parse(c.args[1]));
+	assert.match(start.operation,/^[a-f0-9]{32}$/);
+	assert.equal(start.exclusive,true);
+	assert.deepEqual(approve,{operation:start.operation,review:'a'.repeat(32),exclusive:true,wan_change:true});
+	assert.deepEqual(finish,{operation:start.operation,review:'a'.repeat(32)});
+	assert.equal(new Set(requests.map(c=>c.args[0])).size,1);
+	assert.ok(await confirm.isHidden());
+});
+
+test('owner setup hides proposal on missing permission',async t=>{
+	const {panel}=await startOwner(t,'setup_finish');
+	assert.ok(await panel.getByLabel('HTTPS-адрес проверки').isHidden());
+});
+
+test('owner setup revocation prevents confirmation from a reviewed tab',async t=>{
+	const {p,panel,confirm}=await prepareOwner(t);
+	await p.evaluate(()=>{window.revoked='setup_finish';});
+	await confirm.click();
+	await panel.getByText(/Не удалось подтвердить права/).waitFor();
+	assert.ok(await confirm.isHidden());
+	assert.ok(await panel.getByLabel('HTTPS-адрес проверки').isHidden());
+	assert.ok(await button(panel,'Проверить план').isHidden());
+	assert.equal(await p.evaluate(()=>calls.filter(c=>['setup_confirm','setup_finish'].includes(c.method)).length),0);
+});
+
+test('owner setup reports a lost finish without replay and reconciles by read only',async t=>{
+	const {p,panel,confirm}=await prepareOwner(t);
+	await p.clock.install();
+	await p.evaluate(()=>{
+		const reply=ownerReply;
+		window.ownerReply=(method,body)=>{
+			if (method==='setup_finish') throw new Error('private');
+			return reply(method,body);
+		};
+	});
+	await confirm.click();
+	await p.clock.runFor(650);
+	await panel.getByText(/Результат записи неизвестен/).waitFor();
+	await p.clock.runFor(1300);
+	assert.doesNotMatch(await panel.innerText(),/План сохранён|private|209\.0\.0\.4/);
+	assert.ok(await confirm.isHidden());
+	// The cached WAN result from before the write cannot settle a lost reply.
+	await button(panel,'Проверить систему').click();
+	await panel.getByText(/Обновите страницу для новой проверки/).waitFor();
+	assert.match(await panel.innerText(),/Результат записи неизвестен/);
+	assert.ok(await panel.getByLabel('HTTPS-адрес проверки').isHidden());
+	await p.evaluate(()=>{window.setupReply=()=>({result:{setup:'staged'}});});
+	await button(panel,'Проверить систему').click();
+	await panel.getByText(/План сохранён/).waitFor();
+	assert.deepEqual(await p.evaluate(()=>calls.filter(c=>c.method.startsWith('setup')).map(c=>c.method)),
+		['setup','setup_review','setup_poll','setup_confirm','setup_finish','setup','setup']);
+});
+
+test('owner setup renews rights between a pending finish and its receipt',async t=>{
+	const {p,panel,confirm}=await prepareOwner(t);
+	const check=button(panel,'Проверить систему');
+	assert.ok(await check.isDisabled());
+	await p.clock.install();
+	await p.evaluate(()=>{
+		const reply=ownerReply;
+		let pending=true;
+		window.ownerReply=(method,body)=>{
+			if (method==='setup_finish' && pending) {
+				pending=false;
+				return {result:{operation:body.operation,staged:false}};
+			}
+			return reply(method,body);
+		};
+	});
+	await confirm.click();
+	await p.clock.runFor(650);
+	assert.equal(await p.evaluate(()=>calls.filter(c=>c.method==='setup_finish').length),1);
+	assert.ok(await check.isDisabled());
+	await check.dispatchEvent('click');
+	assert.equal(await p.evaluate(()=>calls.filter(c=>c.method==='setup').length),1);
+	assert.doesNotMatch(await panel.innerText(),/План сохранён|Результат записи неизвестен/);
+	await p.clock.runFor(650);
+	await panel.getByText(/План сохранён/).waitFor();
+	assert.ok(await check.isEnabled());
+	await p.clock.runFor(1300);
+	const events=await p.evaluate(()=>calls.filter(c=>c.method==='access' || c.method.startsWith('setup_')));
+	const [first,last]=events.flatMap((c,i)=>c.method==='setup_finish'?[i]:[]);
+	assert.deepEqual(events.filter(c=>c.method!=='access').map(c=>c.method),
+		['setup_review','setup_poll','setup_confirm','setup_finish','setup_finish']);
+	assert.deepEqual(events[first].args,events[last].args);
+	assert.ok(events.slice(first+1,last).some(c=>c.object==='session' && c.args[2]==='setup_finish'));
+});
+
+test('owner setup releases a timed out system check even when permissions arrive late',async t=>{
+	const {p,panel}=await startOwner(t);
+	const check=button(panel,'Проверить систему');
+	await p.clock.install();
+	await p.evaluate(()=>{window.setupReply=()=>({result:{setup:'checking'}});});
+	await check.click();
+	for (let i=0;i<4;i++) {
+		await p.clock.runFor(3000);
+		await poll(p);
+	}
+	await p.evaluate(()=>{
+		const invoke=rpcCall;
+		window.setupReply=()=>({result:{setup:'eligible'}});
+		window.rpcCall=(options,args)=>{
+			if (options.object==='session' && args[2]==='setup_finish')
+				return new Promise(resolve=>{window.allowSetup=()=>resolve({access:true});});
+			return invoke(options,args);
+		};
+	});
+	await p.clock.runFor(600);
+	await p.waitForFunction(()=>window.allowSetup);
+	assert.ok(await check.isDisabled());
+	await p.clock.runFor(2600);
+	await p.evaluate(()=>window.allowSetup());
+	await panel.getByText(/Время проверки истекло/).waitFor();
+	assert.ok(await check.isEnabled());
+	assert.ok(await panel.getByLabel('HTTPS-адрес проверки').isHidden());
+	assert.equal(await p.evaluate(()=>calls.filter(c=>c.method.startsWith('setup_')).length),0);
+});
+
+test('owner setup refuses a WAN decision that changed after the system check',async t=>{
+	const {p,panel}=await startOwner(t);
+	await p.evaluate(()=>{
+		const reply=ownerReply;
+		window.ownerReply=(method,body)=>{
+			const response=reply(method,body);
+			if (method==='setup_poll') response.result.wan_change=false;
+			return response;
+		};
+	});
+	await requestOwnerPlan(panel);
+	await panel.getByText(/Служба не подтвердила план/).waitFor();
+	assert.ok(await button(panel,'Подтвердить запуск после перезагрузки').isHidden());
+	assert.equal(await panel.getByLabel('HTTPS-адрес проверки').inputValue(),'');
+	assert.ok(!await panel.getByLabel(/Исключительное управление/).isChecked());
+	assert.deepEqual(await p.evaluate(()=>calls.filter(c=>c.method.startsWith('setup_')).map(c=>c.method)),
+		['setup_review','setup_poll']);
+});
+
+for (const stage of ['setup_confirm','setup_finish']) {
+	test('owner setup hidden during delayed rights cannot send '+stage,async t=>{
+		const {p,panel,confirm}=await prepareOwner(t);
+		await p.clock.install();
+		await p.evaluate(stage=>{
+			const invoke=rpcCall;
+			window.rpcCall=(options,args)=>{
+				if (options.object==='session' && args[2]==='setup_finish' &&
+					(stage==='setup_confirm' || calls.some(c=>c.method==='setup_confirm'))) {
+					return new Promise(resolve=>{window.allowSetup=()=>resolve({access:true});});
+				}
+				return invoke(options,args);
+			};
+		},stage);
+		await confirm.click();
+		await p.clock.runFor(650);
+		await p.waitForFunction(()=>window.allowSetup);
+		await p.evaluate(()=>{
+			Object.defineProperty(document,'hidden',{value:true,configurable:true});
+			document.dispatchEvent(new Event('visibilitychange'));
+			delete document.hidden;
+			document.dispatchEvent(new Event('visibilitychange'));
+			window.allowSetup();
+		});
+		await p.clock.runFor(1300);
+		assert.ok(await confirm.isHidden());
+		assert.doesNotMatch(await panel.innerText(),/План сохранён|209\.0\.0\.4/);
+		assert.deepEqual(await p.evaluate(()=>calls.filter(c=>['setup_confirm','setup_finish'].includes(c.method)).map(c=>c.method)),
+			stage==='setup_confirm'?[]:['setup_confirm']);
+	});
+}
