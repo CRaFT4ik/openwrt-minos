@@ -9,7 +9,7 @@
 **Tech Stack:** Rust, OpenWrt, LuCI, Xray.
 
 ### Task 1. Verify proxy paths
-- [ ] Capture actual startup output with a separate direct alias and HTTP port. Check real local SOCKS, HTTP CONNECT and host binding under ARM.
-- [ ] Test malformed and conflicting listener protocols, bind, ports, routing priority, tag collisions and unknown exits.
-- [ ] Add read-only comparison and expose in LuCI. Confirm real guest and changed profile.
-- [ ] Independent QA and architecture review before integration.
+- [x] Capture actual startup output with a separate direct alias and HTTP port. Check real local SOCKS, HTTP CONNECT and host binding under ARM.
+- [x] Test malformed and conflicting listener protocols, bind, ports, routing priority, tag collisions and unknown exits.
+- [x] Add read-only comparison and expose in LuCI. Confirm real guest and changed profile.
+- [x] Independent QA and architecture review before integration.
