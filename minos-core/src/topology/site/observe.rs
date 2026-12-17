@@ -17,6 +17,17 @@ use std::{
     time::{Duration, Instant},
 };
 
+// One new cursor and one new ubus connection per authorization. Do not
+// combine replies into a merged JSON object or keep old samples alive.
+const NETIFD: &str = r#"
+import { connect } from 'ubus';
+let bus=connect();
+if (!bus) exit(2);
+let interfaces=bus.call('network.interface','dump');
+let devices=bus.call('network.device','status');
+if (type(interfaces)!='object'||type(devices)!='object') exit(2);
+printf('%J\n%J\n',interfaces,devices);
+"#;
 const CONFIG: &str = r#"
 import { cursor } from 'uci';
 let c=cursor(), n=0, enabled=0;
@@ -35,6 +46,21 @@ if (n!=1) exit(2);
 printf('%d',enabled);
 "#;
 const AGE: Duration = Duration::from_secs(9);
+const NET_LIMIT: usize = 512 << 10;
+fn batch(bytes: &[u8]) -> Option<(Net, &[u8])> {
+    let mut lines = bytes.split(|&b| b == b'\n');
+    let interfaces = lines.next()?;
+    let devices = lines.next()?;
+    let mode = lines.next()?;
+    if interfaces.len() > NET_LIMIT
+        || devices.len() > NET_LIMIT
+        || !matches!(mode, b"0" | b"1")
+        || lines.next().is_some()
+    {
+        return None;
+    }
+    Some((Net::read(interfaces, devices)?, mode))
+}
 
 struct Read {
     until: Instant,
@@ -54,7 +80,7 @@ impl Read {
         exchange_limited(cmd, b"", budget, max).ok()
     }
     fn network(&self) -> Option<Net> {
-        let read = |obj, op| self.command("/bin/ubus", &["-t", "1", "call", obj, op], 512 << 10);
+        let read = |obj, op| self.command("/bin/ubus", &["-t", "1", "call", obj, op], NET_LIMIT);
         Net::read(
             &read("network.interface", "dump")?,
             &read("network.device", "status")?,
@@ -65,8 +91,11 @@ impl Read {
             return Offload::Enabled;
         }
         let config = self.command("/usr/bin/ucode", &["-e", CONFIG], 1);
+        self.verify_tables(config.as_deref())
+    }
+    fn verify_tables(&self, config: Option<&[u8]>) -> Offload {
         let tables = self.command("/usr/sbin/nft", &["-nja", "list", "ruleset"], 1 << 20);
-        offload(config.as_deref(), tables.as_deref())
+        offload(config, tables.as_deref())
     }
     fn docker(&self, inv: &Inventory) -> Docker {
         use crate::topology::{docker, Error};
@@ -231,8 +260,15 @@ pub(super) fn openwrt() -> crate::topology::Result<Net> {
         until: Instant::now() + Duration::from_secs(3),
         cancelled: Arc::default(),
     };
-    let net = read.network().ok_or(Error::Changed)?;
-    if read.offload(&net) != Offload::Clear || Instant::now() >= read.until {
+    let script = format!("{NETIFD}{CONFIG}");
+    let payload = read
+        .command("/usr/bin/ucode", &["-e", &script], NET_LIMIT * 2 + 3)
+        .ok_or(Error::Changed)?;
+    let (net, mode) = batch(&payload).ok_or(Error::Changed)?;
+    if net.hardware()
+        || read.verify_tables(Some(mode)) != Offload::Clear
+        || Instant::now() >= read.until
+    {
         return Err(Error::Conflict);
     }
     Ok(net)
@@ -252,6 +288,38 @@ mod tests {
         assert!(!sample.fresh(18, AGE));
         assert!(!sample.fresh(17, AGE + Duration::from_secs(1)));
         assert!(!sample.fresh(17, Duration::ZERO));
+    }
+    #[test]
+    fn batch_preserves_full_netifd_evidence_and_offload() {
+        let interface = r#"{"interface":[{"interface":"wan","up":true,"pending":false,"available":true,"dynamic":false,"proto":"static","device":"eth1","ipv4-address":[{"address":"198.51.100.1","mask":24}]}]}"#;
+        let device = r#"{"eth1":{"type":"Network device","devtype":"ethernet","up":true,"carrier":true,"hw-tc-offload":false}}"#;
+        let payload = format!("{interface}\n{device}\n0");
+        let (net, mode) = batch(payload.as_bytes()).unwrap();
+        assert!(net == Net::read(interface.as_bytes(), device.as_bytes()).unwrap());
+        assert_eq!(mode, b"0");
+        let changed = payload.replace("198.51.100.1", "198.51.100.2");
+        assert!(batch(changed.as_bytes()).unwrap().0 != net);
+        let hw = payload.replace("offload\":false", "offload\":true");
+        assert!(batch(hw.as_bytes()).unwrap().0.hardware());
+        assert_eq!(
+            batch(format!("{interface}\n{device}\n1").as_bytes())
+                .unwrap()
+                .1,
+            b"1"
+        );
+        for bad in [
+            format!("{interface}\n{device}"),
+            format!("{payload}\n"),
+            format!("{payload}1"),
+            format!("{device}\n{interface}\n0"),
+            format!("{interface}\nnull\n0"),
+            format!("{interface}\n{device}\nfalse"),
+            format!("{interface}\n{device}{}\n0", " ".repeat(512 << 10)),
+            format!("{interface}{}\n{device}\n0", " ".repeat(512 << 10)),
+            payload.replace("\"up\":true", "\"up\":false,\"up\":true"),
+        ] {
+            assert!(batch(bad.as_bytes()).is_none());
+        }
     }
     #[test]
     fn acceleration_requires_both_observations() {
