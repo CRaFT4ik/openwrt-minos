@@ -110,20 +110,32 @@ echo 'TEST=> running'
 """
 
 
+BOOT_EVIDENCE = r"""
+boot=$(cat /proc/sys/kernel/random/boot_id)
+uuid='^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$'
+test "${#boot}" = 36
+echo "$boot" | grep -Eq "$uuid"
+logread >/tmp/boot-log
+"""
+
+
 def main(kernel, image, feed, key, mode=None):
     if mode not in (None, "--reboot"):
         raise SystemExit("unknown mode")
-    first = VERIFY + """
-logread | grep -q 'minos: runtime first activation'
-cat /proc/sys/kernel/random/boot_id >/root/first-boot
+    first = VERIFY + BOOT_EVIDENCE + """
+grep -q 'minos: runtime first activation' /tmp/boot-log
+if grep -q 'minos: runtime recovery' /tmp/boot-log; then exit 1; fi
+echo "$boot" >/root/first-boot
 sync
 echo 'TEST=> activated'
 """
-    again = VERIFY + """
-test -s /root/first-boot
-test "$(cat /root/first-boot)" != "$(cat /proc/sys/kernel/random/boot_id)"
-logread | grep -q 'minos: runtime recovery'
-if logread | grep -q 'minos: runtime first activation'; then exit 1; fi
+    again = VERIFY + BOOT_EVIDENCE + """
+previous=$(cat /root/first-boot)
+test "${#previous}" = 36
+echo "$previous" | grep -Eq "$uuid"
+test "$previous" != "$boot"
+grep -q 'minos: runtime recovery' /tmp/boot-log
+if grep -q 'minos: runtime first activation' /tmp/boot-log; then exit 1; fi
 echo 'TEST=> recovered'
 """
     guest(kernel, image, PREPARE, b"TEST=> prepared", inputs(feed, key),
