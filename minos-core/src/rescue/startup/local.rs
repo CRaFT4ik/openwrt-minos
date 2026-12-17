@@ -78,7 +78,7 @@ fn project(bytes: &[u8]) -> Result<(Vec<u8>, Vec<u8>)> {
                     "resolvfile" => {
                         require(verb == "option" && value == "/tmp/resolv.conf.d/resolv.conf.auto")?
                     }
-                    "add_local_domain" => return Err(invalid()),
+                    "add_local_domain" | "confdir" | "extraconftext" => return Err(invalid()),
                     _ => {}
                 }
             }
@@ -401,15 +401,16 @@ import { cursor } from 'uci';
 let c=cursor(), rows=[];
 if (!c.load('dhcp')) exit(2);
 c.foreach('dhcp','dnsmasq',function(s) {
- push(rows,[s.localuse,s.domain,s.noresolv]);
+ push(rows,[s.localuse,s.domain,s.noresolv,s['.name']]);
 });
 printf('%J',rows);
 "#,
         ]);
         let data = crate::transaction::exchange_limited(cmd, b"", Duration::from_secs(3), 4096)
             .map_err(|_| invalid())?;
-        let rows: Vec<(Option<String>, Option<String>, String)> = serde_json::from_slice(&data)?;
-        let [(flag, domain, noresolv)] = rows.as_slice() else {
+        let rows: Vec<(Option<String>, Option<String>, String, String)> =
+            serde_json::from_slice(&data)?;
+        let [(flag, domain, noresolv, instance)] = rows.as_slice() else {
             return Err(invalid());
         };
         let expected = if !self.edit.changed() {
@@ -429,6 +430,7 @@ printf('%J',rows);
                 && self.payload
                     == format!("{search}nameserver 127.0.0.1\nnameserver ::1\n").as_bytes(),
         )?;
+        crate::dns::observe::boot_includes(Path::new("/"), 0, instance).map_err(|_| invalid())?;
         require(capture()?.record == self.record)
     }
 }
@@ -443,32 +445,31 @@ fn file(payload: &[u8], install: bool) -> Result<()> {
     )?;
     stable(Path::new("/tmp/resolv.conf.d"), 0, payload, install)
 }
-fn router(pin: Hash, install: bool, mode: DnsRead) -> Result<()> {
-    let s = read(mode)?;
-    s.matches(pin)?;
-    if install {
-        s.cursor()?;
-    }
-    file(&s.payload, install)?;
-    if install {
-        require(capture()?.record == s.record)?;
-    }
-    Ok(())
-}
 pub(super) fn install(pin: Hash) -> Result<()> {
-    router(pin, true, DnsRead::Admission)
+    let s = capture()?;
+    s.matches(pin)?;
+    s.cursor()?;
+    file(&s.payload, true)?;
+    require(capture()?.record == s.record)
 }
 pub(super) fn verify(pin: Hash, mode: DnsRead) -> Result<()> {
-    router(pin, false, mode)
+    let s = read(mode)?;
+    s.matches(pin)?;
+    if mode == DnsRead::Admission {
+        s.cursor()?;
+    }
+    file(&s.payload, false)
 }
 pub(crate) fn verify_router_dns(mode: DnsRead) -> Result<()> {
-    router(
+    // Transaction probes already check the live generated file and
+    // both include views. No additional cursor on a running lease.
+    let s = read(mode)?;
+    s.matches(
         authority::Grant::read()?
             .router_dns_v2
             .ok_or_else(invalid)?,
-        false,
-        mode,
-    )
+    )?;
+    file(&s.payload, false)
 }
 #[cfg(test)]
 mod tests {
@@ -650,6 +651,14 @@ mod tests {
         let (_, out) = project(SOURCE.replace(" option domain 'lan'\n", "").as_bytes()).unwrap();
         assert!(out.starts_with(b"nameserver"));
     }
+    #[test]
+    fn early_boot_denies_custom_include_sources() {
+        for key in ["confdir", "extraconftext"] {
+            let text = format!("config dnsmasq\n option noresolv 1\n option {key} '/tmp/other'\n");
+            assert!(project(text.as_bytes()).is_err());
+        }
+    }
+
     #[test]
     fn refuse_ambiguous_dns_or_injected_search() {
         for extra in [

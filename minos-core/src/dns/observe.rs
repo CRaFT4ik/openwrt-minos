@@ -320,17 +320,7 @@ impl Sources<'_> {
                 syntax::Include::Dir(p) if p == format!("/tmp/dnsmasq.{instance}.d") => {
                     self.entries(&p)?
                 }
-                syntax::Include::File(p)
-                    if matches!(
-                        p.as_str(),
-                        "/etc/dnsmasq.conf"
-                            | "/usr/share/dnsmasq/dhcpbogushostname.conf"
-                            | "/usr/share/dnsmasq/rfc6761.conf"
-                            | "/usr/share/dnsmasq/trust-anchors.conf"
-                    ) =>
-                {
-                    vec![p]
-                }
+                syntax::Include::File(p) if STOCK_INCLUDES.contains(&p.as_str()) => vec![p],
                 _ => return Err(UnsafePath),
             };
             for path in paths {
@@ -349,6 +339,80 @@ impl Sources<'_> {
             servers,
         })
     }
+}
+
+const STOCK_INCLUDES: [&str; 4] = [
+    "/etc/dnsmasq.conf",
+    "/usr/share/dnsmasq/dhcpbogushostname.conf",
+    "/usr/share/dnsmasq/rfc6761.conf",
+    "/usr/share/dnsmasq/trust-anchors.conf",
+];
+
+/// Before WAN there may be no daemon or jail. Check the stock init
+/// script's possible sources on the host. This never grants live proof.
+pub(crate) fn boot_includes(root: &Path, uid: u32, instance: &str) -> Check<()> {
+    if !valid_instance(instance) {
+        return Err(UnsafePath);
+    }
+    let present = |name: &str| match fs::symlink_metadata(root.join(&name[1..])) {
+        Ok(_) => Ok(true),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(_) => Err(ObserveError::Io),
+    };
+    let read = || -> Check<Generation> {
+        let mut generation = Generation::default();
+        let host = File::open(root)?;
+        let mut sources = Sources {
+            jail: host.try_clone()?,
+            host,
+            generation: &mut generation,
+            remaining: syntax::MAX_BYTES,
+        };
+        // OpenWrt prefers the instance override to /etc/dnsmasq.conf.
+        if present(&format!("/etc/dnsmasq.{instance}.conf"))? {
+            return Err(UnsafePath);
+        }
+        let trusted = |m: &Metadata| m.uid() == uid && m.mode() & 0o7022 == 0;
+        for dir in ["/etc", "/usr", "/usr/share", "/usr/share/dnsmasq"] {
+            if present(dir)? {
+                let m = sources.open(dir)?.metadata()?;
+                if !m.is_dir() || !trusted(&m) {
+                    return Err(UnsafePath);
+                }
+            }
+        }
+        let dir = format!("/tmp/dnsmasq.{instance}.d");
+        let mut paths = Vec::new();
+        if present(&dir)? {
+            if !trusted(&sources.open(&dir)?.metadata()?) {
+                return Err(UnsafePath);
+            }
+            paths = sources.entries(&dir)?;
+        }
+        for path in STOCK_INCLUDES {
+            if present(path)? {
+                paths.push(path.to_owned());
+            }
+        }
+        for path in paths {
+            let file = sources.open(&path)?;
+            if !trusted(&file.metadata()?) {
+                return Err(UnsafePath);
+            }
+            let text = sources.read_text(&path, file, 1)?;
+            if syntax::parse_included(&text)?
+                .iter()
+                .any(|d| d.target.is_some())
+            {
+                return Err(UnsafePath);
+            }
+        }
+        Ok(generation)
+    };
+    if read()? != read()? {
+        return Err(Stale);
+    }
+    Ok(())
 }
 
 struct Configuration {
@@ -748,4 +812,43 @@ fn only_detached_identical_generated_dnsmasq_text_is_acceptable() {
             .is_err());
     }
     fs::remove_dir_all(&root).unwrap();
+}
+
+#[test]
+fn boot_denies_extra_dns_sources_before_wan() {
+    use std::os::unix::fs::{symlink, PermissionsExt};
+    let root = std::env::temp_dir().join(format!("minos-includes-{}", std::process::id()));
+    fs::create_dir(&root).unwrap();
+    let uid = fs::metadata(&root).unwrap().uid();
+    for dir in ["etc", "usr/share/dnsmasq", "tmp/dnsmasq.cfg01.d"] {
+        fs::create_dir_all(root.join(dir)).unwrap();
+    }
+    let check = || boot_includes(&root, uid, "cfg01");
+    let plain = root.join("etc/dnsmasq.conf");
+    fs::write(&plain, "# stock\n").unwrap();
+    let zone = root.join("usr/share/dnsmasq/rfc6761.conf");
+    fs::write(&zone, "server=/invalid/\n").unwrap();
+    check().unwrap();
+    for path in [&plain, &zone, &root.join("tmp/dnsmasq.cfg01.d/extra")] {
+        for bad in [
+            "server=198.51.100.1",
+            "server=/corp/198.51.100.2",
+            "conf-file=/etc/custom",
+        ] {
+            fs::write(path, bad).unwrap();
+            assert!(check().is_err());
+        }
+        fs::write(path, "# local\n").unwrap();
+    }
+    check().unwrap();
+    let override_path = root.join("etc/dnsmasq.cfg01.conf");
+    fs::write(&override_path, "# unmanaged\n").unwrap();
+    assert!(check().is_err());
+    fs::remove_file(override_path).unwrap();
+    fs::set_permissions(&plain, fs::Permissions::from_mode(0o666)).unwrap();
+    assert!(check().is_err());
+    fs::remove_file(&plain).unwrap();
+    symlink("missing", &plain).unwrap();
+    assert!(check().is_err());
+    fs::remove_dir_all(root).unwrap();
 }
