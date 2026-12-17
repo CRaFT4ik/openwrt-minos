@@ -125,7 +125,7 @@ def exercise(proc, checkpoint=b"TEST=> adoption OK", *, interrupt=False):
         raise RuntimeError("unclean guest exit")
 
 
-def guest(kernel, image, script, checkpoint, files, *, recovery=None):
+def guest(kernel, image, script, checkpoint, files, *, recovery=None, fixture=FIXTURE):
     if os.geteuid() == 0:
         raise SystemExit("Run QEMU unprivileged")
     with tempfile.TemporaryDirectory() as work:
@@ -157,7 +157,8 @@ def guest(kernel, image, script, checkpoint, files, *, recovery=None):
             stage = Path(work) / "verify"
             stage.write_text(body)
             with tarfile.open(disk, "w", format=tarfile.USTAR_FORMAT) as pack:
-                for path, dest in [(FIXTURE, "shape.uci"), *files, (stage, "verify")]:
+                inputs = [(fixture, "shape.uci")] if fixture is not None else []
+                for path, dest in [*inputs, *files, (stage, "verify")]:
                     if not Path(path).is_file() or Path(path).is_symlink():
                         raise ValueError("expected regular file", path)
                     pack.add(path, arcname=dest)

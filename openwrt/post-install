@@ -1,0 +1,17 @@
+#!/bin/sh
+set -eu
+# Never start services in an image builder or recreate existing authority.
+[ -z "${IPKG_INSTROOT:-}" ] || exit 0
+[ ! -L /etc/minos ] || exit 1
+[ -d /etc/minos ] && exit 0
+[ ! -e /etc/minos ] || exit 1
+rescue=$(uci -q get minos_rescue.main.enabled)
+enabled=$(uci -q get minos.main.enabled)
+pending=$(uci -q changes minos)
+[ "$rescue" = 0 ] && [ -z "$pending" ] || exit 1
+[ "$enabled" = 0 ] || exit 1
+/usr/sbin/minosd --initialize
+uci set minos.main.enabled=1
+uci commit minos
+/etc/init.d/minos enable
+/etc/init.d/minos start
