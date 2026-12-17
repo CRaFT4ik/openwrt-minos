@@ -63,6 +63,9 @@ probe() {
  sha256sum -c /root/dns.before
  for i in $(seq 1 24); do
   if /tmp/minos-doh-control; then return 0; fi
+  if test "$i" = 4; then
+   logread | grep -E 'dnsmasq.*(nameserver|rebind|private|upstream)' |tail -12 |sed 's/^/SAMPLE /'
+  fi
   sleep 2
  done
  netstat -lnup | grep -E 'dnsmasq|https-dns-proxy' | sed 's/^/SAMPLE /'

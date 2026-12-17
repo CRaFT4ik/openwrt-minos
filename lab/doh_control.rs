@@ -38,7 +38,9 @@ fn probe(port: u16, tcp: bool, local: bool, expected: &[u8]) -> io::Result<()> {
     let name = if local {
         "private.minos.test".to_owned()
     } else {
-        format!("q{nonce:016x}.minos.test")
+        // OpenWrt's stock boguspriv includes rfc6761.conf's server=/test/.
+        // Reserve that suffix for the local control, never the WAN probes.
+        format!("q{nonce:016x}.minos.example")
     };
     let q = question(nonce as u16, &name);
     let mut buf = [0; 513];
@@ -64,6 +66,11 @@ fn probe(port: u16, tcp: bool, local: bool, expected: &[u8]) -> io::Result<()> {
         socket.recv(&mut buf)?
     };
     if !answer(&q, &buf[..n], expected) {
+        println!(
+            "SAMPLE mismatch port={port} tcp={tcp} local={local} bytes={n} flags={:02x?} question_equal={}",
+            &buf[2..4],
+            buf.get(12..q.len()) == Some(&q[12..])
+        );
         return Err(io::Error::other("incorrect DNS answer"));
     }
     println!(
