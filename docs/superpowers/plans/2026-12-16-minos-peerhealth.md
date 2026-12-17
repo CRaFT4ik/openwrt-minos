@@ -9,7 +9,7 @@
 **Tech Stack:** Rust, Xray, Linux, HTTPS.
 
 ### Task 1. Refresh the full set of selected paths
-- [ ] Verify unknown, failed and expired health, skewed or missing paths, empty plans, a spare unreachable node and one unhealthy selected node among several.
-- [ ] Add bounded production renewal for both supervisors and preserve application-layer trust, controller quarantine, expiry, retry and dual-origin semantics.
-- [ ] Exercise real providers in a private network and targeted qualification/recovery tests.
-- [ ] Independent QA and architecture review.
+- [x] Verify unknown, failed and expired health, skewed or missing paths, empty plans, a spare unreachable node and one unhealthy selected node among several.
+- [x] Add bounded production renewal for both supervisors and preserve application-layer trust, controller quarantine, expiry, retry and dual-origin semantics.
+- [x] Exercise real providers in a private network and targeted qualification/recovery tests.
+- [x] Independent QA and architecture review.
