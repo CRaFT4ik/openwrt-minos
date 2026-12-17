@@ -49,20 +49,37 @@ pub(super) fn system_resolver() -> Result<crate::dns::openwrt::Capture> {
 // Retry only a read-only admission attempt while netifd and its resolver
 // settle. Never retry ownership drift, a failed launch or any journal action.
 fn settle<T, S: Eq>(
+    inspect: impl FnMut() -> Admission<(T, S)>,
+    wait: impl FnMut() -> bool,
+) -> Admission<(T, S)> {
+    settle_at(inspect, wait, Instant::now)
+}
+
+fn settle_at<T, S: Eq>(
     mut inspect: impl FnMut() -> Admission<(T, S)>,
     mut wait: impl FnMut() -> bool,
+    now: impl Fn() -> Instant,
 ) -> Admission<(T, S)> {
     // dnsmasq can answer briefly during boot before netifd regenerates
     // its configuration. Require the same daemon, listeners and files
     // on both sides of the interval before consuming the install permit.
-    let mut previous = None;
+    // The first sample still has to arrive within the original admission
+    // window. Its confirmation must be fresh, even on a fast initial boot.
+    // A changed result cannot start another window after admission expires.
+    let cutoff = now() + Duration::from_secs(12);
+    let mut previous: Option<(S, Instant)> = None;
     loop {
-        let blocker = match inspect() {
+        let result = inspect();
+        let at = now();
+        let blocker = match result {
             Ok((platform, evidence)) => {
-                if previous.as_ref() == Some(&evidence) {
+                if previous
+                    .as_ref()
+                    .is_some_and(|(sample, end)| sample == &evidence && at < *end)
+                {
                     return Ok((platform, evidence));
                 }
-                previous = Some(evidence);
+                previous = Some((evidence, at + Duration::from_secs(5)));
                 Resolver
             }
             Err(reason @ (Topology | Resolver)) => {
@@ -71,7 +88,13 @@ fn settle<T, S: Eq>(
             }
             Err(reason) => return Err(reason),
         };
-        if !wait() {
+        if at >= cutoff || !wait() {
+            return Err(blocker);
+        }
+        let limit = previous
+            .as_ref()
+            .map_or(cutoff, |(_, end)| cutoff.max(*end));
+        if now() >= limit {
             return Err(blocker);
         }
     }
@@ -215,7 +238,6 @@ pub(crate) fn activate(store: &Store) -> Admission<impl Runtime> {
         return Err(Configuration);
     }
     let writer = Writer::acquire().map_err(|_| Ownership)?;
-    let until = Instant::now() + Duration::from_secs(12);
     let (platform, resolver) = settle(
         || {
             let commission = Commission::product(&grant).map_err(|e| {
@@ -264,17 +286,11 @@ pub(crate) fn activate(store: &Store) -> Admission<impl Runtime> {
             platform.lease.check().map_err(|_| Ownership)?;
             let evidence = system_resolver().map_err(|_| Resolver)?;
             dns().map_err(|_| Resolver)?;
-            if Instant::now() >= until {
-                return Err(Resolver);
-            }
             Ok((platform, evidence))
         },
         || {
-            if until.saturating_duration_since(Instant::now()) <= Duration::from_secs(1) {
-                return false;
-            }
             std::thread::sleep(Duration::from_secs(1));
-            Instant::now() < until
+            true
         },
     )?;
     (|| -> Result<()> {
@@ -635,6 +651,34 @@ mod tests {
             Err(Resolver)
         );
         assert_eq!(settle(|| Ok((1, "a")), || false), Err(Resolver));
+    }
+
+    #[test]
+    fn late_first_sample_gets_one_bounded_confirmation_without_extending_retries() {
+        let run = |readings: &[(u64, u8)]| {
+            let start = Instant::now();
+            let now = std::cell::Cell::new(start);
+            let mut readings = readings.iter();
+            settle_at(
+                || {
+                    let &(ms, value) = readings.next().expect("unbounded retry");
+                    now.set(start + Duration::from_millis(ms));
+                    if value == 0 {
+                        Err(Resolver)
+                    } else {
+                        Ok((ms, value))
+                    }
+                },
+                || true,
+                || now.get(),
+            )
+        };
+        assert_eq!(run(&[(10_900, 1), (14_500, 1)]), Ok((14_500, 1)));
+        assert_eq!(run(&[(12_000, 1)]), Err(Resolver));
+        assert_eq!(run(&[(11_900, 1), (16_900, 1)]), Err(Resolver));
+        assert_eq!(run(&[(11_900, 1), (13_500, 2)]), Err(Resolver));
+        assert_eq!(run(&[(11_900, 1), (13_500, 0)]), Err(Resolver));
+        assert_eq!(run(&[(1_000, 1), (7_000, 1), (9_000, 1)]), Ok((9_000, 1)));
     }
 
     #[test]
