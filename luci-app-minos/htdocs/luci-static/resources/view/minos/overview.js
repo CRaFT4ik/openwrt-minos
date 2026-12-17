@@ -291,6 +291,14 @@ function migrationPanel() {
 		['unsupported','Не удалось однозначно определить исключения мостов в правилах IPv4 PassWall2. Отложите перенос.'],
 		['unavailable','Правила IPv4 PassWall2 недоступны. Повторим проверку автоматически.']
 	]);
+	const paths=new Map([
+		['matched','Параметры локальных прокси совпадают с файлами Xray. Для проверки выхода нужен запрос через каждый прокси.'],
+		['missing','Нет файла локального прокси. Проверьте запуск PassWall2.'],
+		['different','Параметры локальных прокси расходятся с файлами Xray. Сверьте адреса, порты и выбранные выходы перед переносом.'],
+		['unsupported','Не удалось сопоставить настройки прокси с файлами Xray. Отложите перенос.'],
+		['unavailable','Файлы локальных прокси недоступны. Повторим проверку автоматически.'],
+		['disabled','Нет активных профилей прокси.']
+	]);
 	const sockets=new Map([
 		['observed','TCP-порты принадлежат ожидаемым процессам Xray.'],
 		['wildcard6','Xray принимает TCP на всех адресах IPv6. Доступность через IPv4 требует отдельной проверки.'],
@@ -325,6 +333,9 @@ function migrationPanel() {
 			r.expected_full>r.enabled || r.full+r.dns>r.enabled || (!compared && (r.full || r.dns)) ||
 			(r.bypass==='matched' && (r.full!==r.expected_full || r.full+r.dns!==r.enabled)) ||
 			(r.state==='observed' ? !sockets.has(r.sockets) : r.sockets!=='unchecked') ||
+			(r.state==='observed' ? !paths.has(r.proxy_paths) : r.proxy_paths!=='unchecked') ||
+			((r.proxy_paths==='disabled')!==(r.sockets==='disabled')) ||
+			(r.proxy_paths==='matched' && r.routing!=='matched') ||
 			!Number.isInteger(r.sections) || r.sections<0 || r.sections>4096 ||
 			['mapped','unknown',...fields.map(([key])=>key)].some(k=>!Number.isInteger(r[k]) || r[k]<0 || r[k]>r.sections) ||
 			fields.reduce((n,[k])=>n+r[k],0)>r.sections || r.mapped+r.unknown>r.sections ||
@@ -338,7 +349,7 @@ function migrationPanel() {
 			return clear(r.reason==='limit' ? 'Превышен допустимый размер конфигурации.' :
 				r.reason==='duplicate' ? 'Проверьте повторяющиеся записи PassWall2.' : states.get(r.state));
 		message.textContent=r.state==='observed' ? routing.get(r.routing) : states.get(r.state);
-		list.replaceChildren(...(r.state==='observed' ? [E('li',{},sockets.get(r.sockets)),E('li',{},bypass.get(r.bypass))] : []),
+		list.replaceChildren(...(r.state==='observed' ? [E('li',{},paths.get(r.proxy_paths)),E('li',{},sockets.get(r.sockets)),E('li',{},bypass.get(r.bypass))] : []),
 			...(compared ? [
 				E('li',{},'Возврат из цепочки IPv4 PassWall2 по мостам. Все порты TCP и UDP · '+r.full+' (в настройках · '+r.expected_full+')'),
 				E('li',{},'Только порт 53 · '+r.dns+' (в настройках · '+(r.enabled-r.expected_full)+')')

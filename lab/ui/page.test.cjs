@@ -258,19 +258,30 @@ test('migration inventory reads only on demand and drops stale or malformed coun
 	const section=p.locator('#minos-migration');
 	assert.equal(await p.evaluate(()=>calls.some(c=>c.method==='migration')),false);
 	await p.evaluate(()=>window.inventory={revision:snapshot.revision,state:'observed',reason:'none',routing:'missing',sockets:'missing',
-		bypass:'none',enabled:0,expected_full:0,full:0,dns:0,
+		proxy_paths:'missing',bypass:'none',enabled:0,expected_full:0,full:0,dns:0,
 		sections:7,nodes:1,profiles:1,rules:1,acls:0,listeners:0,subscriptions:0,mapped:7,unknown:0});
 	await section.locator('summary').click({timeout:1500});
 	await section.getByText(/Узлы · 1/).waitFor({timeout:1500});
 	assert.match(await section.innerText(),/Файл маршрутизации Xray не найден/);
+	for(const [state,label] of [['matched',/Параметры локальных прокси совпадают/],['missing',/Нет файла локального прокси/],
+		['different',/Параметры локальных прокси расходятся/],['unsupported',/Не удалось сопоставить настройки прокси/],
+		['unavailable',/Файлы локальных прокси недоступны/],['disabled',/Нет активных профилей прокси/]]) {
+		await p.evaluate(state=>Object.assign(inventory,{proxy_paths:state,routing:'matched',
+			sockets:state==='disabled'?'disabled':'missing'}),state);
+		await poll(p);
+		assert.match(await section.innerText(),label);
+		if(state!=='matched') assert.doesNotMatch(await section.innerText(),/Параметры локальных прокси совпадают/);
+	}
+	await p.evaluate(()=>Object.assign(inventory,{proxy_paths:'missing',sockets:'missing'}));
 	for (const [sockets,label] of [['observed',/TCP-порты принадлежат ожидаемым процессам Xray/],
 		['wildcard6',/IPv6.*IPv4/],['missing',/Нет ожидаемого TCP-порта/],
 		['different',/Проверьте адреса и владельцев/],['unavailable',/Не удалось проверить владельцев/],
 		['disabled',/Нет включённых локальных прокси/]]) {
-		await p.evaluate(s=>inventory.sockets=s,sockets);
+		await p.evaluate(s=>Object.assign(inventory,{sockets:s,proxy_paths:s==='disabled'?'disabled':'missing'}),sockets);
 		await poll(p);
 		assert.match(await section.innerText(),label);
 	}
+	await p.evaluate(()=>Object.assign(inventory,{proxy_paths:'missing',sockets:'missing'}));
 	for (const [routing,label] of [['matched',/Правила в файле Xray совпадают/],
 		['different',/Правила в файле Xray расходятся/],['unsupported',/Не удалось сопоставить/],
 		['unavailable',/Файл Xray недоступен/]]) {
@@ -282,7 +293,8 @@ test('migration inventory reads only on demand and drops stale or malformed coun
 	}
 	assert.ok(await section.evaluate(s=>s.scrollWidth<=s.clientWidth+1));
 	for (const patch of [{nodes:8},{mapped:-1},{revision:'stale'},{reason:'private.invalid'},{unknown:1},
-		{sockets:'private.invalid'},{sockets:'unchecked'},{routing:'private.invalid'},{routing:'unchecked'},{mapped:6},
+		{proxy_paths:'matched',routing:'different'},{sockets:'disabled'},{proxy_paths:'disabled'},
+		{proxy_paths:'private.invalid'},{proxy_paths:'unchecked'},{sockets:'private.invalid'},{sockets:'unchecked'},{routing:'private.invalid'},{routing:'unchecked'},{mapped:6},
 		{state:'unsupported',reason:'unknown',routing:'matched',mapped:6,unknown:1},
 		{state:'unsupported',reason:'unknown',routing:'unchecked',mapped:6,unknown:2},{state:'unsupported',mapped:6}]) {
 		await p.evaluate(patch=>{window.good=inventory;window.inventory={...inventory,...patch};},patch);
@@ -291,11 +303,11 @@ test('migration inventory reads only on demand and drops stale or malformed coun
 		assert.doesNotMatch(await section.innerText(),/Узлы ·|private.invalid/);
 		await p.evaluate(()=>window.inventory=good);
 	}
-	await p.evaluate(()=>Object.assign(inventory,{state:'unsupported',reason:'unknown',routing:'unchecked',sockets:'unchecked',bypass:'unchecked',mapped:6,unknown:1}));
+	await p.evaluate(()=>Object.assign(inventory,{state:'unsupported',reason:'unknown',routing:'unchecked',sockets:'unchecked',proxy_paths:'unchecked',bypass:'unchecked',mapped:6,unknown:1}));
 	await poll(p);
 	assert.match(await section.innerText(),/Требуют проверки · 1/);
 	await p.evaluate(()=>window.inventory={revision:snapshot.revision,state:'pending',reason:'none',routing:'unchecked',sockets:'unchecked',
-		bypass:'unchecked',enabled:0,expected_full:0,full:0,dns:0,
+		proxy_paths:'unchecked',bypass:'unchecked',enabled:0,expected_full:0,full:0,dns:0,
 		sections:0,nodes:0,profiles:0,rules:0,acls:0,listeners:0,subscriptions:0,mapped:0,unknown:0});
 	await poll(p);
 	assert.match(await section.innerText(),/несохранённые изменения/);
@@ -307,7 +319,7 @@ test('migration inventory distinguishes full bridge returns from port 53 and dis
 	const section=p.locator('#minos-migration');
 	await p.evaluate(()=>window.inventory={revision:snapshot.revision,state:'observed',reason:'none',routing:'matched',sockets:'observed',
 		sections:9,nodes:1,profiles:1,rules:1,acls:3,listeners:0,subscriptions:0,mapped:9,unknown:0,
-		bypass:'different',enabled:2,expected_full:1,full:2,dns:0});
+		proxy_paths:'matched',bypass:'different',enabled:2,expected_full:1,full:2,dns:0});
 	await section.locator('summary').click({timeout:1500});
 	await section.getByText(/Исключения мостов расходятся/).waitFor({timeout:1500});
 	assert.match(await section.innerText(),/Все порты TCP и UDP · 2.*настройках · 1/);
