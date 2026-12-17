@@ -15,7 +15,7 @@ use crate::{
 use serde::Deserialize;
 use std::{
     collections::HashMap,
-    net::IpAddr,
+    net::{IpAddr, SocketAddr},
     sync::{
         atomic::{AtomicBool, Ordering},
         Arc,
@@ -30,6 +30,8 @@ struct Start {
     operation: String,
     url: String,
     ip: Option<IpAddr>,
+    #[serde(default, deserialize_with = "crate::rescue::authority::listeners")]
+    local_doh: Option<Vec<SocketAddr>>,
     exclusive: bool,
 }
 #[derive(Deserialize)]
@@ -331,7 +333,8 @@ impl<S: Source + Send + Sync + 'static> Reviews<S> {
                     let expected = read()?;
                     check()?;
                     let mut slot = Slot::default();
-                    let work = slot.begin(scope, expected, r.url, r.ip, r.exclusive)?;
+                    let work =
+                        slot.begin(scope, expected, r.url, r.ip, r.local_doh, r.exclusive)?;
                     let observed = work.observe();
                     check()?;
                     let review = slot.review(scope, observed)?;
@@ -408,12 +411,21 @@ mod tests {
             self,
             url: &str,
             ip: Option<IpAddr>,
+            local_doh: Option<&[SocketAddr]>,
             exclusive: bool,
         ) -> Result<Self::Candidate, Error> {
             assert_eq!(url, URL);
             assert_eq!(ip, Some("209.0.0.4".parse().unwrap()));
             assert!(exclusive);
-            Ok([7; 32])
+            if let Some(servers) = local_doh {
+                assert_eq!(
+                    servers,
+                    &["127.0.0.1:5055", "127.0.0.1:5053"].map(|s| s.parse::<SocketAddr>().unwrap())
+                );
+                Ok([8; 32])
+            } else {
+                Ok([7; 32])
+            }
         }
         fn digest(c: &Self::Candidate) -> [u8; 32] {
             *c
@@ -484,6 +496,70 @@ mod tests {
             assert!(Instant::now() < by);
             std::thread::yield_now();
         }
+    }
+
+    #[test]
+    fn only_explicit_valid_listeners_go_into_both_private_checks() {
+        let mut s = Reviews::<Evidence>::default();
+        let mut data: serde_json::Value = serde_json::from_slice(&input(OP)).unwrap();
+        for bad in [
+            json!(null),
+            json!([]),
+            json!("127.0.0.1:5053"),
+            json!(["127.0.0.1:53"]),
+            json!(["192.0.2.1:5053"]),
+            json!(["127.0.0.1:5053", "127.0.0.1:5053"]),
+            json!((1..=17)
+                .map(|p| format!("127.0.0.1:{p}"))
+                .collect::<Vec<_>>()),
+        ] {
+            data["local_doh"] = bad;
+            assert!(matches!(
+                s.request_with(
+                    Method::SetupReview,
+                    OWNER,
+                    data.to_string().as_bytes(),
+                    end(),
+                    || panic!()
+                ),
+                Err(Malformed)
+            ));
+        }
+        data["local_doh"] = json!(["127.0.0.1:5055", "127.0.0.1:5053"]);
+        let receipt = s
+            .request_with(
+                Method::SetupReview,
+                OWNER,
+                data.to_string().as_bytes(),
+                end(),
+                || Ok(Evidence(true)),
+            )
+            .unwrap();
+        join(&mut s);
+        let poll = request(&mut s, OWNER, Method::SetupPoll, OP).unwrap();
+        for reply in [&receipt, &poll] {
+            let wire = serde_json::to_string(reply).unwrap();
+            assert!(!wire.contains("private") && !wire.contains("127.0.0.1"));
+        }
+        let Reply::SetupReview {
+            review: Some(id), ..
+        } = poll
+        else {
+            panic!()
+        };
+        confirm(&mut s, &id);
+        wait(&s);
+        s.confirm_request(
+            Method::SetupFinish,
+            OWNER,
+            &key(&id),
+            end(),
+            |_, candidate, _| {
+                assert_eq!(candidate, [8; 32]);
+                Ok(())
+            },
+        )
+        .unwrap();
     }
 
     #[test]

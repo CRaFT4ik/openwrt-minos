@@ -6,7 +6,7 @@ use super::{
     eligibility::{eligibility, Eligibility, Ineligible},
 };
 use sha2::{Digest, Sha256};
-use std::net::IpAddr;
+use std::net::{IpAddr, SocketAddr};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum CommissionError {
@@ -37,11 +37,12 @@ impl Eligibility {
         self,
         url: &str,
         ip: Option<IpAddr>,
+        local_doh: Option<&[SocketAddr]>,
         exclusive: bool,
     ) -> Result<RuntimeCandidate, CommissionError> {
         // SAFETY: both credential queries are read-only and take no arguments.
         let root = unsafe { libc::getuid() == 0 && libc::geteuid() == 0 };
-        prepare(self, url, ip, exclusive, root, eligibility)
+        prepare(self, url, ip, local_doh, exclusive, root, eligibility)
     }
 }
 
@@ -49,6 +50,7 @@ fn prepare(
     expected: Eligibility,
     url: &str,
     ip: Option<IpAddr>,
+    local_doh: Option<&[SocketAddr]>,
     exclusive: bool,
     root: bool,
     observe: impl FnOnce() -> Result<Eligibility, Ineligible>,
@@ -70,7 +72,7 @@ fn prepare(
     if actual.networks.iter().any(|net| net.contains(&target)) {
         return Err(Probe);
     }
-    authority::render(actual.engine, url, ip)
+    authority::render_with_dns(actual.engine, url, ip, local_doh)
         .map(RuntimeCandidate)
         .map_err(|_| Probe)
 }
@@ -101,14 +103,18 @@ mod tests {
     fn unprivileged_entry_cannot_collect_or_generate() {
         // SAFETY: read-only UID queries. Never inspect a live installation.
         if unsafe { libc::getuid() != 0 || libc::geteuid() != 0 } {
-            assert!(matches!(sample().candidate(URL, None, true), Err(NotRoot)));
+            assert!(matches!(
+                sample().candidate(URL, None, None, true),
+                Err(NotRoot)
+            ));
         }
     }
 
     #[test]
     fn exact_evidence_and_explicit_authority_only() {
         let expected = sample();
-        let check = |root, exclusive, read| prepare(expected, URL, None, exclusive, root, || read);
+        let check =
+            |root, exclusive, read| prepare(expected, URL, None, None, exclusive, root, || read);
         assert!(matches!(check(false, true, Ok(expected)), Err(NotRoot)));
         assert!(matches!(check(true, false, Ok(expected)), Err(Exclusive)));
         assert!(matches!(
@@ -134,6 +140,7 @@ mod tests {
             expected,
             "https://209.0.0.4:9443/other",
             None,
+            None,
             true,
             true,
             || Ok(expected),
@@ -141,15 +148,30 @@ mod tests {
         .unwrap();
         assert_ne!(reviewed.digest(), changed.digest());
         let value: serde_json::Value = serde_json::from_slice(reviewed.bytes()).unwrap();
+        assert!(value.get("local_doh").is_none());
         assert_eq!(value["probe"]["url"], URL);
         assert_eq!(value["profile"], authority::PROFILE);
         assert_eq!(value["exclusive"], true);
         assert_eq!(value["xray_sha256"], "02".repeat(32));
     }
     #[test]
+    fn exact_dns_choice_survives_candidate_resume_and_changes_digest() {
+        let s = sample();
+        let make = |servers| prepare(s, URL, None, servers, true, true, || Ok(s));
+        let list = ["127.0.0.1:5054", "127.0.0.1:5053"].map(|s| s.parse().unwrap());
+        let candidate = make(Some(&list)).unwrap();
+        let resumed = RuntimeCandidate::resume(candidate.bytes(), s.engine).unwrap();
+        let data: serde_json::Value = serde_json::from_slice(resumed.bytes()).unwrap();
+        assert_eq!(data["local_doh"], serde_json::json!(list));
+        assert_eq!(candidate.digest(), resumed.digest());
+        assert_ne!(candidate.digest(), make(None).unwrap().digest());
+        assert_ne!(candidate.digest(), make(Some(&list[..1])).unwrap().digest());
+        assert!(make(Some(&[])).is_err());
+    }
+    #[test]
     fn no_rebinding_or_local_probe_even_on_public_prefixes() {
         let s = sample();
-        let check = |url, address| prepare(s, url, address, true, true, || Ok(s));
+        let check = |url, address| prepare(s, url, address, None, true, true, || Ok(s));
         for target in ["8.8.8.8", "2001:4860:1::2", "::1", "10.0.0.1"] {
             assert!(matches!(
                 check("https://check.invalid/", Some(target.parse().unwrap())),

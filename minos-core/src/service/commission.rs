@@ -8,7 +8,11 @@ use crate::rescue::{
     startup::candidate::{CommissionError, RuntimeCandidate},
     Eligibility,
 };
-use std::{net::IpAddr, sync::Arc, time::Duration};
+use std::{
+    net::{IpAddr, SocketAddr},
+    sync::Arc,
+    time::Duration,
+};
 
 // The future writer takes only Authorized<Eligibility>. A fixture source
 // exercises the same one-shot state machine without a root installation.
@@ -19,6 +23,7 @@ pub(super) trait Source: Copy {
         self,
         url: &str,
         ip: Option<IpAddr>,
+        local_doh: Option<&[SocketAddr]>,
         exclusive: bool,
     ) -> Result<Self::Candidate, Error>;
     fn digest(candidate: &Self::Candidate) -> [u8; 32];
@@ -32,13 +37,15 @@ impl Source for Eligibility {
         self,
         url: &str,
         ip: Option<IpAddr>,
+        local_doh: Option<&[SocketAddr]>,
         exclusive: bool,
     ) -> Result<Self::Candidate, Error> {
-        self.candidate(url, ip, exclusive).map_err(|why| match why {
-            CommissionError::NotRoot | CommissionError::Exclusive => Error::Denied,
-            CommissionError::Probe => Error::Malformed,
-            CommissionError::Changed | CommissionError::Ineligible(_) => Error::Conflict,
-        })
+        self.candidate(url, ip, local_doh, exclusive)
+            .map_err(|why| match why {
+                CommissionError::NotRoot | CommissionError::Exclusive => Error::Denied,
+                CommissionError::Probe => Error::Malformed,
+                CommissionError::Changed | CommissionError::Ineligible(_) => Error::Conflict,
+            })
     }
     fn digest(candidate: &Self::Candidate) -> [u8; 32] {
         candidate.digest()
@@ -50,6 +57,7 @@ struct Request<S> {
     expected: S,
     url: String,
     ip: Option<IpAddr>,
+    local_doh: Option<Vec<SocketAddr>>,
     exclusive: bool,
     end: Duration,
 }
@@ -66,7 +74,8 @@ impl<S: Source> Work<S> {
             if at >= r.end {
                 return Err(Error::ExpiredEdit);
             }
-            r.expected.check(&r.url, r.ip, r.exclusive)
+            r.expected
+                .check(&r.url, r.ip, r.local_doh.as_deref(), r.exclusive)
         });
         let until = now()
             .ok()
@@ -151,6 +160,7 @@ impl<S: Source> Slot<S> {
         expected: S,
         url: String,
         ip: Option<IpAddr>,
+        local_doh: Option<Vec<SocketAddr>>,
         exclusive: bool,
     ) -> Result<Work<S>, Error> {
         if scope == [0; 32] || !exclusive {
@@ -171,6 +181,7 @@ impl<S: Source> Slot<S> {
             expected,
             url,
             ip,
+            local_doh,
             exclusive,
             end: at.checked_add(REVIEW).ok_or(Error::Unavailable)?,
         });
@@ -300,8 +311,10 @@ mod tests {
             self,
             url: &str,
             ip: Option<IpAddr>,
+            local_doh: Option<&[SocketAddr]>,
             exclusive: bool,
         ) -> Result<Self::Candidate, Error> {
+            assert!(local_doh.is_none());
             assert_eq!(url, URL);
             assert_eq!(ip, Some(IP.parse().unwrap()));
             assert!(exclusive);
@@ -322,6 +335,7 @@ mod tests {
             Evidence(change),
             URL.into(),
             Some(IP.parse().unwrap()),
+            None,
             true,
         )
         .unwrap()
@@ -341,7 +355,7 @@ mod tests {
             assert!(s.confirm(OTHER, &review.id, true, change).is_err());
             assert!(s.confirm(OWNER, &"a".repeat(32), true, change).is_err());
             assert!(s
-                .begin(OTHER, Evidence(change), URL.into(), None, true)
+                .begin(OTHER, Evidence(change), URL.into(), None, None, true)
                 .is_err());
             let work = s.confirm(OWNER, &review.id, true, change).unwrap();
             assert!(s.confirm(OWNER, &review.id, true, change).is_err());
@@ -358,10 +372,10 @@ mod tests {
             }
         }
         assert!(s
-            .begin(OWNER, Evidence(true), URL.into(), None, false)
+            .begin(OWNER, Evidence(true), URL.into(), None, None, false)
             .is_err());
         assert!(s
-            .begin([0; 32], Evidence(true), URL.into(), None, true)
+            .begin([0; 32], Evidence(true), URL.into(), None, None, true)
             .is_err());
     }
     #[test]
@@ -373,7 +387,7 @@ mod tests {
         let review = s.review(OWNER, fresh.observe()).unwrap();
         let work = s.confirm(OWNER, &review.id, true, true).unwrap();
         assert!(s
-            .begin(OWNER, Evidence(true), URL.into(), None, true)
+            .begin(OWNER, Evidence(true), URL.into(), None, None, true)
             .is_err());
         s.revoke(OWNER);
         let next = ready(&mut s, true);
