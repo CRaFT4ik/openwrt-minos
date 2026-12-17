@@ -148,6 +148,7 @@ return baseclass.extend({
 					if(!nonce(r.ticket) || r.ticket===job.key.id || r.ticket===job.review)throw 'invalid';
 					if(JSON.stringify(job.summary)!==JSON.stringify(r.summary))throw 'changed';
 					job.ticket=r.ticket;
+					offer(job);
 					message.textContent='Проект подтверждён. Трафик по-прежнему обслуживает PassWall2.';
 					return;
 				}
@@ -157,6 +158,33 @@ return baseclass.extend({
 				show(job,r.review_id);
 			}
 			catch(error){fail(job,error);}
+		}
+		function eligible(job) {
+			return current===job && node.open && node.isConnected && !node.hidden &&
+				fresh() && Date.now()<job.deadline;
+		}
+		async function offer(job) {
+			try {
+				if (!await api.trial.ready() || !eligible(job)) return;
+			}
+			catch { return; }
+			const launch=action('Начать пробный переход',async()=>{
+				if (launch.disabled || !eligible(job)) return;
+				launch.disabled=true;
+				try {
+					if (!await api.trial.ready(true)) throw 'denied';
+					if (!eligible(job)) throw 'expired';
+					// Hand off once. Closing the project must not send a discard
+					// after the controller has consumed its preparation ticket.
+					job.sent=false;
+					reset('');
+					probe.value='';
+					api.trial.start({...job.key,ticket:job.ticket});
+				}
+				catch(error) {fail(job,error);}
+			});
+			details.append(E('p',{},['Minos временно заменит PassWall2 и изменит маршруты и обработку DNS. Связь может прерваться. На проверку будет до 120 секунд. Для сохранения потребуется отдельное подтверждение.']),
+				E('p',{},['Оставьте вкладку открытой. После 20 секунд без связи служба начнёт возврат к PassWall2.']),launch);
 		}
 		function show(job,review_id) {
 			const s=job.summary;
@@ -195,6 +223,7 @@ return baseclass.extend({
 		}
 		for(const input of [dns,bridges,probe,interval,timeout])
 			input.addEventListener('input',()=>{if(current)reset('Параметры изменились. Повторите проверку.');});
+		window.addEventListener('pagehide',()=>{probe.value='';reset('');});
 		node.addEventListener('toggle',()=>{if(!node.open){probe.value='';reset('');}});
 		return {node,update(data,expires){
 			const changed=revision!==data?.revision;

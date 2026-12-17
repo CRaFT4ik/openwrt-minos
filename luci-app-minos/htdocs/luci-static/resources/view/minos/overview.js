@@ -5,6 +5,7 @@
 'require minos.overview as overview';
 'require minos.access as accessPanel';
 'require minos.adoption as adoption';
+'require minos.trial as trial';
 
 const access = rpc.declare({
 	object: 'session', method: 'access', params: ['scope', 'object', 'function'], reject: true
@@ -15,7 +16,8 @@ const recovery = rpc.declare({ object:'minos',method:'recovery',reject:true });
 const reconnect = rpc.declare({ object:'minos',method:'reconnect',params:['tab','payload'],reject:true });
 const resolver = rpc.declare({ object:'minos', method:'resolver', reject:true });
 const migration = rpc.declare({ object:'minos', method:'migration', reject:true });
-const preparation = Object.fromEntries(['propose','proposal','approve','discard'].map(method =>
+const preparation = Object.fromEntries(['propose','proposal','approve','discard',
+	'trial_ready','trial_start','trial_poll','trial_finish','trial_cancel'].map(method =>
 	[method,rpc.declare({object:'minos',method,params:['tab','payload'],reject:true})]));
 const site = rpc.declare({ object: 'minos', method: 'site', reject: true });
 const jobs = rpc.declare({ object:'minos', method:'jobs', params:['payload'], reject:true });
@@ -78,7 +80,10 @@ async function request(method, ...args) {
 			if (document.hidden) break;
 		}
 	}
-	catch (_) {
+	catch (error) {
+		// A timed-out request may still be in flight. Never overlap it
+		// with another heartbeat for the same operation.
+		if (method===preparation.trial_poll && error==='timeout') throw 'timeout';
 		throw method === submit ? 'uncertain' : 'unavailable';
 	}
 	if (response && Object.keys(response).length === 1) {
@@ -599,14 +604,34 @@ return view.extend({
 		const schedules = scheduledFeeds();
 		const outage = recoveryPanel();
 		const network = sitePanel(), dns = resolverPanel(), inventory = migrationPanel();
-		const project = adoption.create({
+		const api = {
 			edit: !!tab,
 			async authorize(methods) {
 				const rights=await Promise.all(methods.map(m=>bounded(access('ubus','minos',m))));
 				if(!rights.every(r=>r?.access===true))throw 'denied';
 			},
 			call: (method,body)=>request(preparation[method],tab,JSON.stringify(body))
+		};
+		let switching=false;
+		const journey=trial.create({
+			...api,
+			suspend() {
+				if (switching || submitting || document.hidden || Date.now()>=freshUntil) return false;
+				switching=true;
+				epoch++;
+				rows.suspend(true);
+				display({data:null});
+				log.node.open=false;
+				dashboard.hidden=true;
+				return true;
+			},
+			resume() {
+				switching=false;
+				dashboard.hidden=false;
+				refresh();
+			}
 		});
+		const project=adoption.create({...api,trial:journey});
 		const rowTab = tab && Array.from(window.crypto.getRandomValues(new Uint8Array(16)),
 			n => n.toString(16).padStart(2,'0')).join('');
 		const rows = accessPanel.create({
@@ -642,7 +667,7 @@ return view.extend({
 		});
 
 		async function apply(scope,body) {
-			if (submitting || document.hidden || Date.now() >= freshUntil)
+			if (switching || submitting || document.hidden || Date.now() >= freshUntil)
 				throw 'expired_edit';
 			// A rollback can keep the same revision. Discard earlier polls
 			// and both editors' consent before handing off to the service.
@@ -683,7 +708,7 @@ return view.extend({
 			}
 		}
 		async function refresh() {
-			if (document.hidden || submitting)
+			if (switching || document.hidden || submitting)
 				return;
 			const ticket = ++epoch;
 			const reply = await snapshot();
@@ -692,14 +717,16 @@ return view.extend({
 		}
 		document.addEventListener('visibilitychange', () => {
 			epoch++;
+			if (switching) return;
 			if (document.hidden)
 				display({ data: null });
 			else
 				refresh();
 		});
+		const dashboard=E('div',{id:'minos-dashboard'},[panel.node,outage.node,network.node,dns.node,inventory.node,project.node,rows.node,schedules.node,log.node]);
 		display(initial);
-		poll.add(log.refresh, 3);
+		poll.add(()=>switching?undefined:log.refresh(), 3);
 		poll.add(refresh, 3);
-		return [E('link', { rel: 'stylesheet', href: L.resource('minos/overview.css') }), panel.node, outage.node, network.node, dns.node, inventory.node, project.node, rows.node, schedules.node, log.node];
+		return [E('link', { rel: 'stylesheet', href: L.resource('minos/overview.css') }), journey.node, dashboard];
 	}
 });

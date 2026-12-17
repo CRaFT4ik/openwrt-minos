@@ -194,15 +194,15 @@ return baseclass.extend({
 			]);
 			message.textContent = messages.get(reason) ?? 'Не удалось получить данные. Откройте раздел снова.';
 		}
-		function suspend() {
+		function suspend(clearDraft = false) {
 			state = null;
 			fresh = 0;
 			// An in-flight review must also expire. Do not send a competing
 			// cancel RPC while dispatching the other editor's transaction.
-			if (approval || (body.inert && !pending)) {
+			if (clearDraft || approval || (body.inert && !pending)) {
 				approval = null;
 				invalidate();
-				fail('expired_edit');
+				if (section) fail('expired_edit');
 			}
 		}
 		function update(data,until) {

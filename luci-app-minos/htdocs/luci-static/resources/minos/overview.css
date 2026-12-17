@@ -297,3 +297,28 @@ html[data-darkmode="true"] #minos-overview {
 	font-family: monospace;
 	resize: vertical;
 }
+
+#minos-dashboard[hidden], #minos-trial[hidden], #minos-trial [hidden] {
+	display: none;
+}
+#minos-trial {
+	box-sizing: border-box;
+	max-width: 38rem;
+	margin: 1.5rem auto;
+	padding: .9rem 1rem;
+	border-inline-start: .25rem solid #be7916;
+	overflow-wrap: anywhere;
+}
+#minos-trial h3, #minos-trial p { margin: .5rem 0; }
+#minos-trial strong { font-variant-numeric: tabular-nums; }
+#minos-trial label { display: block; padding: .65rem 0; }
+#minos-trial button {
+	min-height: 2.75rem;
+	max-width: 100%;
+	margin: .25rem .4rem .25rem 0;
+	white-space: normal;
+}
+@media (max-width: 480px) {
+	#minos-trial { margin: .5rem auto; padding: .3rem .6rem; }
+	#minos-trial button { width: 100%; margin-inline: 0; }
+}
