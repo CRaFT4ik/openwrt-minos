@@ -9,8 +9,10 @@ from arm_guest import guest
 from test_runtime_apk import INSTALL, inputs
 
 
-PREPARE = INSTALL + r"""
-test -d /usr/share/xray
+# Let the fixture finish its own DNS writes before taking the pre-install
+# hashes. No DNS helper runs concurrently with the package immutability test.
+SYSTEM_DNS = r"""set -e
+ubus wait_for network
 if test -x /etc/init.d/https-dns-proxy; then
  uci set https-dns-proxy.config.notrack_dns=0
  uci set https-dns-proxy.config.force_dns=0
@@ -28,6 +30,10 @@ uci -q delete dhcp.@dnsmasq[0].server || :
 uci -q delete dhcp.@dnsmasq[0].noresolv || :
 uci set dhcp.@dnsmasq[0].resolvfile='/tmp/resolv.conf.d/resolv.conf.auto'
 uci commit dhcp
+"""
+
+PREPARE = SYSTEM_DNS + INSTALL + r"""
+test -d /usr/share/xray
 cat >/etc/config/network <<'CONFIG'
 config interface 'loopback'
  option device 'lo'

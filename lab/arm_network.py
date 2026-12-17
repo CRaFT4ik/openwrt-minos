@@ -10,6 +10,8 @@ import signal
 import struct
 import subprocess as sp
 import sys
+from http.server import BaseHTTPRequestHandler, HTTPServer
+from threading import Thread
 
 from arm_peer import _require_private_namespace
 
@@ -18,19 +20,54 @@ def ip(*args):
     return sp.check_output(['ip', *args], text=True, timeout=5)
 
 
-def inspect(role, action):
+class Direct(BaseHTTPRequestHandler):
+    def handle(self):
+        self.request.settimeout(3)
+        super().handle()
+
+    def do_GET(self):
+        self.send_response(204)
+        self.end_headers()
+
+    def log_message(self, *_):
+        pass
+
+
+class Outside(HTTPServer):
+    hits = 0
+
+    def verify_request(self, request, address):
+        self.hits += 1
+        return True
+
+
+def inspect(role, action, outside=None):
     _require_private_namespace()
     if {name for _, name in socket.if_nameindex()} != {'lo', 'tap0'}:
         raise RuntimeError('unexpected network in fixture')
     if action == 'links':
         return [name for _, name in socket.if_nameindex()]
-    if action in ('route', 'echo') and role == 'lan':
-        route, = json.loads(ip('-j', 'route', 'get', '209.0.0.5'))
+    if role == 'wan' and action == 'ssh':
+        with socket.create_connection(('198.51.100.1', 22), timeout=5) as conn:
+            return conn.recv(128).startswith(b'SSH-2.0-')
+    if role == 'wan' and action == 'hits':
+        return outside.hits
+    if action in ('route', 'echo', 'direct') and role == 'lan':
+        destination = '198.51.100.2' if action == 'direct' else '209.0.0.5'
+        route, = json.loads(ip('-j', 'route', 'get', destination))
         if (route.get('dev'), route.get('gateway'), route.get('prefsrc')) != (
                 'tap0', '192.168.1.1', '192.168.1.2'):
             raise RuntimeError('unexpected route to isolated echo server')
         if action == 'route':
             return route['gateway']
+    if role == 'lan' and action == 'direct':
+        try:
+            with socket.create_connection(('198.51.100.2', 18090), timeout=3) as conn:
+                conn.sendall(b'GET / HTTP/1.0\r\n\r\n')
+                with conn.makefile('rb') as reply:
+                    return reply.readline(100) == b'HTTP/1.0 204 No Content\r\n'
+        except (ConnectionRefusedError, ConnectionResetError, TimeoutError, BrokenPipeError):
+            return False
     if action == 'echo' and role == 'lan':
         marker = secrets.token_bytes(6000)
         with socket.create_connection(('209.0.0.5', 18088), timeout=12) as stream:
@@ -56,6 +93,7 @@ def worker(role, directory, control):
         ip('link', 'set', 'lo', 'up')
         ip('link', 'set', 'tap0', 'up')
         lan = role == 'lan'
+        outside = None
         ip('addr', 'add', '192.168.1.2/24' if lan else '198.51.100.2/24', 'dev', 'tap0')
         ip('-6', 'addr', 'add', '2001:db8:1::2/64' if lan else '2001:db8:4::2/64',
            'dev', 'tap0', 'nodad')
@@ -65,10 +103,15 @@ def worker(role, directory, control):
         else:
             from arm_peer import server
             stack.enter_context(server(directory))
+            outside = stack.enter_context(Outside(('198.51.100.2', 18090), Direct))
+            thread = Thread(target=outside.serve_forever, args=(.1,))
+            thread.start()
+            stack.callback(thread.join)
+            stack.callback(outside.shutdown)
         socket.send_fds(control, [b'ready'], [tap.fileno()])
         while msg := control.recv(128):
             try:
-                reply = dict(value=inspect(role, msg.decode('ascii')))
+                reply = dict(value=inspect(role, msg.decode('ascii'), outside))
             except ValueError:
                 reply = dict(error=True)
             except OSError as exc:
