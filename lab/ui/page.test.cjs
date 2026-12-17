@@ -295,6 +295,10 @@ async function trialPanel(t,mode='') {
 				if(trialMode==='mismatch')v.result.id='4'.repeat(32);
 				return v;
 			case 'trial_finish':
+				if(trialMode==='busy'){
+					window.trialMode='';
+					return {error:'busy'};
+				}
 				window.finalBody=body;
 				window.stage='committed';
 				snapshot.revision='1';
@@ -367,6 +371,50 @@ test('trial ignores cross-job evidence and expired testing replies',async t=>{
 		assert.ok(await ok.isHidden() || await ok.isDisabled());
 		assert.equal(await p.evaluate(()=>calls.some(c=>c.method==='trial_finish')),false);
 	}
+});
+
+test('trial cannot finish after authority is revoked during testing',async t=>{
+	const {p,panel}=await trialPanel(t);
+	const ok=button(panel,'Оставить Minos');
+	await ok.waitFor();
+	await panel.getByRole('checkbox').check();
+	await p.evaluate(()=>window.revoked='trial_finish');
+	await ok.click();
+	await p.waitForTimeout(150);
+	assert.equal(await p.evaluate(()=>calls.some(c=>c.method==='trial_finish')),false);
+	assert.ok(await ok.isHidden() || await ok.isDisabled());
+});
+
+test('trial requests fresh consent after an explicit busy refusal',async t=>{
+	const {p,panel}=await trialPanel(t,'busy');
+	const ok=button(panel,'Оставить Minos');
+	await ok.waitFor();
+	const consent=panel.getByRole('checkbox');
+	await consent.check();
+	await ok.click();
+	await p.waitForFunction(()=>calls.filter(c=>c.method==='trial_poll').length>=2);
+	await consent.waitFor();
+	assert.equal(await consent.isChecked(),false);
+	assert.ok(await ok.isDisabled());
+	assert.equal(await p.evaluate(()=>calls.filter(c=>c.method==='trial_finish').length),1);
+	await button(panel,'Вернуть PassWall2').click();
+	await panel.getByText(/PassWall2 восстановлен/).first().waitFor();
+});
+
+test('trial drops consent and stops heartbeat while the tab is hidden',async t=>{
+	const {p,panel}=await trialPanel(t);
+	const ok=button(panel,'Оставить Minos');
+	await ok.waitFor();
+	await panel.getByRole('checkbox').check();
+	const before=await p.evaluate(()=>{
+		Object.defineProperty(document,'hidden',{value:true,configurable:true});
+		document.dispatchEvent(new Event('visibilitychange'));
+		return calls.filter(c=>c.method==='trial_poll').length;
+	});
+	await p.waitForTimeout(3600);
+	assert.equal(await p.evaluate(()=>calls.filter(c=>c.method==='trial_poll').length),before);
+	assert.ok(await ok.isHidden() || await ok.isDisabled());
+	assert.equal(await p.evaluate(()=>calls.some(c=>c.method==='trial_finish')),false);
 });
 
 async function accessPanel(t, options) {
