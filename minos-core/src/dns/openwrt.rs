@@ -308,17 +308,30 @@ fn endpoint(main: &Main, i: Instance, running: &[ProxyProcess]) -> Check<Endpoin
             return Err(err());
         }
         let mut current = expected[..7].to_vec();
-        current.extend(["-T", values[0], "-i", values[1]]);
+        // OpenWrt append_parm omits values matching its fifth skip argument.
+        for n in 0..2 {
+            if values[n] != defaults[n] {
+                current.extend([["-T", "-i"][n], values[n]]);
+            }
+        }
         if force_http1 {
             current.push("-x");
         }
-        current.extend(["-m", values[2], "-L", values[3]]);
+        for n in 2..4 {
+            if values[n] != defaults[n] {
+                current.extend([["-m", "-L"][n - 2], values[n]]);
+            }
+        }
         if let Some(path) = &main.ca_certs_file {
             current.extend(["-C", path.as_str()]);
         }
-        current.extend(["-u", user, "-g", group, "-s", values[4], "-F", values[5]]);
-        let unconfigured = instance.iter().chain(global.iter()).all(Option::is_none);
-        if (p.argv != current && !(unconfigured && p.argv == expected)) || addr != "127.0.0.1" {
+        current.extend(["-u", user, "-g", group]);
+        for n in 4..6 {
+            if values[n] != defaults[n] {
+                current.extend([["-s", "-F"][n - 4], values[n]]);
+            }
+        }
+        if p.argv != current || addr != "127.0.0.1" {
             return Err(err());
         }
     }

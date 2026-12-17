@@ -19,7 +19,8 @@ def review_checks(stage=False, wan=False, local_doh=None):
             'SESSION', """'"$session"'""") + (
                 " >/tmp/proposal\n"
                 "error=$(jsonfilter -i /tmp/proposal -e '@.error' || :)\n"
-                f'if test -n "$error"; then echo "SAMPLE setup_{method} $error"; fi'
+                f'if test -n "$error"; then echo "SAMPLE setup_{method} $error"; fi\n'
+                'if test "$error" = unsupported_dns; then logread |grep -E "minos:.*DNS" |tail -8 |sed "s/^/SAMPLE /"; fi'
             )
 
     dns = {} if local_doh is None else dict(local_doh=local_doh)
