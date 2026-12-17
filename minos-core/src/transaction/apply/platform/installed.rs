@@ -149,6 +149,51 @@ pub(crate) fn probe_dependencies() -> Result<[u8; 32]> {
     Ok(Sha256::digest(serde_json::to_vec(&dependencies.0)?).into())
 }
 
+// Reserve transparent inputs for both origins, one private relay pair
+// per possible listener and one probe per engine for the single peer.
+// No relay is needed for either TCP protocol in this profile.
+pub(super) fn local_listener(l: &crate::model::Listener) -> bool {
+    l.enabled
+        && l.bind == Ipv4Addr::LOCALHOST
+        && l.port >= 1024
+        && !matches!(l.port, 17991 | 17992 | 23000..=23005 | 24000 | 25000)
+        && l.auth.is_none()
+        && matches!(l.kind, ListenerKind::Mixed | ListenerKind::Http)
+}
+
+pub(super) fn base_policy(d: &Document) -> bool {
+    if d.validate().is_err()
+        || d.health.probe.is_some()
+        || !(1..=3).contains(&d.listeners.len())
+        || !d.listeners.iter().all(local_listener)
+    {
+        return false;
+    }
+    let mut expected = Document {
+        revision: d.revision,
+        kill_switch: d.kill_switch,
+        router_vpn: d.router_vpn,
+        // A feed is inert configuration. No runtime use without a separate
+        // scoped grant and a scheduler permit.
+        subscriptions: d.subscriptions.clone(),
+        ..Default::default()
+    };
+    // Only the protocol and port vary on the primary. Keep its exact
+    // identity and route through the main profile, even without a peer.
+    expected.listeners[0].port = d.listeners[0].port;
+    expected.listeners[0].kind = d.listeners[0].kind;
+    for extra in &d.listeners[1..] {
+        if !matches!(extra.route, crate::model::Route::Direct) {
+            return false;
+        }
+        expected.listeners.push(extra.clone());
+    }
+    // Only this exact block-only profile, default System resolver, mandatory
+    // proxy and optional Direct listeners. Include future fields by default.
+    serde_json::to_vec(d)
+        .is_ok_and(|bytes| serde_json::to_vec(&expected).is_ok_and(|wanted| wanted == bytes))
+}
+
 pub(super) fn native_peer(d: &Document, authorized: bool) -> bool {
     !d.kill_switch
         && endpoint(d, authorized).is_ok()
@@ -450,6 +495,118 @@ mod tests {
         d.profiles[0].fallback = crate::model::Route::Block;
         assert!(plan(&d, PeerPath::Native, true).is_err());
     }
+    fn custom() -> Document {
+        let mut d = Document::default();
+        d.listeners[0].kind = ListenerKind::Http;
+        d.listeners[0].port = 18081;
+        for (port, kind) in [(18082, ListenerKind::Mixed), (18083, ListenerKind::Http)] {
+            let mut l = d.listeners[0].clone();
+            l.port = port;
+            l.route = crate::model::Route::Direct;
+            l.id = format!("direct-{port}");
+            l.kind = kind;
+            d.listeners.push(l);
+        }
+        d
+    }
+    #[test]
+    fn loopback_custom_ports_keep_the_exact_primary_and_direct_roles() {
+        let mut d = custom();
+        for kind in [ListenerKind::Http, ListenerKind::Mixed] {
+            d.listeners[0].kind = kind;
+            for port in [1024, 18081, 65535] {
+                d.listeners[0].port = port;
+                assert!(base_policy(&d));
+                assert!(!super::super::base_policy(&d));
+            }
+        }
+        for i in 0..3 {
+            for port in [
+                0, 22, 53, 1023, 17991, 17992, 23000, 23001, 23002, 23003, 23004, 23005, 24000,
+                25000,
+            ] {
+                let mut bad = custom();
+                bad.listeners[i].port = port;
+                assert!(!base_policy(&bad));
+            }
+            for bad in 0..7 {
+                let mut d = custom();
+                let l = &mut d.listeners[i];
+                match bad {
+                    0 => l.enabled = false,
+                    1 => l.bind = "127.0.0.2".parse().unwrap(),
+                    2 => l.bind = "::1".parse().unwrap(),
+                    3 => l.kind = ListenerKind::MixedUdp,
+                    4 => l.port = if i == 0 { 18082 } else { 18081 },
+                    5 => {
+                        l.route = if i == 0 {
+                            crate::model::Route::Direct
+                        } else {
+                            crate::model::Route::Profile("main".into())
+                        }
+                    }
+                    _ => {
+                        l.auth = Some(crate::model::Auth {
+                            username: "user".into(),
+                            password: "pass".into(),
+                        })
+                    }
+                }
+                assert!(!base_policy(&d));
+            }
+        }
+        let mut d = custom();
+        d.listeners[0].id = "other".into();
+        assert!(!base_policy(&d));
+    }
+    #[test]
+    fn custom_direct_ports_are_only_on_the_independent_engine() {
+        let mut d = node();
+        d.listeners = custom().listeners;
+        d.profiles[0].fallback = crate::model::Route::Node("peer".into());
+        for guarded in [true, false] {
+            d.kill_switch = guarded;
+            assert!(endpoint(&d, true).is_ok());
+            assert!(endpoint(&d, false).is_err());
+            let mut bad = d.clone();
+            bad.listeners[1].port = 24000;
+            assert!(endpoint(&bad, true).is_err());
+            let health = crate::model::Health {
+                enabled: true,
+                probe: Some("https://209.0.0.4:9443/health".into()),
+                interval_secs: 60,
+                ..d.health.clone()
+            };
+            let bound = dispatch::Prepared::new(
+                &d,
+                transit::Policy::default(),
+                transit::Inventory::default(),
+                vec![],
+                true,
+            )
+            .unwrap()
+            .bind_controller(
+                settings(&d, "209.0.0.4".parse().unwrap()),
+                &[],
+                |_| None,
+                &[],
+                Some(&health),
+            )
+            .unwrap();
+            let mut direct = bound.direct().unwrap().ports().collect::<Vec<_>>();
+            direct.sort_unstable();
+            assert_eq!(direct, [18082, 18083]);
+            let mut local = bound.local().unwrap().ports().collect::<Vec<_>>();
+            local.sort_unstable();
+            assert_eq!(local, [18081, 25000]);
+            assert!(bound
+                .transit()
+                .unwrap()
+                .ports()
+                .all(|p| matches!(p, 17991 | 24000)));
+        }
+    }
+
     #[test]
     fn separate_direct_stays_independent_of_kill_switch() {
         let mut d = node();

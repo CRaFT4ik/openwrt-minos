@@ -39,37 +39,15 @@ const HASH: [u8; 32] = [
 ];
 const TIMEOUT: Duration = Duration::from_millis(300);
 
+// The isolated lease still admits only its original fixed listener layout.
+#[cfg(any(test, feature = "isolated-rescue"))]
 fn base_policy(d: &Document) -> bool {
-    if d.validate().is_err() || d.health.probe.is_some() || !(1..=3).contains(&d.listeners.len()) {
-        return false;
-    }
-    let mut expected = Document {
-        revision: d.revision,
-        kill_switch: d.kill_switch,
-        router_vpn: d.router_vpn,
-        // A feed is inert configuration. No runtime use without a separate
-        // scoped grant and a scheduler permit.
-        subscriptions: d.subscriptions.clone(),
-        ..Default::default()
-    };
-    for extra in &d.listeners[1..] {
-        if !extra.enabled
-            || extra.bind != Ipv4Addr::LOCALHOST
-            || !matches!(extra.port, 10801 | 10802)
-            || extra.auth.is_some()
-            || !(extra.kind == ListenerKind::Mixed
-                || (extra.kind == ListenerKind::Http && extra.port == 10802))
-            || !matches!(extra.route, Path::Direct)
-        {
-            return false;
-        }
-        expected.listeners.push(extra.clone());
-    }
-    // Only this exact block-only profile, default System resolver, mandatory
-    // proxy and optional Direct listeners. Include future fields by default.
-    d.listeners[0].auth.is_none()
-        && serde_json::to_vec(d)
-            .is_ok_and(|bytes| serde_json::to_vec(&expected).is_ok_and(|wanted| wanted == bytes))
+    installed::base_policy(d)
+        && d.listeners[0].port == 10800
+        && d.listeners[0].kind == ListenerKind::Mixed
+        && d.listeners[1..].iter().all(|l| {
+            matches!(l.port, 10801 | 10802) && (l.kind == ListenerKind::Mixed || l.port == 10802)
+        })
 }
 
 fn settings(d: &Document, health: std::net::IpAddr) -> dispatch::Settings<'static> {
@@ -193,7 +171,7 @@ impl Platform {
         if self.lease.installation.is_none() {
             return peer::admitted(d, self.lease.peer.is_some());
         }
-        base_policy(d) || installed::endpoint(d, self.probe.is_some()).is_ok()
+        installed::base_policy(d) || installed::endpoint(d, self.probe.is_some()).is_ok()
     }
     fn verify_target(&self, doc: &Document, inv: &topology::Inventory) -> Result<()> {
         if self.lease.installation.is_some() && !doc.nodes.is_empty() {
@@ -308,6 +286,7 @@ fn dns() -> Result<()> {
     require(localhost(&buf[..n], &q))
 }
 fn proxy(l: &crate::model::Listener) -> Result<()> {
+    require(installed::local_listener(l))?;
     let port = l.port;
     let mut s = TcpStream::connect_timeout(&(Ipv4Addr::LOCALHOST, port).into(), TIMEOUT)?;
     s.set_read_timeout(Some(TIMEOUT))?;
