@@ -1,6 +1,7 @@
 //! Private controller for the overview. No path, session token, document or
 //! invocation of a program is part of the end-user protocol.
 mod activation;
+mod adoption;
 mod events;
 pub(crate) mod reconnect;
 pub use reconnect::RecoveryStatus;
@@ -42,6 +43,10 @@ pub enum Method {
     Resolver,
     Recovery,
     Migration,
+    Propose,
+    Proposal,
+    Approve,
+    Discard,
     Reconnect,
     Jobs,
     Catalog,
@@ -256,6 +261,7 @@ pub enum Reply {
     Resolver(crate::dns::path::Report),
     Recovery(RecoveryStatus),
     Migration(crate::import::migration::Report),
+    Proposal(Box<adoption::Progress>),
     Queued {
         queued: bool,
     },
@@ -284,6 +290,7 @@ struct Controller {
     site: crate::topology::site::Cache,
     resolver: crate::dns::path::Cache,
     migration: crate::import::migration::Cache,
+    proposals: adoption::Jobs,
     store: Store,
     runtime: Box<dyn Runtime>,
     edits: HashMap<Scope, Entry>,
@@ -319,10 +326,12 @@ impl Controller {
             site: Default::default(),
             resolver: Default::default(),
             migration: Default::default(),
+            proposals: Default::default(),
         })
     }
     fn prune(&mut self, at: Duration) {
         self.edits.retain(|_, r| at < r.expires);
+        self.proposals.prune(at);
     }
     fn tick(&mut self, deadline: Duration) {
         if !self.runtime.recovery_pending() {
@@ -339,6 +348,7 @@ impl Controller {
             });
         if result.is_err() {
             self.uncertain = true;
+            self.proposals.clear();
             self.history.record(Code::Uncertain);
             self.runtime.quarantine()
         }
@@ -388,6 +398,7 @@ impl Controller {
         }
         if matches!(result, Err(Uncertain)) {
             self.uncertain = true;
+            self.proposals.clear();
             self.runner.pause();
             self.runtime.quarantine();
             self.edits.clear()
@@ -403,6 +414,7 @@ impl Controller {
         deadline: Duration,
         recheck: impl Fn(&Self) -> Result<(), Error>,
     ) -> Result<(), Error> {
+        self.proposals.clear();
         let candidate = self.staged(digest)?;
         let start = now().map_err(|_| Uncertain)?;
         let end = start + self.runtime.activation_budget().duration();
@@ -490,6 +502,15 @@ impl Controller {
         self.store.check_confirmed().map_err(|_| Uncertain)?;
         let d = self.store.load().map_err(|_| Uncertain)?;
         match method {
+            Method::Propose | Method::Proposal | Method::Approve | Method::Discard => {
+                let owner = scope.ok_or(Denied)?;
+                if d.revision != 0 || self.store.refresh_next(&d).map_err(|_| Uncertain)? != Some(1)
+                {
+                    self.proposals.clear();
+                    return Err(Conflict);
+                }
+                self.proposals.request(method, owner, payload, end)
+            }
             Method::Migration => {
                 let _: Empty = decode(payload)?;
                 Ok(Reply::Migration(self.migration.read(d.revision)))

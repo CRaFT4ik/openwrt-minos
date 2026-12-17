@@ -47,7 +47,10 @@ fn object<'de, D: Deserializer<'de>, T: Deserialize<'de>>(d: D) -> Result<T, D::
 pub(crate) fn decode<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, DraftError> {
     decode_limit(bytes, 1024)
 }
-fn decode_limit<T: DeserializeOwned>(bytes: &[u8], limit: usize) -> Result<T, DraftError> {
+pub(crate) fn decode_limit<T: DeserializeOwned>(
+    bytes: &[u8],
+    limit: usize,
+) -> Result<T, DraftError> {
     if bytes.len() > limit {
         return Err(Malformed);
     }

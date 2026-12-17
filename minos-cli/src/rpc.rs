@@ -13,7 +13,7 @@ const MAX_INPUT: usize = 8192;
 
 fn methods() -> Value {
     let edit = json!({"tab":"String","payload":"String"});
-    json!({"status":{},"events":{},"site":{},"resolver":{},"recovery":{},"migration":{},"jobs":{"payload":"String"},"catalog":{"payload":"String"},"review":edit,"cancel":edit,"submit":edit,"reconnect":edit})
+    json!({"status":{},"events":{},"site":{},"resolver":{},"recovery":{},"migration":{},"jobs":{"payload":"String"},"catalog":{"payload":"String"},"review":edit,"cancel":edit,"submit":edit,"reconnect":edit,"propose":edit,"proposal":edit,"approve":edit,"discard":edit})
 }
 
 // rpcd supplies the session as reserved metadata. It is never in the
@@ -116,6 +116,10 @@ pub fn rpcd() -> ExitCode {
                 Some("resolver") => Method::Resolver,
                 Some("recovery") => Method::Recovery,
                 Some("migration") => Method::Migration,
+                Some("propose") => Method::Propose,
+                Some("proposal") => Method::Proposal,
+                Some("approve") => Method::Approve,
+                Some("discard") => Method::Discard,
                 Some("reconnect") => Method::Reconnect,
                 Some("catalog") => Method::Catalog,
                 Some("review") => Method::Review,

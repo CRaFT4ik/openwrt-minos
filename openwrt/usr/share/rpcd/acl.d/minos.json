@@ -17,23 +17,27 @@
 		}
 	},
 	"minos-edit": {
-		"description": "Review or cancel a Minos policy edit",
+		"description": "Review or cancel a Minos policy edit or prepare a migration proposal",
 		"write": {
 			"ubus": {
 				"minos": [
 					"review",
-					"cancel"
+					"cancel",
+					"propose",
+					"proposal",
+					"discard"
 				]
 			}
 		}
 	},
 	"minos-apply": {
-		"description": "Submit an approved Minos policy edit or request a connection retry",
+		"description": "Submit an approved Minos policy edit or request a connection retry or approve migration preparation",
 		"write": {
 			"ubus": {
 				"minos": [
 					"submit",
-					"reconnect"
+					"reconnect",
+					"approve"
 				]
 			}
 		}

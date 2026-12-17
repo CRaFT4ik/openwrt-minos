@@ -7,20 +7,26 @@ use super::{
     bypass, labels, owners, passwall, proxy, source, Preview, ProxyPaths, Routing, Section, Sockets,
 };
 use crate::{dns::openwrt, model::*, private, service::now};
+use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, time::Duration};
+#[cfg(test)]
+pub(crate) use tests::service_fixture;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Dns {
     Original,
     System,
     Local,
 }
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Bridges {
     Saved,
     Effective,
 }
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Error {
     Source,
     Profiles,
@@ -45,7 +51,39 @@ pub struct Consent {
     pub wider: bool,
     pub exposure: bool,
 }
-#[derive(Debug, PartialEq, Eq)]
+fn warnings<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<&'static str>, D::Error> {
+    const CODES: &[&str] = &[
+        "direct_ipset_replaced",
+        "randomized_fingerprint",
+        "insecure_tls",
+        "stale_schedule",
+        "insecure_subscription",
+        "inactive_local_keywords",
+        "bridge_override",
+        "dns_path",
+        "edns_privacy",
+        "guard_immediate",
+        "dual_stack_guard",
+        "firewall4_input",
+        "legacy_metadata",
+        "bridge_narrowed",
+        "system_resolver",
+        "local_doh_ownership",
+        "wildcard6",
+    ];
+    let mut list = Vec::new();
+    for item in Vec::<String>::deserialize(d)? {
+        let code = CODES
+            .iter()
+            .copied()
+            .find(|code| *code == item && !list.contains(code))
+            .ok_or_else(|| serde::de::Error::custom("invalid warning"))?;
+        list.push(code);
+    }
+    Ok(list)
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Summary {
     pub sections: usize,
     pub nodes: usize,
@@ -60,6 +98,7 @@ pub struct Summary {
     pub saved_full: usize,
     pub effective_full: usize,
     pub local_doh: usize,
+    #[serde(deserialize_with = "warnings")]
     pub warnings: Vec<&'static str>,
     pub dns: Dns,
     pub bridges: Bridges,

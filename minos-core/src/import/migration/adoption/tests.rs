@@ -339,3 +339,15 @@ fn explicit_resolver_selection_retains_the_original_doh_and_saved_review() {
         assert!(d.validate().is_ok());
     }
 }
+
+pub(crate) fn service_fixture(bridges: Bridges) -> (Proposal, Confirmed) {
+    let f = Fixture::default();
+    let mut stale = f.proposal(choices(bridges));
+    // Exercise the real async failure path without consulting the test host.
+    stale.expires = Duration::ZERO;
+    let confirmed = f
+        .proposal(choices(bridges))
+        .finish(consent(), |c| f.build(c))
+        .unwrap();
+    (stale, confirmed)
+}

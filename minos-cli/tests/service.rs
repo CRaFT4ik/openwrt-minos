@@ -36,7 +36,7 @@ fn rpcd_methods_are_fixed_and_acl_is_separate() {
     let list = invoke(&["list"], b"", true);
     assert_eq!(
         list,
-        json!({"status":{},"events":{},"site":{},"resolver":{},"recovery":{},"migration":{},"jobs":{"payload":"String"},"catalog":{"payload":"String"},"review":write,"submit":write,"reconnect":write,"cancel":write})
+        json!({"status":{},"events":{},"site":{},"resolver":{},"recovery":{},"migration":{},"jobs":{"payload":"String"},"catalog":{"payload":"String"},"review":write,"submit":write,"reconnect":write,"cancel":write,"propose":write,"proposal":write,"approve":write,"discard":write})
     );
     let acl: Value = serde_json::from_str(include_str!(
         "../../openwrt/usr/share/rpcd/acl.d/minos.json"
@@ -58,8 +58,16 @@ fn rpcd_methods_are_fixed_and_acl_is_separate() {
                 "catalog",
             ],
         ),
-        ("minos-edit", "write", vec!["review", "cancel"]),
-        ("minos-apply", "write", vec!["submit", "reconnect"]),
+        (
+            "minos-edit",
+            "write",
+            vec!["review", "cancel", "propose", "proposal", "discard"],
+        ),
+        (
+            "minos-apply",
+            "write",
+            vec!["submit", "reconnect", "approve"],
+        ),
     ] {
         assert_eq!(acl[group].as_object().unwrap().len(), 2);
         assert!(acl[group]["description"].is_string());
@@ -130,7 +138,16 @@ fn rpcd_rejects_spoofing_and_malformed_boundaries() {
         invoke(&["call", "review"], &[b'x'; 9000], true),
         json!({"error":"malformed"})
     );
-    for m in ["review", "submit", "cancel", "reconnect"] {
+    for m in [
+        "review",
+        "submit",
+        "cancel",
+        "reconnect",
+        "propose",
+        "proposal",
+        "approve",
+        "discard",
+    ] {
         for missing in ["ubus_rpc_session", "tab"] {
             let mut v = valid.clone();
             v.as_object_mut().unwrap().remove(missing);

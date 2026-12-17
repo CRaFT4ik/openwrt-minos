@@ -1651,3 +1651,102 @@ fn migration_cannot_select_source_or_supply_credentials() {
     );
     assert_eq!(t.status().unwrap()["revision"], "0");
 }
+
+#[test]
+fn adoption_methods_require_owner_and_tab_and_never_consume_target_revisions() {
+    let t = Temp::new();
+    let g = t.start(Unavailable);
+    let status = t.status().unwrap();
+    let request = json!({"id":A,"base_revision":"0"});
+    let proposal = json!({"id":A,"base_revision":"0","dns":"original","bridges":"saved","health":{"probe":"https://private.invalid/check","interval_secs":60,"timeout_secs":5}});
+    for m in [
+        Method::Propose,
+        Method::Proposal,
+        Method::Approve,
+        Method::Discard,
+    ] {
+        assert_eq!(
+            call(&t.0, m, None, Some(B), "{}").unwrap_err(),
+            Error::Denied
+        );
+        assert_eq!(
+            call(&t.0, m, Some(A), None, "{}").unwrap_err(),
+            Error::Denied
+        );
+        assert_eq!(
+            t.invoke(m, A, B, json!({"candidate":"private"})),
+            Err(Error::Malformed)
+        );
+    }
+    for (field, invalid) in [
+        ("id", json!("0".repeat(32))),
+        ("id", json!(A.to_ascii_uppercase())),
+        ("base_revision", json!(0)),
+        ("base_revision", json!("00")),
+        ("health", json!(["private", 60, 5])),
+        (
+            "health",
+            json!({"probe":"private","interval_secs":1,"timeout_secs":2,"extra":false}),
+        ),
+        ("bridges", json!("all")),
+        ("dns", json!("any")),
+        ("dns", json!({"original":null})),
+        ("bridges", json!({"saved":null})),
+        ("nft", json!([])),
+    ] {
+        let mut p = proposal.clone();
+        p[field] = invalid;
+        assert_eq!(
+            t.invoke(Method::Propose, A, B, p),
+            Err(Error::Malformed),
+            "{field}"
+        );
+    }
+    let mut missing = proposal.clone();
+    missing.as_object_mut().unwrap().remove("health");
+    let duplicate = proposal
+        .to_string()
+        .replace("\"probe\":", "\"probe\":\"private\",\"probe\":");
+    for bad in [missing.to_string(), duplicate] {
+        assert_eq!(
+            call(&t.0, Method::Propose, Some(A), Some(B), &bad).unwrap_err(),
+            Error::Malformed
+        );
+    }
+    assert_eq!(
+        t.invoke(Method::Propose, A, B, proposal.clone()),
+        Ok(json!({"id":A,"base_revision":"0","state":"checking"}))
+    );
+    for (editor, tab) in [(B, B), (A, A)] {
+        for m in [Method::Proposal, Method::Discard] {
+            assert_eq!(
+                t.invoke(m, editor, tab, request.clone()),
+                Err(Error::ExpiredEdit)
+            );
+        }
+    }
+    assert_eq!(
+        t.invoke(Method::Discard, A, B, request.clone()),
+        Ok(json!({"id":A,"base_revision":"0","state":"discarded"}))
+    );
+    assert_eq!(
+        t.invoke(Method::Proposal, A, B, request.clone()),
+        Err(Error::ExpiredEdit)
+    );
+    assert_eq!(status, t.status().unwrap());
+    drop(g);
+    let _g = t.start(Lab(Prepared::Rejected));
+    assert_eq!(
+        t.invoke(Method::Proposal, A, B, request),
+        Err(Error::ExpiredEdit)
+    );
+    let edit = t.review(B);
+    assert_eq!(
+        t.invoke(Method::Submit, A, B, submit(&edit)),
+        Err(Error::Rejected)
+    );
+    assert_eq!(
+        t.invoke(Method::Propose, A, B, proposal),
+        Err(Error::Conflict)
+    );
+}

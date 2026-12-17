@@ -26,7 +26,7 @@ use Error::*;
 const RENEW: Duration = Duration::from_secs(4);
 const MAX: usize = 1 + 32 + MAX_EDIT;
 fn limit(method: Method) -> usize {
-    if method == Method::Review {
+    if matches!(method, Method::Review | Method::Propose) {
         MAX_EDIT
     } else {
         1024
@@ -114,7 +114,7 @@ fn poll(fds: &mut [libc::pollfd], ms: i32) -> Result<(), Error> {
     }
     Ok(())
 }
-fn token(value: Option<&str>) -> Result<&str, Error> {
+pub(super) fn token(value: Option<&str>) -> Result<&str, Error> {
     value
         .filter(|v| {
             v.len() == 32
@@ -153,6 +153,10 @@ pub fn call(
         Method::Resolver => 8,
         Method::Recovery => 9,
         Method::Migration => 11,
+        Method::Propose => 12,
+        Method::Proposal => 13,
+        Method::Approve => 14,
+        Method::Discard => 15,
         Method::Reconnect => 10,
     });
     if !matches!(
@@ -245,6 +249,7 @@ fn decode_reply(method: Method, bytes: &[u8]) -> Result<Reply, Error> {
         (Method::Resolver, Reply::Resolver(report)) => report.valid(),
         (Method::Recovery, Reply::Recovery(state)) => state.valid(),
         (Method::Migration, Reply::Migration(report)) => report.valid(),
+        (_, Reply::Proposal(progress)) => progress.valid(method),
         (Method::Reconnect, Reply::Queued { queued }) => *queued,
         (Method::Review, Reply::Review(review)) => review.valid(),
         (Method::Cancel, Reply::Cancelled {}) => true,
@@ -276,11 +281,15 @@ impl Job {
             [9, body @ ..] => (Method::Recovery, None, body),
             [11, body @ ..] => (Method::Migration, None, body),
             [4, body @ ..] => (Method::Events, None, body),
-            [id @ (1..=3 | 10), rest @ ..] if rest.len() >= 32 => {
+            [id @ (1..=3 | 10 | 12..=15), rest @ ..] if rest.len() >= 32 => {
                 let method = match id {
                     1 => Method::Review,
                     2 => Method::Cancel,
                     10 => Method::Reconnect,
+                    12 => Method::Propose,
+                    13 => Method::Proposal,
+                    14 => Method::Approve,
+                    15 => Method::Discard,
                     _ => Method::Submit,
                 };
                 let scope: Scope = rest[..32].try_into().map_err(|_| Denied)?;
@@ -383,7 +392,12 @@ impl Server {
                 // requests cannot indefinitely defer a controller observation.
                 let at = now()?;
                 controller.prune(at);
-                let mut wake = controller.edits.values().map(|e| e.expires).min();
+                let mut wake = controller
+                    .edits
+                    .values()
+                    .map(|e| e.expires)
+                    .chain(controller.proposals.wake(at))
+                    .min();
                 if !controller.uncertain
                     && !shutdown.load(Ordering::Acquire)
                     && (controller.runtime.periodic_observation()
