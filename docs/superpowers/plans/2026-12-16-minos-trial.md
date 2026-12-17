@@ -19,5 +19,5 @@
 - [x] Exercise the real service loop, process loss, reboot of a disposable guest, loss of a browser, double submission, expiry during I/O and evidence changes. No reliance on test acknowledgements for real authorization. Independent QA and architecture review.
 
 ### Task 3. Wire trial administration through LuCI
-- [ ] Present a distinct trial action only for a capable runtime with a verified fallback. Show who currently owns traffic, remaining time, next checks, explicit permanent confirmation and immediate rollback.
-- [ ] Verify with Chromium and isolated guest. Leave real activation disabled until the production service and safety adapter are commissioned. Independent QA and architecture review.
+- [x] Present a distinct trial action only for a capable runtime with a verified fallback. Show who currently owns traffic, remaining time, next checks, explicit permanent confirmation and immediate rollback.
+- [x] Verify with Chromium and isolated guest. Leave real activation disabled until the production service and safety adapter are commissioned. Independent QA and architecture review.
