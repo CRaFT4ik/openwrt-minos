@@ -5,6 +5,7 @@
 //! bytes. There is no earlier integrity evidence for that first migration.
 //! Previous binaries reject the upgraded selector. A digest detects a changed
 //! slot but cannot authenticate a replacement or replay of the entire store.
+pub(crate) mod trial;
 use crate::{model::Document, private::MAX_DOCUMENT};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -55,6 +56,8 @@ enum Format {
     #[default]
     #[serde(rename = "sha256")]
     Sha256,
+    #[serde(rename = "trial_v1")]
+    TrialV1(trial::Anchor),
 }
 
 // Keep the old grammar separate. A missing, malformed or null digest in
@@ -132,6 +135,7 @@ impl Store {
         if self.poisoned {
             return Err(StoreError::Io);
         }
+        self.check_confirmed()?;
         self.replace(file.name(), bytes)
     }
 
@@ -148,6 +152,16 @@ impl Store {
     /// Revalidate the locked selection before a service crosses the
     /// runtime boundary. A pending generation is not a confirmation.
     pub(crate) fn check_selection(&self) -> Result<()> {
+        self.check_locked()?;
+        self.ordinary()
+    }
+    fn ordinary(&self) -> Result<()> {
+        if self.state.format != Format::Sha256 {
+            return Err(StoreError::Conflict);
+        }
+        Ok(())
+    }
+    fn check_locked(&self) -> Result<()> {
         if self.poisoned {
             return Err(StoreError::Io);
         }
@@ -161,8 +175,9 @@ impl Store {
         {
             return Err(StoreError::Unsafe);
         }
-        let state: State =
-            serde_json::from_slice(&self.read(STATE, 1024)?).map_err(|_| StoreError::Invalid)?;
+        let raw = self.read(STATE, 1024)?;
+        let state: State = serde_json::from_slice(&raw).map_err(|_| StoreError::Invalid)?;
+        state.check_anchor(&raw)?;
         if state != self.state {
             return Err(StoreError::Conflict);
         }
@@ -311,6 +326,7 @@ impl Store {
             if state.confirmed > state.high || (state.pending && state.confirmed == state.high) {
                 return Err(StoreError::Invalid);
             }
+            state.check_anchor(&bytes)?;
             let slot = s.slot_bytes(state.confirmed, state.slot)?;
             let hash = digest(slot.as_deref());
             if !initialize && hash != state.sha256 {
@@ -324,6 +340,16 @@ impl Store {
                 return Err(StoreError::Invalid);
             }
             initialize = true;
+        }
+        if s.state.format != Format::Sha256 {
+            let trial = s.trial()?.ok_or(StoreError::Invalid)?;
+            s.remove(TEMP)?;
+            if s.state.pending {
+                // A restart never commits a trial. Keep the candidate and
+                // manifest binding until external recovery is verified.
+                s.select_trial(&trial, false, || true)?;
+            }
+            return Ok(s);
         }
         s.remove(TEMP)?;
         // A pending legacy record is upgraded by rollback in one publication.
@@ -468,6 +494,7 @@ impl Store {
     /// Refresh admission must reject any pending operation and compare the
     /// entire private source, including keys masked by ordinary serialization.
     pub(crate) fn refresh_next(&self, source: &Document) -> Result<Option<u64>> {
+        self.ordinary()?;
         if self.state.pending || self.state.confirmed != source.revision {
             return Err(StoreError::Conflict);
         }
@@ -480,7 +507,7 @@ impl Store {
     }
 
     pub fn stage(&mut self, candidate: Document, expected_revision: u64) -> Result<u64> {
-        self.stage_candidate(candidate, expected_revision, false, || true)
+        self.stage_candidate(candidate, expected_revision, trial::Mode::Edit, || true)
     }
 
     pub(crate) fn stage_reviewed(
@@ -489,7 +516,7 @@ impl Store {
         expected_revision: u64,
         admit: impl FnOnce() -> bool,
     ) -> Result<u64> {
-        self.stage_candidate(candidate, expected_revision, false, admit)
+        self.stage_candidate(candidate, expected_revision, trial::Mode::Edit, admit)
     }
 
     pub(crate) fn stage_refresh(
@@ -498,19 +525,20 @@ impl Store {
         expected_revision: u64,
         admit: impl FnOnce() -> bool,
     ) -> Result<u64> {
-        self.stage_candidate(candidate, expected_revision, true, admit)
+        self.stage_candidate(candidate, expected_revision, trial::Mode::Refresh, admit)
     }
 
     fn stage_candidate(
         &mut self,
         mut candidate: Document,
         expected_revision: u64,
-        refresh: bool,
+        mode: trial::Mode,
         admit: impl FnOnce() -> bool,
     ) -> Result<u64> {
         if self.poisoned {
             return Err(StoreError::Io);
         }
+        self.ordinary()?;
         if self.state.current() != expected_revision {
             return Err(StoreError::Conflict);
         }
@@ -521,10 +549,20 @@ impl Store {
         let high = self.state.high.checked_add(1).ok_or(StoreError::Invalid)?;
         candidate.revision = high;
         candidate.validate().map_err(|_| StoreError::Invalid)?;
-        if !crate::subscription::valid_node_ids(&current, &candidate, refresh) {
+        if !crate::subscription::valid_node_ids(
+            &current,
+            &candidate,
+            matches!(mode, trial::Mode::Refresh),
+        ) {
             return Err(StoreError::Invalid);
         }
         let bytes = encode(&candidate)?;
+        let pending = State {
+            high,
+            pending: true,
+            ..self.state
+        }
+        .for_mode(mode, &bytes)?;
         // Last lease/deadline check before the first durable mutation.
         // Once started, finish the existing crash-safe write sequence.
         if !admit() {
@@ -532,10 +570,7 @@ impl Store {
         }
         self.publish(State { high, ..self.state })?;
         self.replace(SLOTS[usize::from(!self.state.slot)], &bytes)?;
-        self.publish(State {
-            pending: true,
-            ..self.state
-        })?;
+        self.publish(pending)?;
         Ok(high)
     }
 
@@ -555,6 +590,7 @@ impl Store {
     }
 
     fn finish(&mut self, revision: u64, confirm: bool) -> Result<()> {
+        self.ordinary()?;
         if self.poisoned {
             return Err(StoreError::Io);
         }

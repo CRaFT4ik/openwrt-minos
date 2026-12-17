@@ -124,13 +124,28 @@ pub struct Proposal {
     expires: Duration,
 }
 pub struct Confirmed {
-    pub(crate) candidate: Document,
+    proposal: Proposal,
 }
 impl Confirmed {
+    pub(crate) fn summary(&self) -> &Summary {
+        self.proposal.summary()
+    }
+    pub(crate) fn revalidate(self, end: Duration) -> Result<Document, Error> {
+        self.recheck(end, read)
+    }
+    fn recheck(
+        self,
+        end: Duration,
+        capture: impl FnOnce(&Choices) -> Result<Record, Error>,
+    ) -> Result<Document, Error> {
+        Ok(self.proposal.fresh(end, capture)?.candidate)
+    }
     /// Count only. The controller must revalidate the destination and assign a
     /// new revision under writer exclusion before considering this candidate.
     pub fn enabled_listeners(&self) -> usize {
-        self.candidate
+        self.proposal
+            .record
+            .candidate
             .listeners
             .iter()
             .filter(|l| l.enabled)
@@ -171,6 +186,23 @@ impl Proposal {
         {
             return Err(Error::Consent);
         }
+        let current = self.fresh(self.expires, recheck)?;
+        Ok(Confirmed {
+            proposal: Proposal {
+                record: current,
+                ..self
+            },
+        })
+    }
+    fn fresh(
+        &self,
+        end: Duration,
+        recheck: impl FnOnce(&Choices) -> Result<Record, Error>,
+    ) -> Result<Record, Error> {
+        let until = self.expires.min(end);
+        if clock()? >= until {
+            return Err(Error::Expired);
+        }
         let current = recheck(&self.choices).map_err(|_| Error::Changed)?;
         if self.record.evidence != current.evidence
             || self.record.summary != current.summary
@@ -179,12 +211,10 @@ impl Proposal {
         {
             return Err(Error::Changed);
         }
-        if clock()? >= self.expires {
+        if clock()? >= until {
             return Err(Error::Expired);
         }
-        Ok(Confirmed {
-            candidate: current.candidate,
-        })
+        Ok(current)
     }
 }
 

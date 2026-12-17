@@ -1747,6 +1747,6 @@ fn adoption_methods_require_owner_and_tab_and_never_consume_target_revisions() {
     );
     assert_eq!(
         t.invoke(Method::Propose, A, B, proposal),
-        Err(Error::Conflict)
+        Ok(json!({"id":A,"base_revision":"0","state":"checking"}))
     );
 }

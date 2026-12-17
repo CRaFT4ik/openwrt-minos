@@ -14,6 +14,7 @@ fn jobs(phase: Phase) -> Jobs {
     let expires = now().unwrap() + REVIEW;
     Jobs {
         active: Some(Job {
+            next: 1,
             scope: SCOPE,
             id: ID.into(),
             expires,
@@ -24,8 +25,11 @@ fn jobs(phase: Phase) -> Jobs {
     }
 }
 fn call(j: &mut Jobs, m: Method, p: Value) -> Result<Value, Error> {
-    let reply = j.request(m, SCOPE, p.to_string().as_bytes(), now()? + REVIEW)?;
+    let reply = j.request(m, SCOPE, p.to_string().as_bytes(), now()? + REVIEW, 1)?;
     let wire = serde_json::to_string(&reply).unwrap();
+    if let Some(ticket) = json!(reply)["ticket"].as_str() {
+        assert!(!format!("{reply:?}").contains(ticket));
+    }
     for secret in ["private-token", "probe.invalid", "sample-", "br-dkr"] {
         assert!(!wire.contains(secret));
     }
@@ -79,15 +83,14 @@ fn cancelled_or_expired_reader_cannot_repopulate_the_slot_or_spawn_another_worke
     let next =
         json!({"id":OTHER,"base_revision":"0","dns":"system","bridges":"effective","health":null});
     for how in 0..3 {
-        let (p, c) = service_fixture(Bridges::Effective);
-        let summary = p.summary().clone();
+        let (_, c) = service_fixture(Bridges::Effective);
         let mut j = jobs(Phase::Confirming);
         let (sender, receiver) = mpsc::channel();
         j.worker = Some(std::thread::spawn(move || {
             receiver.recv().unwrap();
             Ok(Phase::Prepared {
-                _candidate: Box::new(c),
-                summary,
+                confirmed: Box::new(c),
+                ticket: OTHER.into(),
             })
         }));
         let expires = j.wake(now().unwrap()).unwrap();
@@ -108,6 +111,8 @@ fn cancelled_or_expired_reader_cannot_repopulate_the_slot_or_spawn_another_worke
         if how == 2 {
             let r = call(&mut j, Method::Proposal, key()).unwrap();
             assert_eq!(r["state"], "prepared");
+            assert!(token(r["ticket"].as_str()).is_ok());
+            assert_ne!(r["ticket"], ID);
             assert!(r.get("review_id").is_none());
             assert_eq!(r["summary"]["sections"], 38);
             j.prune(expires);
@@ -130,4 +135,70 @@ fn response_must_match_warning_impacts_and_method() {
         assert!(!state.valid(Method::Proposal));
         state.summary = original;
     }
+}
+
+#[test]
+fn prepared_ticket_is_bound_to_owner_generation_and_time_and_consumed_once() {
+    use crate::service::trial::Start;
+    let prepared = || {
+        let (_, c) = service_fixture(Bridges::Effective);
+        jobs(Phase::Prepared {
+            confirmed: Box::new(c),
+            ticket: OTHER.into(),
+        })
+    };
+    let start = || Start {
+        id: ID.into(),
+        base_revision: "0".into(),
+        ticket: OTHER.into(),
+    };
+    let end = now().unwrap() + Duration::from_secs(5);
+    let mut j = prepared();
+    assert!(j.consume([4; 32], &start(), 1, end).is_err());
+    assert!(j
+        .consume(
+            SCOPE,
+            &Start {
+                id: OTHER.into(),
+                ..start()
+            },
+            1,
+            end
+        )
+        .is_err());
+    assert!(j
+        .consume(
+            SCOPE,
+            &Start {
+                base_revision: "1".into(),
+                ..start()
+            },
+            1,
+            end
+        )
+        .is_err());
+    assert!(j
+        .consume(
+            SCOPE,
+            &Start {
+                ticket: ID.into(),
+                ..start()
+            },
+            1,
+            end
+        )
+        .is_err());
+    assert!(j.consume(SCOPE, &start(), 1, Duration::ZERO).is_err());
+    let (_, deadline) = j.consume(SCOPE, &start(), 1, end).unwrap();
+    assert_eq!(deadline, end);
+    assert!(j.consume(SCOPE, &start(), 1, end).is_err());
+    let mut j = prepared();
+    assert!(j.consume(SCOPE, &start(), 2, end).is_err());
+    assert!(j.consume(SCOPE, &start(), 1, end).is_err());
+    let mut j = prepared();
+    call(&mut j, Method::Discard, key()).unwrap();
+    assert!(j.consume(SCOPE, &start(), 1, end).is_err());
+    let mut j = prepared();
+    j.prune(end + REVIEW);
+    assert!(j.consume(SCOPE, &start(), 1, end).is_err());
 }

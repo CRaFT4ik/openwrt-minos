@@ -4,6 +4,7 @@ mod activation;
 mod adoption;
 mod events;
 pub(crate) mod reconnect;
+pub(crate) mod trial;
 pub use reconnect::RecoveryStatus;
 pub(crate) mod runner;
 pub(crate) use activation::Authority;
@@ -504,12 +505,15 @@ impl Controller {
         match method {
             Method::Propose | Method::Proposal | Method::Approve | Method::Discard => {
                 let owner = scope.ok_or(Denied)?;
-                if d.revision != 0 || self.store.refresh_next(&d).map_err(|_| Uncertain)? != Some(1)
-                {
-                    self.proposals.clear();
-                    return Err(Conflict);
-                }
-                self.proposals.request(method, owner, payload, end)
+                let next = match self.store.first_revision() {
+                    Ok(generation) => generation,
+                    Err(StoreError::Conflict) => {
+                        self.proposals.clear();
+                        return Err(Conflict);
+                    }
+                    Err(_) => return Err(Uncertain),
+                };
+                self.proposals.request(method, owner, payload, end, next)
             }
             Method::Migration => {
                 let _: Empty = decode(payload)?;

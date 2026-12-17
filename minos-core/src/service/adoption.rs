@@ -101,7 +101,7 @@ enum State {
     Discarded,
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Progress {
     id: String,
@@ -113,6 +113,16 @@ pub struct Progress {
     reason: Option<Fault>,
     #[serde(skip_serializing_if = "Option::is_none")]
     review_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    ticket: Option<String>,
+}
+impl std::fmt::Debug for Progress {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Progress")
+            .field("state", &self.state)
+            .field("reason", &self.reason)
+            .finish_non_exhaustive()
+    }
 }
 impl Progress {
     pub(super) fn valid(&self, m: Method) -> bool {
@@ -131,6 +141,11 @@ impl Progress {
                 .review_id
                 .as_deref()
                 .is_none_or(|v| token(Some(v)).is_ok())
+            && (self.state == State::Prepared) == self.ticket.is_some()
+            && self
+                .ticket
+                .as_deref()
+                .is_none_or(|v| token(Some(v)).is_ok() && v != self.id)
             && (self.state == State::Failed) == self.reason.is_some()
             && matches!(self.state, State::Review | State::Prepared) == self.summary.is_some()
             && self.summary.as_ref().is_none_or(|s| {
@@ -169,12 +184,13 @@ enum Phase {
     Review(Box<Proposal>, String),
     Confirming,
     Prepared {
-        _candidate: Box<Confirmed>,
-        summary: Summary,
+        confirmed: Box<Confirmed>,
+        ticket: String,
     },
     Failed(Fault),
 }
 struct Job {
+    next: u64,
     scope: Scope,
     id: String,
     expires: Duration,
@@ -190,6 +206,7 @@ impl Job {
             summary: None,
             reason: None,
             review_id: None,
+            ticket: None,
         };
         if method != Method::Discard {
             r.state = match &self.phase {
@@ -200,8 +217,9 @@ impl Job {
                     State::Review
                 }
                 Phase::Confirming => State::Confirming,
-                Phase::Prepared { summary, .. } => {
-                    r.summary = Some(summary.clone());
+                Phase::Prepared { confirmed, ticket } => {
+                    r.summary = Some(confirmed.summary().clone());
+                    r.ticket = Some(ticket.clone());
                     State::Prepared
                 }
                 Phase::Failed(e) => {
@@ -224,6 +242,10 @@ fn capture(c: Choices) -> Result<Phase, Fault> {
 fn review(p: Proposal) -> Result<Phase, Fault> {
     // A client-chosen id cannot authorize approval of a new proposal after
     // restart, even if a stale browser submits the same operation twice.
+    Ok(Phase::Review(Box::new(p), fresh_nonce()?))
+}
+
+fn fresh_nonce() -> Result<String, Fault> {
     let mut random = [0; 16];
     std::fs::File::open("/dev/urandom")
         .and_then(|mut f| f.read_exact(&mut random))
@@ -231,10 +253,7 @@ fn review(p: Proposal) -> Result<Phase, Fault> {
     if random == [0; 16] {
         return Err(Fault::Source);
     }
-    Ok(Phase::Review(
-        Box::new(p),
-        format!("{:032x}", u128::from_be_bytes(random)),
-    ))
+    Ok(format!("{:032x}", u128::from_be_bytes(random)))
 }
 
 type Worker = JoinHandle<Result<Phase, Fault>>;
@@ -295,15 +314,45 @@ impl Jobs {
             .filter(|j| j.scope == scope && j.id == id)
             .ok_or(ExpiredEdit)
     }
+    fn refresh(&mut self, at: Duration, next: u64) {
+        if self.active.as_ref().is_some_and(|job| job.next != next) {
+            self.clear()
+        }
+        self.prune(at);
+    }
+
+    pub(super) fn consume(
+        &mut self,
+        scope: Scope,
+        start: &super::trial::Start,
+        next: u64,
+        end: Duration,
+    ) -> Result<(Box<Confirmed>, Duration), Error> {
+        let at = now()?;
+        self.refresh(at, next);
+        let job = self.current(scope, &start.id, &start.base_revision)?;
+        let Phase::Prepared { ticket, .. } = &job.phase else {
+            return Err(ExpiredEdit);
+        };
+        if ticket != &start.ticket || at >= end {
+            return Err(ExpiredEdit);
+        }
+        let job = self.active.take().ok_or(ExpiredEdit)?;
+        let Phase::Prepared { confirmed, .. } = job.phase else {
+            unreachable!()
+        };
+        Ok((confirmed, job.expires.min(end)))
+    }
     pub(super) fn request(
         &mut self,
         method: Method,
         scope: Scope,
         payload: &[u8],
         end: Duration,
+        next: u64,
     ) -> Result<Reply, Error> {
         let at = now()?;
-        self.prune(at);
+        self.refresh(at, next);
         if at >= end {
             return Err(Unavailable);
         }
@@ -321,6 +370,7 @@ impl Jobs {
                     return Err(Busy);
                 }
                 let job = Job {
+                    next,
                     scope,
                     id: r.id.clone(),
                     expires: at + REVIEW,
@@ -353,7 +403,7 @@ impl Jobs {
                 if a.review_id != *nonce {
                     return Err(ExpiredEdit);
                 }
-                let summary = p.summary().clone();
+                let summary = p.summary();
                 if !a.reviewed
                     || a.exposure != (summary.exposed != 0)
                     || a.wider != (summary.widened != 0)
@@ -372,9 +422,13 @@ impl Jobs {
                 let reply = job.reply(method)?;
                 let worker = Builder::new().spawn(move || {
                     let confirmed = p.confirm(consent)?;
+                    let ticket = fresh_nonce()?;
+                    if ticket == a.id || ticket == a.review_id {
+                        return Err(Fault::Source);
+                    }
                     Ok(Phase::Prepared {
-                        _candidate: Box::new(confirmed),
-                        summary,
+                        confirmed: Box::new(confirmed),
+                        ticket,
                     })
                 });
                 match worker {

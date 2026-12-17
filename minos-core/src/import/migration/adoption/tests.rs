@@ -137,7 +137,7 @@ fn exact_private_proposal_and_explicit_exposure_acknowledgement() {
             assert!(!text.contains(secret));
         }
         let confirmed = p.finish(consent(), |c| fixture.build(c)).unwrap();
-        let doc = confirmed.candidate;
+        let doc = confirmed.proposal.record.candidate;
         assert_eq!(doc.default_dns, "legacy");
         assert_eq!(doc.acls.iter().filter(|a| !a.enabled).count(), 3);
         assert_eq!(
@@ -330,7 +330,7 @@ fn explicit_resolver_selection_retains_the_original_doh_and_saved_review() {
                 |c| f.build(c),
             )
             .unwrap();
-        let mut d = approved.candidate;
+        let mut d = approved.proposal.record.candidate;
         assert_eq!(select_dns(&mut d, selected), Ok(count));
         assert_eq!(d.default_dns, "local");
         assert_eq!(d.dns.len(), 2);
@@ -350,4 +350,36 @@ pub(crate) fn service_fixture(bridges: Bridges) -> (Proposal, Confirmed) {
         .finish(consent(), |c| f.build(c))
         .unwrap();
     (stale, confirmed)
+}
+
+#[test]
+fn rechecking_approved_import_detects_private_drift_and_expiry() {
+    let f = Fixture::default();
+    let approve = || {
+        f.proposal(choices(Bridges::Effective))
+            .finish(consent(), |c| f.build(c))
+            .unwrap()
+    };
+    let end = clock().unwrap() + Duration::from_secs(30);
+    assert!(matches!(
+        approve().recheck(Duration::ZERO, |_| panic!()),
+        Err(Error::Expired)
+    ));
+    assert!(matches!(
+        approve().recheck(end, |c| {
+            let mut record = f.build(c)?;
+            record.candidate.subscriptions[0].url = "https://secret.invalid/different".into();
+            Ok(record)
+        }),
+        Err(Error::Changed)
+    ));
+    let changed = Fixture {
+        text: UCI.replace("private-token", "changed"),
+        ..Default::default()
+    };
+    assert!(matches!(
+        approve().recheck(end, |c| changed.build(c)),
+        Err(Error::Changed)
+    ));
+    assert!(approve().recheck(end, |c| f.build(c)).is_ok());
 }
