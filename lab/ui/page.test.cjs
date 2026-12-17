@@ -2113,6 +2113,72 @@ test('owner setup DNS changing to System after cancellation needs a fresh review
 	assert.equal(Object.hasOwn(second,'local_doh'),false);
 });
 
+for(const stage of ['setup_review','setup_poll','setup_finish']) {
+	test('owner setup DNS explicit refusal permits fresh correction after '+stage,async t=>{
+		const {p,panel}=await startOwner(t);
+		await p.clock.install();
+		await p.evaluate(stage=>{
+			const reply=ownerReply;
+			let refused=false;
+			window.ownerReply=(method,body)=>{
+				if(method===stage && !refused) {
+					refused=true;
+					return {error:'unsupported_dns'};
+				}
+				const response=reply(method,body);
+				if(refused && method==='setup_poll') response.result.review='b'.repeat(32);
+				return response;
+			};
+		},stage);
+		const mode=panel.getByLabel('DNS при запуске');
+		const ports=panel.getByLabel('Порты https-dns-proxy');
+		const ip=panel.getByLabel('IP-адрес сервера');
+		const wan=panel.getByLabel(/Изменить автозапуск WAN/);
+		const confirm=button(panel,'Подтвердить запуск после перезагрузки');
+		async function approve() {
+			await wan.check();
+			await confirm.click();
+			await p.clock.runFor(650);
+		}
+		await mode.selectOption('local_doh');
+		await ports.fill('5055, 5099');
+		await ip.fill('209.0.0.4');
+		await requestOwnerPlan(panel);
+		await p.clock.runFor(650);
+		if(stage==='setup_finish') await approve();
+		const message=panel.getByText(/План не сохранён\. Проверьте DNS\./);
+		await message.waitFor();
+		await p.clock.runFor(1500);
+		await poll(p);
+		assert.match(await message.innerText(),/https-dns-proxy.*dnsmasq/);
+		assert.doesNotMatch(await panel.innerText(),/Результат записи неизвестен|План сохранён/);
+		assert.equal(await mode.inputValue(),'local_doh');
+		assert.equal(await ports.inputValue(),'5055, 5099');
+		assert.equal(await ip.inputValue(),'');
+		assert.equal(await panel.getByLabel('HTTPS-адрес проверки').inputValue(),'');
+		assert.equal(await panel.getByLabel(/Исключительное управление/).isChecked(),false);
+		assert.ok(await confirm.isHidden());
+		const steps=['setup_review','setup_poll','setup_confirm','setup_finish'];
+		const prior=steps.slice(0,steps.indexOf(stage)+1);
+		const requests=()=>p.evaluate(()=>calls.filter(c=>c.method.startsWith('setup_')));
+		assert.deepEqual((await requests()).map(c=>c.method),prior);
+		await ports.fill('5055, 5053');
+		await requestOwnerPlan(panel);
+		await p.clock.runFor(650);
+		assert.ok(await confirm.isDisabled());
+		assert.equal(await wan.isChecked(),false);
+		await approve();
+		await panel.getByText(/План сохранён/).waitFor();
+		const all=await requests();
+		assert.deepEqual(all.map(c=>c.method),[...prior,...steps]);
+		const [review,,consent,finish]=all.slice(prior.length).map(c=>JSON.parse(c.args[1]));
+		assert.notEqual(review.operation,JSON.parse(all[0].args[1]).operation);
+		assert.deepEqual(review.local_doh,['127.0.0.1:5055','127.0.0.1:5053']);
+		assert.equal(consent.review,'b'.repeat(32));
+		assert.deepEqual(finish,{operation:review.operation,review:consent.review});
+	});
+}
+
 test('owner setup requires fresh authority, explicit WAN consent and a single finish', async t=>{
 	const {p,panel,confirm}=await prepareOwner(t);
 	await confirm.click();
