@@ -9,7 +9,7 @@
 **Tech Stack:** Rust, procfs, OpenWrt, LuCI.
 
 ### Task 1. Bind expected listener ports to observed Xray processes
-- [ ] Targeted tests for absent, duplicate, borrowed, stale and wrong bindings and arguments, mixed UDP and HTTP cases.
-- [ ] Implement bounded socket observation and read-only inventory integration. Use fixed profile paths only.
-- [ ] Exercise real Xray on isolated guest and LuCI.
-- [ ] QA and independent architecture review before merge.
+- [x] Targeted tests for absent, duplicate, borrowed, stale and wrong bindings and arguments, mixed UDP and HTTP cases.
+- [x] Implement bounded socket observation and read-only inventory integration. Use fixed profile paths only.
+- [x] Exercise real Xray on isolated guest and LuCI.
+- [x] QA and independent architecture review before merge.
