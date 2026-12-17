@@ -31,13 +31,18 @@
 		}
 	},
 	"minos-apply": {
-		"description": "Submit an approved Minos policy edit or request a connection retry or approve migration preparation",
+		"description": "Submit an approved Minos policy edit or request a connection retry or manage a migration trial",
 		"write": {
 			"ubus": {
 				"minos": [
 					"submit",
 					"reconnect",
-					"approve"
+					"approve",
+					"trial_ready",
+					"trial_start",
+					"trial_poll",
+					"trial_finish",
+					"trial_cancel"
 				]
 			}
 		}

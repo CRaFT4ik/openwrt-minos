@@ -1750,3 +1750,47 @@ fn adoption_methods_require_owner_and_tab_and_never_consume_target_revisions() {
         Ok(json!({"id":A,"base_revision":"0","state":"checking"}))
     );
 }
+
+#[test]
+fn external_runtime_cannot_grant_a_trial_or_accept_source_material() {
+    let t = Temp::new();
+    let _g = t.start(Lab(Prepared::Guarded));
+    let before = t.status().unwrap();
+    let id = A;
+    let key = json!({"id":id,"base_revision":"0","ticket":B});
+    for m in [
+        Method::TrialReady,
+        Method::TrialStart,
+        Method::TrialPoll,
+        Method::TrialFinish,
+        Method::TrialCancel,
+    ] {
+        assert_eq!(call(&t.0, m, None, None, "{}").unwrap_err(), Error::Denied);
+        assert_eq!(
+            t.invoke(m, A, B, json!({"candidate":"secret"})),
+            Err(Error::Malformed)
+        );
+    }
+    assert_eq!(
+        t.invoke(Method::TrialReady, A, B, json!({})),
+        Ok(json!({"enabled":false}))
+    );
+    assert_eq!(
+        t.invoke(Method::TrialStart, A, B, key.clone()),
+        Err(Error::Unavailable)
+    );
+    let mut wrong = key;
+    wrong["ticket"] = json!("0".repeat(32));
+    assert_eq!(
+        t.invoke(Method::TrialStart, A, B, wrong),
+        Err(Error::Malformed)
+    );
+    for m in [Method::TrialCancel, Method::TrialPoll] {
+        assert_eq!(t.invoke(m, A, B, json!({"id":id})), Err(Error::ExpiredEdit));
+    }
+    assert_eq!(
+        t.invoke(Method::TrialFinish, A, B, json!({"id":id,"confirmation":B})),
+        Err(Error::ExpiredEdit)
+    );
+    assert_eq!(before, t.status().unwrap());
+}

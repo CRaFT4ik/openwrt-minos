@@ -125,12 +125,20 @@ pub struct Proposal {
 }
 pub struct Confirmed {
     proposal: Proposal,
+    #[cfg(test)]
+    fixture: Option<TestCapture>,
 }
+#[cfg(test)]
+type TestCapture = fn(&Choices) -> Result<Record, Error>;
 impl Confirmed {
     pub(crate) fn summary(&self) -> &Summary {
         self.proposal.summary()
     }
     pub(crate) fn revalidate(self, end: Duration) -> Result<Document, Error> {
+        #[cfg(test)]
+        if let Some(capture) = self.fixture {
+            return self.recheck(end, capture);
+        }
         self.recheck(end, read)
     }
     fn recheck(
@@ -188,6 +196,8 @@ impl Proposal {
         }
         let current = self.fresh(self.expires, recheck)?;
         Ok(Confirmed {
+            #[cfg(test)]
+            fixture: None,
             proposal: Proposal {
                 record: current,
                 ..self

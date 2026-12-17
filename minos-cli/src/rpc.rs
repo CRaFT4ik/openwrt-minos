@@ -13,7 +13,7 @@ const MAX_INPUT: usize = 8192;
 
 fn methods() -> Value {
     let edit = json!({"tab":"String","payload":"String"});
-    json!({"status":{},"events":{},"site":{},"resolver":{},"recovery":{},"migration":{},"jobs":{"payload":"String"},"catalog":{"payload":"String"},"review":edit,"cancel":edit,"submit":edit,"reconnect":edit,"propose":edit,"proposal":edit,"approve":edit,"discard":edit})
+    json!({"status":{},"events":{},"site":{},"resolver":{},"recovery":{},"migration":{},"jobs":{"payload":"String"},"catalog":{"payload":"String"},"review":edit,"cancel":edit,"submit":edit,"reconnect":edit,"propose":edit,"proposal":edit,"approve":edit,"discard":edit,"trial_ready":edit,"trial_start":edit,"trial_poll":edit,"trial_finish":edit,"trial_cancel":edit})
 }
 
 // rpcd supplies the session as reserved metadata. It is never in the
@@ -120,6 +120,11 @@ pub fn rpcd() -> ExitCode {
                 Some("proposal") => Method::Proposal,
                 Some("approve") => Method::Approve,
                 Some("discard") => Method::Discard,
+                Some("trial_ready") => Method::TrialReady,
+                Some("trial_start") => Method::TrialStart,
+                Some("trial_poll") => Method::TrialPoll,
+                Some("trial_finish") => Method::TrialFinish,
+                Some("trial_cancel") => Method::TrialCancel,
                 Some("reconnect") => Method::Reconnect,
                 Some("catalog") => Method::Catalog,
                 Some("review") => Method::Review,

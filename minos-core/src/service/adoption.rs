@@ -245,7 +245,7 @@ fn review(p: Proposal) -> Result<Phase, Fault> {
     Ok(Phase::Review(Box::new(p), fresh_nonce()?))
 }
 
-fn fresh_nonce() -> Result<String, Fault> {
+pub(super) fn fresh_nonce() -> Result<String, Fault> {
     let mut random = [0; 16];
     std::fs::File::open("/dev/urandom")
         .and_then(|mut f| f.read_exact(&mut random))
@@ -271,6 +271,20 @@ impl Drop for Jobs {
     }
 }
 impl Jobs {
+    #[cfg(test)]
+    pub(super) fn fixture(&mut self, scope: Scope, id: String, ticket: String, next: u64) {
+        let (_, c) = crate::import::migration::adoption::service_fixture(Bridges::Effective);
+        self.active = Some(Job {
+            scope,
+            id,
+            next,
+            expires: now().unwrap() + REVIEW,
+            phase: Phase::Prepared {
+                confirmed: Box::new(c),
+                ticket,
+            },
+        });
+    }
     pub(super) fn clear(&mut self) {
         self.active = None;
     }

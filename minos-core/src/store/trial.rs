@@ -102,6 +102,9 @@ impl Trial {
     pub(crate) fn matches(&self, bytes: &[u8]) -> bool {
         matches!(self.state.format,Format::TrialV1(a) if manifest(self.revision(),bytes)==Ok(a.manifest))
     }
+    pub(crate) fn verify(&self, s: &Store) -> Result<()> {
+        self.check(s).map(drop)
+    }
     fn check(&self, s: &Store) -> Result<Anchor> {
         if self.state != s.state || !Arc::ptr_eq(&self.writer, &s.schedule_lock) {
             return Err(StoreError::Conflict);
@@ -203,11 +206,10 @@ impl Store {
         self.publish(next)
     }
     /// Only the service can attest completed external reconciliation.
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn close_trial(&mut self, receipt: crate::service::trial::Reconciled) -> Result<()> {
         let due = receipt.checked();
         due.check(self)?;
-        if due.outcome() == Outcome::Pending {
+        if due.outcome() == Outcome::Pending || !receipt.fresh() {
             return Err(StoreError::Conflict);
         }
         self.publish(State {

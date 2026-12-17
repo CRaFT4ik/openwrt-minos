@@ -157,6 +157,11 @@ pub fn call(
         Method::Proposal => 13,
         Method::Approve => 14,
         Method::Discard => 15,
+        Method::TrialReady => 16,
+        Method::TrialStart => 17,
+        Method::TrialPoll => 18,
+        Method::TrialFinish => 19,
+        Method::TrialCancel => 20,
         Method::Reconnect => 10,
     });
     if !matches!(
@@ -250,6 +255,8 @@ fn decode_reply(method: Method, bytes: &[u8]) -> Result<Reply, Error> {
         (Method::Recovery, Reply::Recovery(state)) => state.valid(),
         (Method::Migration, Reply::Migration(report)) => report.valid(),
         (_, Reply::Proposal(progress)) => progress.valid(method),
+        (Method::TrialReady, Reply::TrialReady { .. }) => true,
+        (_, Reply::Trial(progress)) => progress.valid(method),
         (Method::Reconnect, Reply::Queued { queued }) => *queued,
         (Method::Review, Reply::Review(review)) => review.valid(),
         (Method::Cancel, Reply::Cancelled {}) => true,
@@ -281,7 +288,7 @@ impl Job {
             [9, body @ ..] => (Method::Recovery, None, body),
             [11, body @ ..] => (Method::Migration, None, body),
             [4, body @ ..] => (Method::Events, None, body),
-            [id @ (1..=3 | 10 | 12..=15), rest @ ..] if rest.len() >= 32 => {
+            [id @ (1..=3 | 10 | 12..=20), rest @ ..] if rest.len() >= 32 => {
                 let method = match id {
                     1 => Method::Review,
                     2 => Method::Cancel,
@@ -290,6 +297,11 @@ impl Job {
                     13 => Method::Proposal,
                     14 => Method::Approve,
                     15 => Method::Discard,
+                    16 => Method::TrialReady,
+                    17 => Method::TrialStart,
+                    18 => Method::TrialPoll,
+                    19 => Method::TrialFinish,
+                    20 => Method::TrialCancel,
                     _ => Method::Submit,
                 };
                 let scope: Scope = rest[..32].try_into().map_err(|_| Denied)?;
@@ -398,7 +410,19 @@ impl Server {
                     .map(|e| e.expires)
                     .chain(controller.proposals.wake(at))
                     .min();
-                if !controller.uncertain
+                if let Some(due) = controller.trials.wake(at) {
+                    if due <= at || shutdown.load(Ordering::Acquire) {
+                        let queued = occupied.swap(true, Ordering::AcqRel);
+                        controller.drive_trial(&shutdown);
+                        if !queued {
+                            occupied.store(false, Ordering::Release)
+                        }
+                        continue;
+                    }
+                    // Condvar waits use monotonic time on Linux. Bound their
+                    // duration so clock_boottime expiry survives suspend.
+                    wake = Some(due.min(at + Duration::from_secs(1)));
+                } else if !controller.uncertain
                     && !shutdown.load(Ordering::Acquire)
                     && (controller.runtime.periodic_observation()
                         || controller.runtime.recovery_pending())
@@ -429,9 +453,15 @@ impl Server {
                     let Ok(job) = rx.recv() else { break };
                     job
                 };
+                if shutdown.load(Ordering::Acquire) {
+                    break;
+                }
                 let result = controller.handle(job.method, job.scope, &job.body, job.end);
                 occupied.store(false, Ordering::Release);
                 respond(&job.stream, result)
+            }
+            if controller.trials.busy() {
+                controller.drive_trial(&shutdown)
             }
             Ok::<_, Error>(())
         })?;

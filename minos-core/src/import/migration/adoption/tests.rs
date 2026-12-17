@@ -345,10 +345,11 @@ pub(crate) fn service_fixture(bridges: Bridges) -> (Proposal, Confirmed) {
     let mut stale = f.proposal(choices(bridges));
     // Exercise the real async failure path without consulting the test host.
     stale.expires = Duration::ZERO;
-    let confirmed = f
+    let mut confirmed = f
         .proposal(choices(bridges))
         .finish(consent(), |c| f.build(c))
         .unwrap();
+    confirmed.fixture = Some(|c| Fixture::default().build(c));
     (stale, confirmed)
 }
 

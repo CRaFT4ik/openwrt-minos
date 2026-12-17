@@ -48,6 +48,11 @@ pub enum Method {
     Proposal,
     Approve,
     Discard,
+    TrialReady,
+    TrialStart,
+    TrialPoll,
+    TrialFinish,
+    TrialCancel,
     Reconnect,
     Jobs,
     Catalog,
@@ -263,6 +268,10 @@ pub enum Reply {
     Recovery(RecoveryStatus),
     Migration(crate::import::migration::Report),
     Proposal(Box<adoption::Progress>),
+    TrialReady {
+        enabled: bool,
+    },
+    Trial(trial::Progress),
     Queued {
         queued: bool,
     },
@@ -292,6 +301,7 @@ struct Controller {
     resolver: crate::dns::path::Cache,
     migration: crate::import::migration::Cache,
     proposals: adoption::Jobs,
+    trials: trial::Trials,
     store: Store,
     runtime: Box<dyn Runtime>,
     edits: HashMap<Scope, Entry>,
@@ -305,6 +315,14 @@ pub(crate) fn source(doc: &Document) -> Result<[u8; 32], Error> {
 }
 impl Controller {
     fn new(store: Store, runtime: impl Runtime) -> Result<Self, Error> {
+        Self::with_provider(store, runtime, None)
+    }
+    fn with_provider(
+        mut store: Store,
+        runtime: impl Runtime,
+        provider: Option<Box<dyn trial::Provider>>,
+    ) -> Result<Self, Error> {
+        let trials = trial::Trials::recover(&mut store, provider)?;
         store.check_selection().map_err(|_| Uncertain)?;
         store.check_confirmed().map_err(|e| {
             if e == StoreError::Conflict {
@@ -328,11 +346,13 @@ impl Controller {
             resolver: Default::default(),
             migration: Default::default(),
             proposals: Default::default(),
+            trials,
         })
     }
     fn prune(&mut self, at: Duration) {
         self.edits.retain(|_, r| at < r.expires);
         self.proposals.prune(at);
+        self.trials.prune(at);
     }
     fn tick(&mut self, deadline: Duration) {
         if !self.runtime.recovery_pending() {
@@ -379,6 +399,19 @@ impl Controller {
             return Ok(Reply::Events {
                 events: self.history.snapshot(),
             });
+        }
+        if matches!(
+            method,
+            Method::TrialReady
+                | Method::TrialStart
+                | Method::TrialPoll
+                | Method::TrialFinish
+                | Method::TrialCancel
+        ) {
+            return self.trial_request(method, scope.ok_or(Denied)?, payload, end);
+        }
+        if self.trials.busy() {
+            return Err(Busy);
         }
         if self.uncertain {
             return Err(Uncertain);
@@ -642,7 +675,13 @@ impl Controller {
                     revision: revision.to_string(),
                 })
             }
-            Method::Cancel | Method::Events => unreachable!(),
+            Method::Cancel
+            | Method::Events
+            | Method::TrialReady
+            | Method::TrialStart
+            | Method::TrialPoll
+            | Method::TrialFinish
+            | Method::TrialCancel => unreachable!(),
         }
     }
 }
