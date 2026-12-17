@@ -9,7 +9,7 @@
 **Tech Stack:** Rust, OpenWrt UCI, LuCI, rpcd.
 
 ### Task 1. Read installed configuration without changing it
-- [ ] Exercise realistic UCI with reordered fields, unsupported options, lists and duplicate keys, missing and malformed data.
-- [ ] Add read-only migration inventory to ordinary daemon and LuCI. Never substitute expected routing for running state.
-- [ ] Verify on isolated OpenWrt and in browser, include failure and permission cases.
-- [ ] Obtain independent QA and quality review before merge.
+- [x] Exercise realistic UCI with reordered fields, unsupported options, lists and duplicate keys, missing and malformed data.
+- [x] Add read-only migration inventory to ordinary daemon and LuCI. Never substitute expected routing for running state.
+- [x] Verify on isolated OpenWrt and in browser, include failure and permission cases.
+- [x] Obtain independent QA and quality review before merge.
