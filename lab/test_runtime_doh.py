@@ -322,7 +322,7 @@ def main(kernel, image, *args, browser_action=None, lease_action=None):
             print("SAMPLE WAN DNS", counts, flush=True)
             if counts["udp53"] or counts["tcp53"]:
                 print("SAMPLE plain DNS",wan.request("dns_plain_questions"),flush=True)
-            check_dns(counts, 3 if fixture else 1)
+            check_dns(counts, 1 if lease_action and boot >= 3 else 3)
 
         checkpoint_action = None
         subsequent = [] if fixture else [(check, b'TEST=> doh')]
