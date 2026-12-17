@@ -1,5 +1,8 @@
 //! On-demand fixed-source UCI inventory. No runtime, preview or candidate
 //! is returned. Only the aggregate report survives the worker.
+mod owners;
+#[cfg(test)]
+mod owners_tests;
 mod parity;
 #[cfg(test)]
 mod parity_tests;
@@ -48,6 +51,17 @@ enum Routing {
     Different,
     Matched,
 }
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum Sockets {
+    Unchecked,
+    Unavailable,
+    Missing,
+    Different,
+    Observed,
+    Wildcard6,
+    Disabled,
+}
 type Tags = std::collections::BTreeMap<String, String>;
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -56,6 +70,7 @@ pub struct Report {
     state: State,
     reason: Reason,
     routing: Routing,
+    sockets: Sockets,
     sections: usize,
     nodes: usize,
     profiles: usize,
@@ -73,6 +88,7 @@ impl Report {
             state,
             reason,
             routing: Routing::Unchecked,
+            sockets: Sockets::Unchecked,
             sections: 0,
             nodes: 0,
             profiles: 0,
@@ -99,12 +115,14 @@ impl Report {
     }
     #[cfg(test)]
     fn inspect(revision: u64, rows: Vec<Section>) -> Self {
-        Self::assess(revision, rows, |_, _, _| Routing::Missing)
+        Self::assess(revision, rows, |_, _, _| {
+            (Routing::Missing, Sockets::Unavailable)
+        })
     }
     fn assess(
         revision: u64,
         mut rows: Vec<Section>,
-        compare: impl FnOnce(&Document, &Tags, Option<&Fragment>) -> Routing,
+        compare: impl FnOnce(&Document, &Tags, Option<&Fragment>) -> (Routing, Sockets),
     ) -> Self {
         let tags = rows
             .iter()
@@ -137,7 +155,7 @@ impl Report {
         match result {
             Err(e) => r.failed(e),
             Ok(_) if r.unknown != 0 || r.mapped != r.sections => r.failed(Unsupported),
-            Ok((doc, fragment)) => r.routing = compare(&doc, &tags, fragment.as_ref()),
+            Ok((doc, fragment)) => (r.routing, r.sockets) = compare(&doc, &tags, fragment.as_ref()),
         }
         r
     }
@@ -147,6 +165,7 @@ impl Report {
             .parse::<u64>()
             .is_ok_and(|r| r.to_string() == self.revision)
             || (self.state == State::Observed) == (self.routing == Routing::Unchecked)
+            || (self.state == State::Observed) == (self.sockets == Sockets::Unchecked)
             || self.sections > 4096
             || self.mapped > self.sections
             || self.unknown > self.sections - self.mapped

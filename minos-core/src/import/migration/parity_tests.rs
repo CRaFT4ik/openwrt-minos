@@ -23,7 +23,10 @@ fn inspect(text: &str, generated: &[u8]) -> Report {
     let (raw, export) = capture(text);
     let rows = source::sections(raw, &serde_json::to_vec(&export).unwrap()).unwrap();
     Report::assess(5, rows, |doc, tags, fragment| {
-        parity::compare(doc, tags, fragment, generated)
+        (
+            parity::compare(doc, tags, fragment, generated),
+            Sockets::Unavailable,
+        )
     })
 }
 fn compare(v: &Value) -> Routing {
