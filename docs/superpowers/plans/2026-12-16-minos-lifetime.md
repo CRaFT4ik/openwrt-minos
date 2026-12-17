@@ -9,7 +9,7 @@
 **Tech Stack:** Rust, Linux, Xray.
 
 ### Task 1. Couple Xray lifetime to the owning controller
-- [ ] Reproduce surviving listeners or child at parent death without isolated features. Ensure child runs normally while controller is alive.
-- [ ] Eliminate the feature-specific lifetime switch and validate executable metadata.
-- [ ] Confirm real Xray listener closes under abrupt supervisor death in a disposable network.
-- [ ] Independent QA and architecture review.
+- [x] Reproduce surviving listeners or child at parent death without isolated features. Ensure child runs normally while controller is alive.
+- [x] Eliminate the feature-specific lifetime switch and validate executable metadata.
+- [x] Confirm real Xray listener closes under abrupt supervisor death in a disposable network.
+- [x] Independent QA and architecture review.
