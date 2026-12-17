@@ -262,8 +262,8 @@ test('migration inventory reads only on demand and drops stale or malformed coun
 	await section.locator('summary').click({timeout:1500});
 	await section.getByText(/Узлы · 1/).waitFor({timeout:1500});
 	assert.match(await section.innerText(),/Файл маршрутизации Xray не найден/);
-	for (const [sockets,label] of [['observed',/Порты принадлежат ожидаемым процессам Xray/],
-		['wildcard6',/IPv6.*IPv4/],['missing',/Нет ожидаемого порта/],
+	for (const [sockets,label] of [['observed',/TCP-порты принадлежат ожидаемым процессам Xray/],
+		['wildcard6',/IPv6.*IPv4/],['missing',/Нет ожидаемого TCP-порта/],
 		['different',/Проверьте адреса и владельцев/],['unavailable',/Не удалось проверить владельцев/],
 		['disabled',/Нет включённых локальных прокси/]]) {
 		await p.evaluate(s=>inventory.sockets=s,sockets);
