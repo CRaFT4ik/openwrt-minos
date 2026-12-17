@@ -319,15 +319,16 @@ impl Receipt {
         &self,
         scope: Scope,
         policy: &Policy,
-        bytes: &[u8],
+        first: &[u8],
         read: &mut crate::topology::Inspection<'_>,
-        routes: impl FnOnce() -> std::io::Result<()>,
+        after_routes: impl FnOnce() -> std::io::Result<Vec<u8>>,
     ) -> std::io::Result<Nft> {
         let epoch = self.1.as_ref().ok_or(std::io::ErrorKind::InvalidData)?;
-        Self::reopen(&self.0, scope, bytes).map_err(|_| std::io::ErrorKind::InvalidData)?;
         read.check(epoch)?;
-        routes()?;
-        let state = super::observe(policy, Some((&self.0, scope)))
+        let second = after_routes()?;
+        // assess verifies the installed receipt independently in both
+        // complete rulesets, including table handles and exact scope.
+        let state = super::assess(policy, Some((&self.0, scope)), first, &second)
             .map_err(|_| std::io::ErrorKind::InvalidData)?;
         read.check(epoch)?;
         Ok(state)
@@ -768,6 +769,52 @@ mod tests {
                     json!([{"match":{"op":"==","left":{"meta":{"key": key}},"right": group}}]);
                 assert_eq!(check_interfaces(rule.to_vec(), &expr).is_ok(), group == 123);
             }
+        }
+    }
+
+    #[test]
+    fn live_views_each_require_the_exact_table_and_matching_foreign_rules() {
+        let listing = json!({"nftables":[
+            {"metainfo":{"version":"1.1.3","release_name":"lab","json_schema_version":1}},
+            {"table":{"family":"inet","name":"minos","handle":1,"comment":format!("minos-{}", "1".repeat(64))}},
+            {"chain":{"family":"inet","table":"minos","name":"pre","handle":1,"type":"filter","hook":"prerouting","prio":-150,"policy":"accept"}},
+            {"rule":{"family":"inet","table":"minos","chain":"pre","handle":2,"expr":[
+                {"match":{"op":"!=","left":{"meta":{"key":"iifname"}},"right":"lo"}},
+                {"mangle":{"key":{"meta":{"key":"mark"}},"value":{"&":[{"meta":{"key":"mark"}},4177526783u32]}}}
+            ]}}
+        ]});
+        let scope = Scope {
+            boot: [1; 16],
+            generation: 1,
+        };
+        let digest = Snapshot::parse(listing.to_string().as_bytes(), false)
+            .unwrap()
+            .digest(scope);
+        let mut full = listing;
+        full["nftables"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"table":{"family":"inet","name":"fw4","handle":4}}));
+        let check = |first: &Value, second: &Value| {
+            let (mut e, _sock, epoch) = Evidence::controlled_watch(Default::default());
+            let receipt = Receipt(digest, Some(epoch.clone()));
+            e.inspect(&epoch, |r| {
+                receipt.inspect_live(
+                    scope,
+                    &Policy::default(),
+                    first.to_string().as_bytes(),
+                    r,
+                    || Ok(second.to_string().into_bytes()),
+                )
+            })
+            .is_ok()
+        };
+        assert!(check(&full, &full));
+        for (index, key) in [(1usize, "table"), (3, "rule"), (4, "table")] {
+            let mut changed = full.clone();
+            changed["nftables"][index][key]["handle"] = json!(12);
+            assert!(!check(&full, &changed));
+            assert!(!check(&changed, &full));
         }
     }
 

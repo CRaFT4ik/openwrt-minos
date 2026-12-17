@@ -29,6 +29,9 @@ impl<'a> Nft<'a> {
     pub(super) fn submitted(&self) -> bool {
         self.submitted
     }
+    pub(super) fn ruleset(&self) -> Result<Vec<u8>> {
+        self.invoke(&["-nj", "list", "ruleset"], "", false)
+    }
     fn invoke(&self, args: &[&str], input: &str, write: bool) -> Result<Vec<u8>> {
         groups::check_names().map_err(|_| Error::Conflict)?;
         self.writer.check().map_err(|_| Error::Changed)?;

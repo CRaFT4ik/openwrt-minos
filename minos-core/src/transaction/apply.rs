@@ -544,13 +544,16 @@ impl Machine {
             }
         };
         let previous = live.receipt.as_ref().map(|(r, k)| (r, *k));
-        verified(Receipt::check_pinned(
-            plan,
-            scope,
-            &mut Nft::new(&self.log.writer),
-            &mut live.e,
-            previous,
-        ))?;
+        verified(
+            Receipt::route_postflight(
+                plan,
+                scope,
+                &mut Nft::new(&self.log.writer),
+                &mut live.e,
+                previous,
+            )?
+            .check(),
+        )?;
         if !cold {
             self.log
                 .change(Change::Transfer(Some(request.authority.store())))?;
@@ -958,13 +961,11 @@ impl Live {
                         && k.boot == log.boot()
                         && g.proof.as_ref().is_some_and(|p| p.receipt == r.bytes()),
                 )?;
-                r.inspect_live(
-                    *k,
-                    &g.policy,
-                    &verified(Nft::new(&log.writer).readback())?,
-                    read,
-                    || complete(log, t),
-                )?
+                let nft = Nft::new(&log.writer);
+                r.inspect_live(*k, &g.policy, &verified(nft.ruleset())?, read, || {
+                    complete(log, t)?;
+                    verified(nft.ruleset())
+                })?
             } else {
                 verified(firewall::observe(&g.policy, None))?
             };
