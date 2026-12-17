@@ -37,6 +37,7 @@ async function open(t, { width = 1100, missing = '', mode = '', secure = false }
 	await p.addScriptTag({ path: asset('luci.js') });
 	const sources = {
 		'minos/adoption.js': fs.existsSync(app+'minos/adoption.js') ? fs.readFileSync(app+'minos/adoption.js','utf8') : '',
+		'minos/trial.js': fs.existsSync(app+'minos/trial.js') ? fs.readFileSync(app+'minos/trial.js','utf8') : '',
 		'view/minos/overview.js': fs.readFileSync(app + 'view/minos/overview.js', 'utf8'),
 		'minos/overview.js': fs.readFileSync(app + 'minos/overview.js', 'utf8'),
 		'minos/access.js': fs.existsSync(app+'minos/access.js') ? fs.readFileSync(app+'minos/access.js','utf8') : '',
@@ -69,6 +70,8 @@ async function open(t, { width = 1100, missing = '', mode = '', secure = false }
 			if (method === 'site') return window.siteReply();
 			if (method === 'resolver') return window.resolverReply();
 			if (method === 'migration') return {result:window.inventory};
+			if (method.startsWith('trial_'))
+				return window.trialRpc?.(method,JSON.parse(args[1])) || {result:{enabled:false}};
 			if (['propose','proposal','discard','approve'].includes(method))
 				return window.proposals(method,JSON.parse(args[1]));
 			if (method === 'recovery') return window.retryReport?.() || {error:'unavailable'};
@@ -266,6 +269,103 @@ test('adoption accepts only a distinct private preparation ticket and never echo
 		await ok.click();
 		await a.getByText(ticket==='d'.repeat(32)?/Проект подтверждён/:/Повторите проверку/).waitFor();
 		if(ticket)assert.ok(!(await a.innerHTML()).includes(ticket));
+	}
+});
+
+async function trialPanel(t,mode='') {
+	const [p,a]=await adoptionPanel(t);
+	p.setDefaultTimeout(7500);
+	await p.evaluate(mode=>{
+		window.trialMode=mode;
+		window.trialRpc=(method,body)=>{
+			if(method==='trial_ready')return {result:{enabled:trialMode!=='disabled'}};
+			if(body.id!==plan.id)throw Error('wrong id');
+			const answer=state=>({result:{id:body.id,state}});
+			switch(method){
+			case 'trial_start':
+				window.stage='testing';
+				window.beginBody=body;
+				if(trialMode==='lost')throw Error('lost');
+				return answer('starting');
+			case 'trial_poll':
+				if(stage!=='testing')return answer(stage);
+				const v=answer('testing');
+				v.result.remaining=trialMode==='late'?0:105;
+				v.result.confirmation='e'.repeat(32);
+				if(trialMode==='mismatch')v.result.id='4'.repeat(32);
+				return v;
+			case 'trial_finish':
+				window.finalBody=body;
+				window.stage='committed';
+				snapshot.revision='1';
+				if(trialMode==='lost')throw Error('lost');
+				return answer('committing');
+			case 'trial_cancel':
+				window.stage='restored';
+				return answer('restoring');
+			default:throw Error('unexpected method');
+			}
+		};
+	},mode);
+	await button(a,'Проверить настройки').click();
+	const ok=button(a,'Подтвердить проект');
+	await ok.waitFor();
+	for(const c of await a.getByRole('checkbox').all())await c.check();
+	await ok.click();
+	await a.getByText(/Проект подтверждён/).waitFor();
+	const panel=p.locator('#minos-trial');
+	const start=button(a,'Начать пробный переход');
+	if(mode!=='disabled')await start.click({timeout:2000});
+	return {p,panel,start};
+}
+
+test('trial stays unavailable when the daemon has no verified owner', async t=>{
+	const {p,start}=await trialPanel(t,'disabled');
+	await p.waitForFunction(()=>calls.some(c=>c.method==='trial_ready'),null,{timeout:1500});
+	assert.ok(await start.isHidden());
+	assert.equal(await p.evaluate(()=>calls.some(c=>c.method==='trial_start')),false);
+});
+
+test('trial recovers lost start and finish replies without repeating writes',async t=>{
+	const {p,panel}=await trialPanel(t,'lost');
+	const confirm=button(panel,'Оставить Minos');
+	await confirm.waitFor();
+	assert.ok(await confirm.isDisabled());
+	assert.ok(await panel.evaluate(el=>el.scrollWidth<=el.clientWidth+1));
+	await poll(p);
+	assert.ok(await confirm.isDisabled());
+	await panel.getByRole('checkbox').check();
+	await confirm.click();
+	await panel.getByText(/Minos включён/).first().waitFor();
+	const {id,begin,finish,methods,tabs}=await p.evaluate(()=>({
+		id:plan.id,begin:beginBody,finish:finalBody,methods:calls.map(c=>c.method),
+		tabs:calls.filter(c=>c.method.startsWith('trial_')||c.method==='approve').map(c=>c.args[0])
+	}));
+	assert.deepEqual(begin,{id,base_revision:'0',ticket:'c'.repeat(32)});
+	assert.deepEqual(finish,{id,confirmation:'e'.repeat(32)});
+	assert.equal(new Set(tabs).size,1);
+	for(const m of ['trial_start','trial_finish'])assert.equal(methods.filter(v=>v===m).length,1);
+	assert.ok(!methods.includes('submit'));
+	const html=await panel.innerHTML();
+	for(const secret of [id,begin.ticket,finish.confirmation])assert.ok(!html.includes(secret));
+});
+
+test('trial restores without consent and never commits when cancelled',async t=>{
+	const {p,panel}=await trialPanel(t);
+	await button(panel,'Вернуть PassWall2').click();
+	await panel.getByText(/PassWall2 восстановлен/).first().waitFor();
+	assert.deepEqual(await p.evaluate(()=>calls.filter(c=>['trial_cancel','trial_finish'].includes(c.method))
+		.map(c=>c.method)),['trial_cancel']);
+});
+
+test('trial ignores cross-job evidence and expired testing replies',async t=>{
+	for(const mode of ['mismatch','late']){
+		const {p,panel}=await trialPanel(t,mode);
+		await p.waitForFunction(()=>calls.some(c=>c.method==='trial_poll'));
+		await p.waitForTimeout(100);
+		const ok=button(panel,'Оставить Minos');
+		assert.ok(await ok.isHidden() || await ok.isDisabled());
+		assert.equal(await p.evaluate(()=>calls.some(c=>c.method==='trial_finish')),false);
 	}
 });
 
