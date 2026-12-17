@@ -209,6 +209,9 @@ function sitePanel() {
 			!['absent','observed','unsupported','unavailable'].includes(d.state) ||
 			!count(d.endpoints,1024) || !count(d.publications,512) || !count(d.dormant,1) ||
 			(!observed && (d.endpoints || d.publications || d.dormant)) ||
+			(d.state==='absent' && d.bridges) || (d.publications && !d.endpoints) ||
+			(observed && (d.bridges>d.endpoints || (d.endpoints && !d.bridges))) ||
+			(r.state==='observed' && (d.bridges || (!observed && d.state!=='absent'))) ||
 			r.blockers.length>issues.size || new Set(r.blockers).size!==r.blockers.length || r.blockers.some(key=>!issues.has(key)) ||
 			!acceleration.has(r.offload) || !count(d.bridges,1024) ||
 			!count(d.selectors,65536) || !count(d.matched,d.selectors) ||

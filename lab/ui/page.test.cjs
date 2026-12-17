@@ -399,6 +399,18 @@ test('site preflight distinguishes Docker endpoints from bridge selectors and dr
 	assert.doesNotMatch(await section.innerText(),/Опубликовано портов/);
 });
 
+test('site preflight rejects contradictory Docker readiness',async t=>{
+	const [p,section]=await sitePanel(t);
+	await section.locator('summary').click({timeout:1500});
+	for (const patch of [{state:'unavailable',bridges:0},{state:'absent',bridges:3},{state:'observed',bridges:3,publications:2}]) {
+		await p.evaluate(patch=>Object.assign(report,{state:'observed',offload:'clear',blockers:[],
+			docker:{selectors:0,matched:0,endpoints:0,publications:0,dormant:0,...patch}}),patch);
+		await poll(p);
+		assert.match(await section.innerText(),/Нет актуальных данных/);
+		assert.doesNotMatch(await section.innerText(),/Опубликовано портов|Наблюдение завершено/);
+	}
+});
+
 test('site preflight drops positive DSA status when WAN loses its lease',async t=>{
 	const [p,section]=await sitePanel(t);
 	await p.evaluate(()=>{
@@ -448,7 +460,8 @@ test('site preflight does not recommend disabling an unknown offload setting',as
 
 test('site preflight applies backend limits before accepting a complete report',async t=>{
 	const [p,section]=await sitePanel(t);
-	await p.evaluate(()=>Object.assign(report,{state:'observed',offload:'clear',blockers:[]}));
+	await p.evaluate(()=>Object.assign(report,{state:'observed',offload:'clear',blockers:[],
+		docker:{state:'observed',bridges:0,endpoints:0,selectors:0,matched:0,dormant:1,publications:0}}));
 	await section.locator('summary').click();
 	await section.getByText(/Наблюдение завершено/).waitFor();
 	for(const patch of [{lan:{kind:'unknown'}},{wan:{ports:1025}},{docker:{bridges:1025}},{docker:{selectors:65537}}]){
