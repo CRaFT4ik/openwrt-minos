@@ -4,6 +4,7 @@
 'require rpc';
 'require minos.overview as overview';
 'require minos.access as accessPanel';
+'require minos.adoption as adoption';
 
 const access = rpc.declare({
 	object: 'session', method: 'access', params: ['scope', 'object', 'function'], reject: true
@@ -14,6 +15,8 @@ const recovery = rpc.declare({ object:'minos',method:'recovery',reject:true });
 const reconnect = rpc.declare({ object:'minos',method:'reconnect',params:['tab','payload'],reject:true });
 const resolver = rpc.declare({ object:'minos', method:'resolver', reject:true });
 const migration = rpc.declare({ object:'minos', method:'migration', reject:true });
+const preparation = Object.fromEntries(['propose','proposal','approve','discard'].map(method =>
+	[method,rpc.declare({object:'minos',method,params:['tab','payload'],reject:true})]));
 const site = rpc.declare({ object: 'minos', method: 'site', reject: true });
 const jobs = rpc.declare({ object:'minos', method:'jobs', params:['payload'], reject:true });
 const catalog = rpc.declare({ object:'minos', method:'catalog', params:['payload'], reject:true });
@@ -63,7 +66,7 @@ async function request(method, ...args) {
 	try {
 		// Health checks briefly occupy the controller. Retry only explicit
 		// busy replies on reads, within the original freshness window.
-		const delays = [catalog,status,jobs,site,resolver,migration].includes(method) ? [100, 250, 500] : [];
+		const delays = [catalog,status,jobs,site,resolver,migration,preparation.proposal].includes(method) ? [100, 250, 500] : [];
 		const end = Date.now() + 5000;
 		for (let i = 0; ; i++) {
 			const remaining = end - Date.now();
@@ -596,6 +599,14 @@ return view.extend({
 		const schedules = scheduledFeeds();
 		const outage = recoveryPanel();
 		const network = sitePanel(), dns = resolverPanel(), inventory = migrationPanel();
+		const project = adoption.create({
+			edit: !!tab,
+			async authorize(methods) {
+				const rights=await Promise.all(methods.map(m=>bounded(access('ubus','minos',m))));
+				if(!rights.every(r=>r?.access===true))throw 'denied';
+			},
+			call: (method,body)=>request(preparation[method],tab,JSON.stringify(body))
+		});
 		const rowTab = tab && Array.from(window.crypto.getRandomValues(new Uint8Array(16)),
 			n => n.toString(16).padStart(2,'0')).join('');
 		const rows = accessPanel.create({
@@ -639,6 +650,7 @@ return view.extend({
 			submitting = true;
 			try {
 				rows.suspend();
+				project.update(null);
 				outage.update(null);
 				schedules.update(null); network.update(null); dns.update(null); inventory.update(null);
 				if (scope === rowTab)
@@ -658,13 +670,15 @@ return view.extend({
 				panel.update(data);
 				outage.update(data,expires);
 				rows.update(data,expires);
+				project.update(data,expires);
 				schedules.update(data); network.update(data); dns.update(data); inventory.update(data);
-				expiry = window.setTimeout(() => {panel.update(null); outage.update(null); rows.update(null,0); schedules.update(null); network.update(null); dns.update(null); inventory.update(null);}, remaining);
+				expiry = window.setTimeout(() => {panel.update(null); outage.update(null); rows.update(null,0); schedules.update(null); network.update(null); dns.update(null); inventory.update(null); project.update(null);}, remaining);
 			}
 			else {
 				panel.update(null, error);
 				outage.update(null);
 				rows.update(null,0);
+				project.update(null);
 				schedules.update(null); network.update(null); dns.update(null); inventory.update(null);
 			}
 		}
@@ -686,6 +700,6 @@ return view.extend({
 		display(initial);
 		poll.add(log.refresh, 3);
 		poll.add(refresh, 3);
-		return [E('link', { rel: 'stylesheet', href: L.resource('minos/overview.css') }), panel.node, outage.node, network.node, dns.node, inventory.node, rows.node, schedules.node, log.node];
+		return [E('link', { rel: 'stylesheet', href: L.resource('minos/overview.css') }), panel.node, outage.node, network.node, dns.node, inventory.node, project.node, rows.node, schedules.node, log.node];
 	}
 });

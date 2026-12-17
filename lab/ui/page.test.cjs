@@ -36,6 +36,7 @@ async function open(t, { width = 1100, missing = '', mode = '', secure = false }
 	await p.addStyleTag({ path: app + 'minos/overview.css' });
 	await p.addScriptTag({ path: asset('luci.js') });
 	const sources = {
+		'minos/adoption.js': fs.existsSync(app+'minos/adoption.js') ? fs.readFileSync(app+'minos/adoption.js','utf8') : '',
 		'view/minos/overview.js': fs.readFileSync(app + 'view/minos/overview.js', 'utf8'),
 		'minos/overview.js': fs.readFileSync(app + 'minos/overview.js', 'utf8'),
 		'minos/access.js': fs.existsSync(app+'minos/access.js') ? fs.readFileSync(app+'minos/access.js','utf8') : '',
@@ -68,6 +69,8 @@ async function open(t, { width = 1100, missing = '', mode = '', secure = false }
 			if (method === 'site') return window.siteReply();
 			if (method === 'resolver') return window.resolverReply();
 			if (method === 'migration') return {result:window.inventory};
+			if (['propose','proposal','discard','approve'].includes(method))
+				return window.proposals(method,JSON.parse(args[1]));
 			if (method === 'recovery') return window.retryReport?.() || {error:'unavailable'};
 			if (method === 'reconnect') return window.retryWrite(JSON.parse(args[1]));
 			if (window.accessReply && ['catalog','review','submit','cancel'].includes(method))
@@ -105,6 +108,118 @@ const button = (p,name) => p.getByRole('button',{name});
 const box = (p,name) => p.getByRole('checkbox',{name});
 const view = p => p.locator('#minos-overview');
 const poll = (p,mode='') => p.evaluate(mode => {statusMode=mode; return refresh();}, mode);
+
+async function adoptionPanel(t,missing='') {
+	const p=await open(t,{width:320,missing});
+	await p.evaluate(()=>{
+		snapshot.revision='0';
+		window.proposals=(method,b)=>{
+			const {id,base_revision}=b;
+			const reply=state=>({result:{id,base_revision,state}});
+			if(method==='propose'){
+				window.plan=b;
+				window.approved=null;
+				return reply('checking');
+			}
+			if(method==='approve'){window.approved=b;return reply('confirming');}
+			if(method==='discard')return reply('discarded');
+			const result=reply(approved?'prepared':'review').result;
+			if(!approved)result.review_id='b'.repeat(32);
+			result.summary={sections:38,nodes:8,profiles:2,rules:11,acls:5,subscriptions:1,listeners:3,
+				exposed:1,wildcard6:true,widened:1,saved_full:1,effective_full:2,local_doh:0,
+				warnings:['wildcard6','bridge_override'],dns:plan.dns,bridges:plan.bridges,health:true};
+			if(window.bad)result.id='0'.repeat(32);
+			if(window.delay)return new Promise(resolve=>{window.finish=()=>resolve({result});});
+			return {result};
+		};
+	});
+	await poll(p);
+	const a=p.locator('#minos-adoption');
+	await a.locator('summary').click();
+	await a.locator('select').last().selectOption('effective');
+	await a.locator('input[type=url]').fill('https://probe.invalid/private');
+	return [p,a];
+}
+
+test('adoption requires separate consent, scoped confirmation and never submits traffic changes',async t=>{
+	const [p,a]=await adoptionPanel(t);
+	await button(a,'Проверить настройки').click();
+	const ok=button(a,'Подтвердить проект');
+	await ok.waitFor();
+	assert.equal(await a.getByRole('checkbox').count(),3);
+	for(const c of await a.getByRole('checkbox').all()){
+		assert.ok(await ok.isDisabled());
+		await c.check();
+	}
+	assert.ok(await a.evaluate(el=>el.scrollWidth<=el.clientWidth+1));
+	await ok.click();
+	await a.getByText(/Проект подтверждён/).waitFor();
+	const [plan,accepted,methods]=await p.evaluate(()=>[plan,approved,calls.map(c=>c.method)]);
+	assert.match(plan.id,/^[0-9a-f]{32}$/);
+	assert.deepEqual(accepted,{id:plan.id,review_id:'b'.repeat(32),base_revision:'0',wider:true,reviewed:true,exposure:true});
+	assert.equal(methods.includes('submit'),false);
+	assert.ok(!(await a.innerHTML()).includes('probe.invalid'));
+	await p.evaluate(()=>snapshot.revision='9007199254740994');
+	await poll(p);
+	assert.doesNotMatch(await a.innerText(),/Проект подтверждён/);
+});
+
+test('adoption drops late results after edits and rejects mismatched operation ids',async t=>{
+	const [p,a]=await adoptionPanel(t);
+	await p.evaluate(()=>window.delay=true);
+	await button(a,'Проверить настройки').click();
+	await p.waitForFunction(()=>window.finish);
+	await a.locator('select').first().selectOption('system');
+	await p.evaluate(()=>{finish();window.delay=false;window.bad=true;});
+	await p.waitForFunction(()=>calls.some(c=>c.method==='discard'));
+	await button(a,'Проверить настройки').click();
+	await a.getByText(/Повторите проверку/).waitFor();
+	assert.equal(await a.getByRole('checkbox').count(),0);
+});
+
+test('adoption never requests a proposal without permission',async t=>{
+	const [p,a]=await adoptionPanel(t,'propose');
+	await button(a,'Проверить настройки').click();
+	await a.getByText(/Недостаточно прав/).waitFor();
+	assert.equal(await p.evaluate(()=>calls.some(c=>c.method==='propose')),false);
+});
+
+test('adoption checks scope again at approval and cannot reuse a stale review',async t=>{
+	const [p,a]=await adoptionPanel(t);
+	await button(a,'Проверить настройки').click();
+	const ok=button(a,'Подтвердить проект');
+	await ok.waitFor();
+	for(const c of await a.getByRole('checkbox').all())await c.check();
+	await p.evaluate(()=>window.revoked='proposal');
+	await ok.click();
+	await a.getByText(/Недостаточно прав/).waitFor();
+	assert.equal(await p.evaluate(()=>calls.some(c=>c.method==='approve')),false);
+	await p.evaluate(()=>{window.revoked=null;snapshot.revision='1';});
+	await poll(p);
+	assert.ok(await a.isHidden());
+});
+
+test('adoption blocks inconsistent DNS, counts, warnings and empty nonces',async t=>{
+	const [p,a]=await adoptionPanel(t);
+	await p.evaluate(()=>{
+		const original=proposals;
+		window.proposals=(m,b)=>{
+			const r=original(m,b);
+			if(m==='proposal'){
+				if(window.invalid)Object.assign(r.result.summary,window.invalid);
+				else r.result.review_id='0'.repeat(32);
+			}
+			return r;
+		};
+	});
+	for(const patch of [{sections:65535},{nodes:55555},{local_doh:3},{warnings:[]},{exposed:0},
+		{sections:20},{warnings:['wildcard6','wildcard6','bridge_override']},null]){
+		await p.evaluate(x=>window.invalid=x,patch);
+		await button(a,'Проверить настройки').click();
+		await a.getByText(/Повторите проверку/).waitFor();
+		assert.equal(await a.getByRole('checkbox').count(),0);
+	}
+});
 
 async function accessPanel(t, options) {
 	const p = await open(t,options);

@@ -164,13 +164,19 @@ html[data-darkmode="true"] #minos-overview {
 	display: none;
 }
 
-#minos-resolver, #minos-site, #minos-jobs {
+#minos-adoption label { display:block; margin:.6rem 0; }
+#minos-adoption select, #minos-adoption input:not([type=checkbox]) {
+	display:block; width:100%; min-width:0; max-width:32rem; box-sizing:border-box;
+}
+#minos-adoption button { margin:.3rem .6rem .3rem 0; white-space:normal; }
+#minos-adoption [hidden] { display:none; }
+#minos-adoption, #minos-resolver, #minos-site, #minos-jobs {
 	max-width: 72rem;
 	margin: 1.5rem auto;
 	padding: 0 .75rem;
 	overflow-wrap: anywhere;
 }
-#minos-resolver summary, #minos-site summary, #minos-jobs summary {
+#minos-adoption summary, #minos-resolver summary, #minos-site summary, #minos-jobs summary {
 	cursor: pointer;
 	font-weight: 600;
 	padding: .8rem 0;
