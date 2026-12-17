@@ -91,9 +91,17 @@ impl Dependencies {
     }
 }
 
+pub(super) fn native_peer(d: &Document, authorized: bool) -> bool {
+    !d.kill_switch
+        && endpoint(d, authorized).is_ok()
+        && matches!(d.profiles[0].fallback, crate::model::Route::Node(_))
+}
+
+// Shape check only. Preparation always runs the guarded view. The writer
+// checks the confirmed disarm at every unguarded generation and release.
 pub(super) fn endpoint(d: &Document, authorized: bool) -> Result<std::net::SocketAddr> {
     use crate::model::{Fingerprint, NodeSettings};
-    require(authorized && d.kill_switch && d.validate().is_ok())?;
+    require(authorized && d.validate().is_ok())?;
     let [node] = d.nodes.as_slice() else {
         return Err(invalid());
     };
@@ -420,7 +428,16 @@ mod tests {
         d.profiles[0].fallback = crate::model::Route::Node("peer".into());
         assert!(endpoint(&d, true).is_ok());
         d.kill_switch = false;
-        assert!(endpoint(&d, true).is_err());
+        assert!(endpoint(&d, true).is_ok());
+        assert!(endpoint(&d, false).is_err());
+        assert!(native_peer(&d, true));
+        assert!(!native_peer(&d, false));
+        d.kill_switch = true;
+        assert!(!native_peer(&d, true));
+        d.kill_switch = false;
+        d.profiles[0].fallback = crate::model::Route::Block;
+        assert!(endpoint(&d, true).is_ok());
+        assert!(!native_peer(&d, true));
         for host in [
             "0.0.0.0",
             "127.0.0.1",

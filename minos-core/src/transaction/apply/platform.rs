@@ -383,6 +383,9 @@ impl Environment for Platform {
         )?;
         self.lease.check()
     }
+    fn native_forwarding(&self, d: &Document) -> bool {
+        self.lease.installation.is_some() && installed::native_peer(d, self.probe.is_some())
+    }
     fn allow_recovery(&self) -> bool {
         true
     }
