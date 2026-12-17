@@ -306,6 +306,11 @@ impl<S: Environment> Adapter<S> {
         self.current(doc, ticket)
     }
     pub(super) fn parked(&mut self, doc: &Document) -> Result<bool> {
+        let r = self.machine.running.as_ref().ok_or_else(invalid)?;
+        require(r.needed == [true, true])?;
+        for engine in &r.engines {
+            verified(engine.verify_parked())?;
+        }
         let before = self.machine.direct_pid(&self.safety)?;
         if before.is_some() {
             self.safety.parked_direct(doc)?;

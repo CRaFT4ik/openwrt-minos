@@ -690,10 +690,17 @@ mod tests {
     #[test]
     #[ignore = "isolated loopback namespace with MINOS_TOOLS/xray-dist"]
     fn independent_http_during_park() {
+        for protected in [true, false] {
+            check_http_park(protected);
+        }
+    }
+    #[cfg(feature = "isolated-rescue")]
+    fn check_http_park(protected: bool) {
         let assets =
             std::path::PathBuf::from(std::env::var("MINOS_TOOLS").unwrap()).join("xray-dist");
         let engine = || Supervisor::new(assets.join("xray"), assets.clone(), None).unwrap();
         let mut d = Document {
+            kill_switch: protected,
             client_vpn: false,
             ..Document::default()
         };
@@ -722,16 +729,20 @@ mod tests {
         let pid = direct.ready(true).unwrap();
         proxy(&d.listeners[0]).unwrap();
         proxy(&d.listeners[1]).unwrap();
+        assert!(local.verify_parked().is_err());
         local.park().unwrap();
+        local.verify_parked().unwrap();
         vacant_except(&[10800, 10802], &[10802]).unwrap();
         assert!(proxy(&d.listeners[0]).is_err());
         assert!(vacant_except(&[10800, 10802], &[10800]).is_err());
         proxy(&d.listeners[1]).unwrap();
         assert_eq!(direct.ready(true).unwrap(), pid);
         local.resume(|| true).unwrap();
+        assert!(local.verify_parked().is_err());
         proxy(&d.listeners[0]).unwrap();
         assert_eq!(direct.ready(true).unwrap(), pid);
         local.stop().unwrap();
+        assert!(local.verify_parked().is_err());
         assert!(direct.ready(false).is_err());
         direct.stop().unwrap();
         vacant(&[10800, 10802]).unwrap();

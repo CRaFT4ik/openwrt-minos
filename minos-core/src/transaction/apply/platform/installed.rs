@@ -362,6 +362,12 @@ mod tests {
             d.router_vpn = router;
             let tunnel = plan(&d, PeerPath::Tunnel, true).unwrap().nft_batch;
             let native = plan(&d, PeerPath::Native, true).unwrap().nft_batch;
+            assert!(native.contains("redirect to :53") && native.contains("proto-dst 853"));
+            assert!(!native.contains("chain inet minos guard "));
+            if router {
+                assert!(native.contains("meta mark & 0x4000000 != 0 return"));
+                assert!(native.contains("out ct direction reply return"));
+            }
             assert!(tunnel.contains("jump deliver_17991"));
             assert!(!native.contains("deliver_17991"));
             assert!(native.contains("dport { 17991"));

@@ -888,6 +888,12 @@ impl Supervisor {
         }
         Ok(cause)
     }
+    pub(crate) fn verify_parked(&self) -> Result<(), Fault> {
+        if self.running.is_some() || self.parked.is_none() {
+            return Err(Fault::Engine);
+        }
+        self.unchanged()
+    }
     pub(crate) fn park(&mut self) -> Result<(), Fault> {
         self.unchanged()?;
         if let Some(mut r) = self.running.take() {
@@ -895,7 +901,7 @@ impl Supervisor {
             r.process.terminate()?;
             self.parked = Some(r.candidate);
         }
-        self.parked.as_ref().map(|_| ()).ok_or(Fault::Engine)
+        self.verify_parked()
     }
     /// Reuse only the exact, previously validated configuration and pinned
     /// binary. Recheck all credentials, sockets and application probes.
