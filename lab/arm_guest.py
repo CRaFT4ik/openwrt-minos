@@ -85,7 +85,7 @@ def isolated_ports():
         yield args, fds
 
 
-def guest(kernel, image, script, checkpoint, files, *, recovery=None):
+def guest(kernel, image, script, checkpoint, files, *, recovery=None, subsequent=()):
     if os.geteuid() == 0:
         raise SystemExit("Run QEMU unprivileged")
     with tempfile.TemporaryDirectory() as work:
@@ -93,6 +93,8 @@ def guest(kernel, image, script, checkpoint, files, *, recovery=None):
         if "," in image or "," in str(disk):
             raise ValueError("commas in QEMU disk paths are unsupported")
         boots = [(script, checkpoint)]
+        if subsequent and recovery is None:
+            raise ValueError("additional boots require a disposable persistent disk")
         drive = f"file={image},format=raw,if=virtio,snapshot=on"
         if recovery is not None:
             # Only a new, private copy may be mounted writable across boots.
@@ -100,6 +102,7 @@ def guest(kernel, image, script, checkpoint, files, *, recovery=None):
             shutil.copyfile(image, clone)
             drive = f"file={clone},format=raw,if=virtio"
             boots.append(recovery)
+            boots.extend(subsequent)
         cmd = [os.environ.get("QEMU_ARM64", "qemu-system-aarch64"), "-M", "virt",
                "-cpu", "cortex-a53", "-smp", "2", "-m", "1024", "-accel", "tcg",
                "-nographic", "-vga", "none", "-no-reboot", "-kernel", kernel,

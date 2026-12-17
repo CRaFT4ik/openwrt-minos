@@ -1,6 +1,6 @@
 """Exercise the signed controller on a disposable static dual-stack ARM guest.
 
-Arguments: kernel, raw image, signed package directory, public key.
+Arguments: kernel, raw image, signed package directory, public key, optional --reboot.
 All network and owner settings below are synthetic guest prerequisites.
 """
 import sys
@@ -110,9 +110,25 @@ echo 'TEST=> running'
 """
 
 
-def main(kernel, image, feed, key):
+def main(kernel, image, feed, key, mode=None):
+    if mode not in (None, "--reboot"):
+        raise SystemExit("unknown mode")
+    first = VERIFY + """
+logread | grep -q 'minos: runtime first activation'
+cat /proc/sys/kernel/random/boot_id >/root/first-boot
+sync
+echo 'TEST=> activated'
+"""
+    again = VERIFY + """
+test -s /root/first-boot
+test "$(cat /root/first-boot)" != "$(cat /proc/sys/kernel/random/boot_id)"
+logread | grep -q 'minos: runtime recovery'
+if logread | grep -q 'minos: runtime first activation'; then exit 1; fi
+echo 'TEST=> recovered'
+"""
     guest(kernel, image, PREPARE, b"TEST=> prepared", inputs(feed, key),
-          recovery=(VERIFY, b"TEST=> running"))
+          recovery=(first, b"TEST=> activated"),
+          subsequent=[(again, b"TEST=> recovered")] if mode else [])
 
 
 if __name__ == "__main__":
