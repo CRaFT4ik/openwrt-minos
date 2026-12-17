@@ -258,7 +258,6 @@ pub struct Candidate {
     plan: Plan,
 }
 impl Candidate {
-    #[cfg(test)]
     pub(crate) fn same_static_input(&self, other: &Self) -> bool {
         self.fronts.is_empty()
             && other.fronts.is_empty()
@@ -800,6 +799,21 @@ impl Supervisor {
             return Err(Fault::Engine);
         }
         Ok(r)
+    }
+    pub(crate) fn retained_pid(
+        &mut self,
+        candidate: &Candidate,
+        synced: bool,
+    ) -> Result<u32, Fault> {
+        if self.parked.is_some()
+            || !self
+                .running
+                .as_ref()
+                .is_some_and(|r| r.candidate.same_static_input(candidate))
+        {
+            return Err(Fault::Config);
+        }
+        self.ready(synced)
     }
     pub fn ready(&mut self, synced: bool) -> Result<u32, Fault> {
         let r = self.live(synced)?;

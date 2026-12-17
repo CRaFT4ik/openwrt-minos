@@ -107,12 +107,22 @@ fn renew_selected(
     required: Option<&str>,
     synced: impl Fn() -> bool,
 ) -> Result<()> {
+    renew_after(engines, needed, required, Duration::from_secs(4), synced)
+}
+fn renew_after(
+    engines: &mut [Supervisor; 2],
+    needed: [bool; 2],
+    required: Option<&str>,
+    age: Duration,
+    synced: impl Fn() -> bool,
+) -> Result<()> {
     require(required.is_none() || needed == [true, true])?;
     let end = Instant::now() + Duration::from_secs(6);
     let before = synced();
-    let result = renew_pair(
+    let result = renew_pair_after(
         engines,
         needed,
+        age,
         |engine| verified(engine.peer_success(required)),
         |engine| verified(engine.renew_peers(end, || before)),
     );
@@ -128,9 +138,10 @@ fn renew_selected(
 }
 /// Keep both independent engines in the same cycle. Neither an early
 /// failure nor a slow companion may detach a helper from the writer.
-fn renew_pair<T: Send>(
+fn renew_pair_after<T: Send>(
     pair: &mut [T; 2],
     needed: [bool; 2],
+    age: Duration,
     stamp: impl Fn(&T) -> Result<Option<Instant>>,
     refresh: impl Fn(&mut T) -> Result<()> + Sync,
 ) -> Result<()> {
@@ -148,7 +159,7 @@ fn renew_pair<T: Send>(
         .into_iter()
         .flatten()
         .min();
-    if oldest.is_some_and(|at| at.elapsed() >= Duration::from_secs(4)) {
+    if oldest.is_some_and(|at| at.elapsed() >= age) {
         std::thread::scope(|scope| -> Result<()> {
             let other =
                 std::thread::Builder::new().spawn_scoped(scope, || refresh(&mut transit))?;
@@ -171,12 +182,57 @@ fn renew_pair<T: Send>(
 mod renewal_tests {
     use super::*;
     #[test]
+    fn disarm_rechecks_both_recent_successes() {
+        let mut pair = [false; 2];
+        renew_pair_after(
+            &mut pair,
+            [true, true],
+            Duration::ZERO,
+            |_| Ok(Some(Instant::now())),
+            |verified| {
+                *verified = true;
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(pair, [true, true]);
+        assert!(renew_pair_after(
+            &mut pair,
+            [true, true],
+            Duration::ZERO,
+            |_| Ok(Some(Instant::now())),
+            |_| Err(invalid())
+        )
+        .is_err());
+    }
+    #[test]
+    fn disarm_only_deletes_both_guard_rules() {
+        let mut policy = transit::Policy::default();
+        let owned = transit::compile(&policy, &Default::default()).unwrap().rpdb;
+        let inventory = transit::Inventory {
+            nft: transit::Nft::OwnedGuarded,
+            owned,
+            ..Default::default()
+        };
+        policy.kill_switch = false;
+        let mut plan = transit::compile(&policy, &inventory).unwrap();
+        assert!(disarm_delta(&plan));
+        plan.rpdb[0][3] = "add".into();
+        assert!(!disarm_delta(&plan));
+        plan.rpdb[0][3] = "del".into();
+        plan.undo.swap(0, 1);
+        assert!(!disarm_delta(&plan));
+        plan.undo.swap(0, 1);
+        plan.rpdb.pop();
+        assert!(!disarm_delta(&plan));
+    }
+    #[test]
     fn only_intentionally_absent_origins_are_skipped() {
         for needed in [[true, false], [false, true], [false, false]] {
             let mut origins =
                 needed.map(|active| active.then(|| Instant::now() - Duration::from_secs(5)));
             let stamp = |at: &Option<Instant>| at.map(Some).ok_or_else(invalid);
-            renew_pair(&mut origins, needed, stamp, |at| {
+            renew_pair_after(&mut origins, needed, Duration::from_secs(4), stamp, |at| {
                 *at.as_mut().expect("absent engine") = Instant::now();
                 Ok(())
             })
@@ -185,7 +241,14 @@ mod renewal_tests {
                 .iter()
                 .flatten()
                 .all(|at| at.elapsed() < Duration::from_secs(4)));
-            assert!(renew_pair(&mut origins, [true, true], stamp, |_| Ok(())).is_err());
+            assert!(renew_pair_after(
+                &mut origins,
+                [true, true],
+                Duration::from_secs(4),
+                stamp,
+                |_| Ok(())
+            )
+            .is_err());
         }
     }
     #[test]
@@ -194,28 +257,51 @@ mod renewal_tests {
         let mut pair = [old, Instant::now()];
         let same = pair;
         let stamp = |at: &Instant| Ok(Some(*at));
-        assert!(renew_pair(&mut pair, [true, true], stamp, |_| Ok(())).is_err());
+        assert!(renew_pair_after(
+            &mut pair,
+            [true, true],
+            Duration::from_secs(4),
+            stamp,
+            |_| Ok(())
+        )
+        .is_err());
         assert_eq!(pair, same);
         let complete = std::sync::atomic::AtomicU8::new(0);
-        assert!(renew_pair(&mut pair, [true, true], stamp, |at| {
-            complete.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            if *at == old {
-                return Err(invalid());
+        assert!(renew_pair_after(
+            &mut pair,
+            [true, true],
+            Duration::from_secs(4),
+            stamp,
+            |at| {
+                complete.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                if *at == old {
+                    return Err(invalid());
+                }
+                *at = Instant::now();
+                Ok(())
             }
-            *at = Instant::now();
-            Ok(())
-        })
+        )
         .is_err());
         assert_eq!(complete.load(std::sync::atomic::Ordering::SeqCst), 2);
-        renew_pair(&mut pair, [true, true], stamp, |at| {
-            *at = Instant::now();
-            Ok(())
-        })
+        renew_pair_after(
+            &mut pair,
+            [true, true],
+            Duration::from_secs(4),
+            stamp,
+            |at| {
+                *at = Instant::now();
+                Ok(())
+            },
+        )
         .unwrap();
         let recent = pair;
-        renew_pair(&mut pair, [true, true], stamp, |_| {
-            panic!("duplicate qualification")
-        })
+        renew_pair_after(
+            &mut pair,
+            [true, true],
+            Duration::from_secs(4),
+            stamp,
+            |_| panic!("duplicate qualification"),
+        )
         .unwrap();
         assert_eq!(pair, recent);
     }
@@ -238,6 +324,16 @@ struct Live {
     admission: groups::Admission,
     receipt: Option<(Receipt, Scope)>,
 }
+fn disarm_delta(plan: &transit::Plan) -> bool {
+    let rules = ["-4", "-6"].map(|family| transit::Entry::Barrier.command(family));
+    plan.undo == rules
+        && plan.rpdb
+            == rules.map(|mut cmd| {
+                cmd[3] = "del".into();
+                cmd
+            })
+}
+
 struct Running {
     engines: [Supervisor; 2],
     needed: [bool; 2],
@@ -469,6 +565,7 @@ impl Machine {
                 Stage::Guard => "guard",
                 Stage::Prepare(_) => "prepare",
                 Stage::Launch(_) => "launch",
+                Stage::Disarm(_) => "retained-disarm",
                 Stage::Peer(_, dispatch::PeerPath::Native) => "native-forwarding",
                 Stage::Peer(_, dispatch::PeerPath::Tunnel) => "resume-tunnel",
             },
@@ -484,6 +581,7 @@ impl Machine {
         )?;
         if let Stage::Prepare(ref settings)
         | Stage::Launch(ref settings)
+        | Stage::Disarm(ref settings)
         | Stage::Peer(ref settings, _) = stage
         {
             require(settings.dual_stack == i.verified.fw4_dual_stack)?;
@@ -492,6 +590,16 @@ impl Machine {
         let p = prepared.policy().clone();
         let prior = self.log.state().get(old)?;
         require(prior.policy.mask() == p.mask())?;
+        if matches!(stage, Stage::Disarm(_)) {
+            require(
+                !cold
+                    && !doc.kill_switch
+                    && prior.policy.kill_switch
+                    && prior.revision < doc.revision
+                    && self.log.writer.shield.is_some()
+                    && request.authority.store().confirmed_disarm(doc.revision),
+            )?;
+        }
         if cold {
             require(serde_json::to_vec(&prior.policy)? == serde_json::to_vec(&p)?)?;
         } else {
@@ -507,6 +615,26 @@ impl Machine {
         let active;
         let plan = match stage {
             Stage::Guard => prepared.guarded(),
+            Stage::Disarm(settings) => {
+                let [node] = doc.nodes.as_slice() else {
+                    return Err(invalid());
+                };
+                active = self.retain_pair(s, doc, prepared, settings)?;
+                require(disarm_delta(&active))?;
+                verified(request.authority.check())?;
+                fenced(&self.log, s)?;
+                let r = self.running.as_mut().ok_or_else(invalid)?;
+                renew_after(
+                    &mut r.engines,
+                    r.needed,
+                    Some(&node.id),
+                    Duration::ZERO,
+                    || s.synced(),
+                )?;
+                self.ready(s, doc)?;
+                verified(request.authority.check())?;
+                &active
+            }
             Stage::Peer(settings, path) => {
                 require(
                     !cold
@@ -652,6 +780,24 @@ impl Machine {
                 let _ = engine.stop();
             }
         }
+    }
+    fn retain_pair(
+        &mut self,
+        s: &impl Safety,
+        doc: &Document,
+        prepared: dispatch::Prepared<'_>,
+        settings: dispatch::Settings<'_>,
+    ) -> Result<transit::Plan> {
+        let r = self.running.as_mut().ok_or_else(invalid)?;
+        require(r.needed == [true, true] && self.log.writer.shield.is_some())?;
+        let bound = verified(prepared.bind_controller(
+            settings,
+            &[],
+            |n| s.resolve(n),
+            s.accepted_insecure(),
+            s.qualification(doc).as_ref(),
+        ))?;
+        verified(bound.retain_pair(&mut r.engines, r.direct.as_mut(), || s.synced()))
     }
     fn check_engines(&mut self, s: &impl Safety) -> Result<()> {
         self.engine_pids(s).map(drop)
@@ -926,6 +1072,7 @@ enum Stage<'a> {
     Guard,
     Prepare(dispatch::Settings<'a>),
     Launch(dispatch::Settings<'a>),
+    Disarm(dispatch::Settings<'a>),
     Peer(dispatch::Settings<'a>, dispatch::PeerPath),
 }
 fn scope(log: &Log, t: Target) -> Result<Scope> {

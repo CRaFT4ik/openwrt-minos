@@ -181,7 +181,6 @@ pub(super) struct Plan {
     pub url: String,
 }
 impl Plan {
-    #[cfg(test)]
     pub(super) fn same_static_input(&self, other: &Self) -> bool {
         self.url == other.url
             && self.probes.len() == other.probes.len()

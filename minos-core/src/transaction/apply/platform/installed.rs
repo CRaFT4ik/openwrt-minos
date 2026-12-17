@@ -427,6 +427,37 @@ mod tests {
         }
     }
     #[test]
+    fn retained_disarm_only_changes_protection_and_advances_revision() {
+        let mut old = node();
+        old.revision = 8;
+        old.kill_switch = true;
+        old.profiles[0].fallback = crate::model::Route::Node("peer".into());
+        let mut next = old.clone();
+        next.kill_switch = false;
+        assert!(!adapter::disarm_only(&old, &next).unwrap());
+        next.revision += 2;
+        assert!(adapter::disarm_only(&old, &next).unwrap());
+        assert!(!adapter::disarm_only(&next, &old).unwrap());
+        for mutation in 0..5 {
+            let mut other = next.clone();
+            match mutation {
+                0 => other.router_vpn = !next.router_vpn,
+                1 => other.listeners[0].port += 1,
+                2 => other.kill_switch = true,
+                3 => {
+                    let crate::model::NodeSettings::VlessRealityVision(node) =
+                        &mut other.nodes[0].settings
+                    else {
+                        panic!()
+                    };
+                    node.uuid = "12345678-1234-1234-1234-123456789abd".into();
+                }
+                _ => other.revision = 1,
+            }
+            assert!(!adapter::disarm_only(&old, &other).unwrap());
+        }
+    }
+    #[test]
     fn a_kill_switch_delta_preserves_the_exact_installed_engine_inputs() {
         let compile = |doc: &Document, url: &str| {
             let prepared = dispatch::Prepared::new(
@@ -470,6 +501,7 @@ mod tests {
                 d.kill_switch = true;
                 let guarded = compile(&d, health);
                 d.kill_switch = false;
+                d.revision += 1;
                 let disarmed = compile(&d, health);
                 assert!(guarded
                     .transit()

@@ -441,6 +441,32 @@ impl Prepared<'_> {
 }
 
 impl Bound {
+    /// Rebind only an already launched static pair. Never derive authority
+    /// from a preview or allow a missing or surplus Direct supervisor.
+    pub(crate) fn retain_pair(
+        self,
+        engines: &mut [Supervisor; 2],
+        direct: Option<&mut Supervisor>,
+        mut synced: impl FnMut() -> bool,
+    ) -> Result<Plan, Fault> {
+        let [a, b] = engines;
+        let transit = a.retained_pid(self.transit.as_ref().ok_or(Fault::Config)?, synced())?;
+        let local = b.retained_pid(self.local.as_ref().ok_or(Fault::Config)?, synced())?;
+        if transit == local {
+            return Err(Fault::Engine);
+        }
+        match (direct, self.direct) {
+            (Some(engine), Some(c)) => {
+                if [transit, local].contains(&engine.retained_pid(&c, synced())?) {
+                    return Err(Fault::Engine);
+                }
+            }
+            (None, None) => {}
+            _ => return Err(Fault::Config),
+        }
+        Ok(self.plan)
+    }
+
     /// Apply and verify before launch. Keep until previous sockets retire,
     /// then reobserve and rebind for activation. Never replay stale RPDB deltas.
     pub fn preparation(&self) -> &Plan {

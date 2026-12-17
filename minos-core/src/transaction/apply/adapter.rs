@@ -81,7 +81,25 @@ struct Ticket {
     binding: Binding,
     generation: u64,
 }
+fn protected_at(doc: &Document, revision: u64) -> Document {
+    Document {
+        revision,
+        kill_switch: true,
+        ..doc.clone()
+    }
+}
+pub(super) fn disarm_only(old: &Document, next: &Document) -> Result<bool> {
+    Ok(old.kill_switch
+        && !next.kill_switch
+        && next.revision > old.revision
+        && verified(source(old))? == verified(source(&protected_at(next, old.revision)))?)
+}
 enum Pending {
+    Disarm {
+        target: Binding,
+        previous: Ticket,
+        revision: u64,
+    },
     Activate(Binding, Ticket),
     Restore(Binding, Ticket),
 }
@@ -240,11 +258,11 @@ impl<S: Environment> Adapter<S> {
         require(observation.timely())?;
         Ok(observation)
     }
-    fn inventory(
+    fn inventory<'a>(
         &mut self,
-        doc: &Document,
+        doc: &'a Document,
         withdrawing: Option<&crate::rescue::Held>,
-    ) -> Result<()> {
+    ) -> Result<dispatch::Prepared<'a>> {
         let m = &mut self.machine;
         let s = &self.safety;
         let live = m.live.as_mut().ok_or_else(invalid)?;
@@ -259,14 +277,14 @@ impl<S: Environment> Adapter<S> {
         let prepared = verified(live.e.prepare(&live.admission, doc, intent, inv, true))?;
         let g = m.log.state().get(Incumbent)?;
         require(serde_json::to_vec(prepared.policy())? == serde_json::to_vec(&g.policy)?)?;
-        Ok(())
+        Ok(prepared)
     }
     fn stage(&mut self, phase: Preparation<'_>) -> Result<Prepared> {
         let old = self.active.take().ok_or_else(invalid)?;
         verified(phase.check())?;
         attach(&mut self.machine.log, &self.safety)?;
         self.rescue()?;
-        self.verify(phase.confirmed(), old)?;
+        let incumbent = self.verify(phase.confirmed(), old)?;
         verified(phase.check())?;
         let target = self.bind(phase.staged())?;
         let guard = phase.guarded();
@@ -274,6 +292,38 @@ impl<S: Environment> Adapter<S> {
         require(
             old.binding.plan.epoch == target.plan.epoch && target.plan.epoch == guarded.plan.epoch,
         )?;
+        // The incumbent is exactly the protected view at its original
+        // revision. Keep its actual ticket until durable selection. Never
+        // relabel a generation or publish the candidate before confirmation.
+        if self.safety.native_forwarding(phase.staged())
+            && disarm_only(phase.confirmed(), phase.staged())?
+        {
+            require(
+                old.path == dispatch::PeerPath::Tunnel
+                    && target.plan.launch
+                    && old.binding.plan == target.plan
+                    && target.plan == guarded.plan,
+            )?;
+            let prepared = self.inventory(&guard, None)?;
+            let plan = self.machine.retain_pair(
+                &self.safety,
+                &guard,
+                prepared,
+                self.safety.settings(&guard)?,
+            )?;
+            require(plan.rpdb.is_empty() && plan.undo.is_empty())?;
+            self.rescue()?;
+            self.current(phase.confirmed(), old)?;
+            require(self.bind(phase.staged())? == target)?;
+            verified(phase.check())?;
+            require(incumbent.timely())?;
+            self.pending = Some(Pending::Disarm {
+                target,
+                previous: old,
+                revision: phase.confirmed().revision,
+            });
+            return Ok(Prepared::Guarded);
+        }
         // A partial machine transition has no affirmative live proof. Do
         // not retire, disarm or overwrite it in-band. Recovery requires
         // independent rescue and explicit journal reconciliation.
@@ -304,6 +354,28 @@ impl<S: Environment> Adapter<S> {
         let binding = self.bind(doc)?;
         self.machine.log.verify_live()?;
         let reuse = match self.pending.take().ok_or_else(invalid)? {
+            Pending::Disarm {
+                target,
+                previous,
+                revision,
+            } => {
+                let authority = phase.authority();
+                require(
+                    phase.committed()
+                        && target == binding
+                        && self.safety.native_forwarding(doc)
+                        && authority.store().confirmed_disarm(doc.revision),
+                )?;
+                self.current(&protected_at(doc, revision), previous)?;
+                self.machine.stage(
+                    &self.safety,
+                    Transition { authority, doc },
+                    Stage::Disarm(self.safety.settings(doc)?),
+                )?;
+                let ticket = self.ticket(binding)?;
+                require(ticket.generation != previous.generation)?;
+                Some(ticket)
+            }
             Pending::Activate(target, guarded) => {
                 require(phase.committed() && target == binding)?;
                 require(self.ticket(guarded.binding)?.generation == guarded.generation)?;
