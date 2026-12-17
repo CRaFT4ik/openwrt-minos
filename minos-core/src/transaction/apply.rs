@@ -94,19 +94,22 @@ trait Safety {
     fn qualification(&self, _: &Document) -> Option<crate::model::Health> {
         None
     }
-    fn renew(&self, _: &Document, engines: &mut [Supervisor; 2]) -> Result<()> {
-        renew_selected(engines, None, || self.synced())
+    fn renew(&self, _: &Document, engines: &mut [Supervisor; 2], needed: [bool; 2]) -> Result<()> {
+        renew_selected(engines, needed, None, || self.synced())
     }
 }
 fn renew_selected(
     engines: &mut [Supervisor; 2],
+    needed: [bool; 2],
     required: Option<&str>,
     synced: impl Fn() -> bool,
 ) -> Result<()> {
+    require(required.is_none() || needed == [true, true])?;
     let end = Instant::now() + Duration::from_secs(6);
     let before = synced();
     let result = renew_pair(
         engines,
+        needed,
         |engine| verified(engine.peer_success(required)),
         |engine| verified(engine.renew_peers(end, || before)),
     );
@@ -124,20 +127,37 @@ fn renew_selected(
 /// failure nor a slow companion may detach a helper from the writer.
 fn renew_pair<T: Send>(
     pair: &mut [T; 2],
+    needed: [bool; 2],
     stamp: impl Fn(&T) -> Result<Option<Instant>>,
     refresh: impl Fn(&mut T) -> Result<()> + Sync,
 ) -> Result<()> {
     let [transit, local] = pair;
-    let oldest = [stamp(transit)?, stamp(local)?].into_iter().flatten().min();
+    let [mut transit, mut local] = [needed[0].then_some(transit), needed[1].then_some(local)];
+    let stamp = |engine: &Option<&mut T>| {
+        engine
+            .as_deref()
+            .map(&stamp)
+            .transpose()
+            .map(Option::flatten)
+    };
+    let refresh = |engine: &mut Option<&mut T>| engine.as_deref_mut().map_or(Ok(()), &refresh);
+    let oldest = [stamp(&transit)?, stamp(&local)?]
+        .into_iter()
+        .flatten()
+        .min();
     if oldest.is_some_and(|at| at.elapsed() >= Duration::from_secs(4)) {
         std::thread::scope(|scope| -> Result<()> {
-            let other = std::thread::Builder::new().spawn_scoped(scope, || refresh(transit))?;
-            let result = refresh(local);
+            let other =
+                std::thread::Builder::new().spawn_scoped(scope, || refresh(&mut transit))?;
+            let result = refresh(&mut local);
             other.join().map_err(|_| invalid())??;
             result
         })?;
     }
-    let oldest = [stamp(transit)?, stamp(local)?].into_iter().flatten().min();
+    let oldest = [stamp(&transit)?, stamp(&local)?]
+        .into_iter()
+        .flatten()
+        .min();
     require(
         oldest.is_none_or(|at| {
             at.elapsed() < Duration::from_secs(dispatch::ACTIVE_WINDOW_SECS.into())
@@ -148,15 +168,33 @@ fn renew_pair<T: Send>(
 mod renewal_tests {
     use super::*;
     #[test]
+    fn only_intentionally_absent_origins_are_skipped() {
+        for needed in [[true, false], [false, true], [false, false]] {
+            let mut origins =
+                needed.map(|active| active.then(|| Instant::now() - Duration::from_secs(5)));
+            let stamp = |at: &Option<Instant>| at.map(Some).ok_or_else(invalid);
+            renew_pair(&mut origins, needed, stamp, |at| {
+                *at.as_mut().expect("absent engine") = Instant::now();
+                Ok(())
+            })
+            .unwrap();
+            assert!(origins
+                .iter()
+                .flatten()
+                .all(|at| at.elapsed() < Duration::from_secs(4)));
+            assert!(renew_pair(&mut origins, [true, true], stamp, |_| Ok(())).is_err());
+        }
+    }
+    #[test]
     fn paired_renewal_joins_and_rechecks_even_the_first_result() {
         let old = Instant::now() - Duration::from_secs(10);
         let mut pair = [old, Instant::now()];
         let same = pair;
         let stamp = |at: &Instant| Ok(Some(*at));
-        assert!(renew_pair(&mut pair, stamp, |_| Ok(())).is_err());
+        assert!(renew_pair(&mut pair, [true, true], stamp, |_| Ok(())).is_err());
         assert_eq!(pair, same);
         let complete = std::sync::atomic::AtomicU8::new(0);
-        assert!(renew_pair(&mut pair, stamp, |at| {
+        assert!(renew_pair(&mut pair, [true, true], stamp, |at| {
             complete.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             if *at == old {
                 return Err(invalid());
@@ -166,13 +204,16 @@ mod renewal_tests {
         })
         .is_err());
         assert_eq!(complete.load(std::sync::atomic::Ordering::SeqCst), 2);
-        renew_pair(&mut pair, stamp, |at| {
+        renew_pair(&mut pair, [true, true], stamp, |at| {
             *at = Instant::now();
             Ok(())
         })
         .unwrap();
         let recent = pair;
-        renew_pair(&mut pair, stamp, |_| panic!("duplicate qualification")).unwrap();
+        renew_pair(&mut pair, [true, true], stamp, |_| {
+            panic!("duplicate qualification")
+        })
+        .unwrap();
         assert_eq!(pair, recent);
     }
 }

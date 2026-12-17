@@ -211,7 +211,7 @@ impl<S: Environment> Adapter<S> {
         let m = &mut self.machine;
         let s = &self.safety;
         if let Some(r) = &mut m.running {
-            s.renew(doc, &mut r.engines)?;
+            s.renew(doc, &mut r.engines, r.needed)?;
         }
         let pids = m.engine_pids(s)?;
         s.services(doc, m.running.is_some())?;
