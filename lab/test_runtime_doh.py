@@ -139,6 +139,12 @@ pidof ntpd >/dev/null
 """
 
 
+ORIGINAL_DHCP = r"""
+sed "/^$(printf '\t')option localuse '0'$/d" /etc/config/dhcp >/tmp/dhcp.compared
+test "$(sha256sum </tmp/dhcp.compared)" = "$(sha256sum </root/dhcp.original)"
+"""
+
+
 def scripts(fixture, loopback=False):
     # Reuse the exact runtime network without the usual DoH package removal.
     _, network = STATIC_STANDBY.split(PREREQUISITES + SYSTEM_DNS + INSTALL +
@@ -218,10 +224,8 @@ sed -i '1d' /root/dns.before
         check = VERIFY.replace("no_observation)", "no_observation|resolver|topology)") + r"""
 test "$(uci get dhcp.@dnsmasq[0].localuse)" = 0
 test "$(cat /etc/resolv.conf)" = "$(printf 'search lan\nnameserver 127.0.0.1\nnameserver ::1\n')"
-sed "/^$(printf '\t')option localuse '0'$/d" /etc/config/dhcp >/tmp/dhcp.compared
-test "$(sha256sum </tmp/dhcp.compared)" = "$(sha256sum </root/dhcp.original)"
 grep -q '^nameserver 198\.51\.100\.2$' /tmp/resolv.conf.d/resolv.conf.auto
-""" + PROBE
+""" + ORIGINAL_DHCP + PROBE
     return setup, check + "sha256sum -c /root/dns.before\necho 'TEST=> doh'\n"
 
 
@@ -326,7 +330,14 @@ def main(kernel, image, *args, browser_action=None, lease_action=None):
                     browser_action(lan, proc)
                 elif index == 2 and lease_action:
                     witness(proc)
+                    before = wan.request('dns')['direct']
                     lease_action.apply(lan, proc)
+                    # Check fresh upstream activity without resetting either
+                    # leak baseline at the DHCP edit or controller restart.
+                    after = wan.request('dns')['direct']
+                    direct = [a-b for a, b in zip(after, before)]
+                    if min(direct) < 1 or sum(direct) < 7:
+                        raise RuntimeError("missing DoH activity after lease and restart", direct)
                     witness(proc)
         guest(kernel, image, setup, b'TEST=> prepared', files,
               recovery=(check, b'TEST=> doh') if fixture else review,

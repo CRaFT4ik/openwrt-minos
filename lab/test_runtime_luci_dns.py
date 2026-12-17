@@ -1,7 +1,8 @@
-"""KERNEL IMAGE FEED KEY [CURL_REPO], like test_runtime_doh but commission in real LuCI.
+"""KERNEL IMAGE FEED KEY [CURL_REPO] [--lease], commission in real LuCI.
 
 Run in Debian WSL with Windows node.exe and cached Playwright + Chromium.
 NODE_PATH and CHROMIUM_PATH in the Windows environment override the lab cache.
+Append --lease to apply a static lease in LuCI, restart Minos and cold boot again.
 """
 import secrets
 import subprocess
@@ -9,7 +10,7 @@ import sys
 
 from arm_guest import until
 from luci_proxy import luci_proxy
-from test_runtime_doh import main
+from test_runtime_doh import ORIGINAL_DHCP, main
 
 
 BROWSER = r"""
@@ -20,6 +21,7 @@ const {chromium} = require(process.env.NODE_PATH ? 'playwright-core' :
 const executablePath = process.env.CHROMIUM_PATH || path.join(base,
     'ms-playwright/chromium_headless_shell-1223/chrome-headless-shell-win64/chrome-headless-shell.exe');
 const origin = process.argv[1];
+const lease = process.argv[2] === 'lease';
 if (!/^https:\/\/127\.0\.0\.1:\d+$/.test(origin)) throw Error('expected loopback');
 const sensitive = /(?:sysauth|cookie|password|authorization|session|token)\s*["']?\s*[:=]|[a-f0-9]{32,}/i;
 const clean = (text, max) => text.split('\n').map(line => sensitive.test(line) ? '[redacted]' : line)
@@ -53,7 +55,8 @@ const location = raw => {
         // Only retry a refused TCP connection on the first read.
         for (let attempt=0;;attempt++) {
             try {
-                await page.goto(origin+'/cgi-bin/luci/admin/services/minos', {waitUntil:'domcontentloaded'});
+                const path = lease ? 'network/dhcp' : 'services/minos';
+                await page.goto(origin+'/cgi-bin/luci/admin/'+path, {waitUntil:'domcontentloaded'});
                 break;
             } catch (error) {
                 if (attempt === 5 || !error.message.includes('ERR_CONNECTION_REFUSED')) throw error;
@@ -63,11 +66,34 @@ const location = raw => {
         // Bootstrap initially renders a hidden form and moves it into a modal
         // after ui.instantiateView('bootstrap.sysauth') resolves.
         const login = page.locator('input[name="luci_password"]:visible');
-        await login.or(page.locator('#minos-setup:visible')).first().waitFor();
+        await login.or(page.locator(lease ? '#cbi-dhcp:visible' : '#minos-setup:visible')).first().waitFor();
         if (await login.isVisible()) {
             await page.locator('input[name="luci_username"]').fill('root');
             await login.fill('');
             await login.press('Enter');
+        }
+        if (lease) {
+            await page.locator('.cbi-tabmenu > [data-tab="__leases__"] > a').click();
+            const hosts = page.locator('#cbi-dhcp-host');
+            await hosts.locator('button.cbi-button-add').click();
+            const dialog = page.getByRole('dialog');
+            await dialog.locator('input[id$=".name"]').fill('minos-lab-lease');
+            const ip = dialog.locator('.cbi-dropdown[id$=".ip"]');
+            await ip.click();
+            const custom = ip.locator('input.create-item-input');
+            await custom.fill('192.168.1.177');
+            await custom.press('Enter');
+            await dialog.locator('button.cbi-button-positive').click();
+            await dialog.waitFor({state:'hidden'});
+            await hosts.getByText('minos-lab-lease').first().waitFor();
+            await Promise.all([
+                page.waitForEvent('load'),
+                page.locator('.cbi-page-actions .cbi-button-apply').click()
+            ]);
+            await hosts.getByText('minos-lab-lease').first().waitFor();
+            await hosts.getByText('192.168.1.177').first().waitFor();
+            console.log('SAMPLE HTTPS LuCI DHCP static lease persisted after Save and Apply');
+            return;
         }
         await button('Проверить систему').click();
         await panel.getByLabel('DNS при запуске').selectOption('local_doh');
@@ -98,10 +124,14 @@ const location = raw => {
 """
 
 
-def commission(lan, proc):
+def browser(lan, action):
     with luci_proxy(lan) as origin:
-        if subprocess.run(["node.exe", "-e", BROWSER, origin], timeout=180).returncode:
-            raise RuntimeError("guest LuCI setup failed")
+        if subprocess.run(["node.exe", "-e", BROWSER, origin, action], timeout=180).returncode:
+            raise RuntimeError("guest LuCI action failed", action)
+
+
+def commission(lan, proc):
+    browser(lan, "setup")
     # Validate the staged disk, then let arm_guest interrupt this boot.
     marker = secrets.token_hex(16)
     command = ("test -s /etc/minos/first-install && test ! -e /etc/minos/runtime.json "
@@ -111,5 +141,69 @@ def commission(lan, proc):
     until(proc, b"\n" + marker.encode(), 25)
 
 
+class Lease:
+    @staticmethod
+    def scripts(check):
+        identity = r"""
+controller() {
+ pid=$(pidof minosd) || return 1
+ case "$pid" in ''|*[!0-9]*) return 1 ;; esac
+ test "$(readlink /proc/$pid/exe)" = /usr/sbin/minosd || return 1
+ awk -v pid="$pid" '$1 == pid && $4 == 1 && $22 > 0 {print $1, $22; ok=1} END {exit !ok}' "/proc/$pid/stat"
+}
+"""
+        first = 'set -e\n' + identity + check + r"""
+controller >/tmp/lease-owner
+cat /proc/sys/kernel/random/boot_id >/root/lease-boot
+sha256sum /etc/minos/runtime.json >/root/lease-original
+"""
+        lease = r"""
+test -z "$(uci changes dhcp)"
+test "$(uci get 'dhcp.@host[-1].name')" = minos-lab-lease
+test "$(uci get 'dhcp.@host[-1].ip')" = 192.168.1.177
+sha256sum -c /root/lease-original
+"""
+        if check.count(ORIGINAL_DHCP) != 1:
+            raise ValueError("missing first-activation DHCP check")
+        verify = check.replace(ORIGINAL_DHCP, lease + 'sha256sum -c /root/lease-saved\n')
+        restart = 'set -e\n' + identity + lease + r"""
+before=$(cat /tmp/lease-owner)
+test "$before" = "$(controller)"
+sha256sum /etc/config/dhcp >/root/lease-saved
+/etc/init.d/minos restart
+""" + verify.replace('if ubus call minos status', 'if now=$(controller) && test "$now" != "$before" && ubus call minos status') + r"""
+after=$(controller)
+test "$now" = "$after"
+test "$before" != "$after"
+echo "SAMPLE DHCP lease survived controller restart $before -> $after"
+sync
+"""
+        cold = r"""set -e
+previous=$(cat /root/lease-boot)
+current=$(cat /proc/sys/kernel/random/boot_id)
+test -n "$previous"
+test -n "$current"
+test "$previous" != "$current"
+echo "SAMPLE distinct boot after static lease"
+""" + verify
+        return first, restart, cold
+
+    @staticmethod
+    def apply(lan, proc):
+        browser(lan, "lease")
+        marker = secrets.token_hex(16)
+        command = f"sh /tmp/lease-restart && echo LEASE_OK || echo LEASE_FAILED\necho {marker}\n"
+        proc.stdin.write(command.encode())
+        proc.stdin.flush()
+        lines = until(proc, b"\n" + marker.encode(), 540)
+        for line in lines:
+            if line.startswith(b"SAMPLE "):
+                print(line.decode("ascii", "replace"), flush=True)
+        if lines.count(b"LEASE_OK") != 1 or b"LEASE_FAILED" in lines:
+            raise RuntimeError("lease restart failed", lines[-15:])
+
+
 if __name__ == "__main__":
-    main(*sys.argv[1:], browser_action=commission)
+    lease = sys.argv[-1] == "--lease"
+    main(*(sys.argv[1:-1] if lease else sys.argv[1:]), browser_action=commission,
+         lease_action=Lease if lease else None)
