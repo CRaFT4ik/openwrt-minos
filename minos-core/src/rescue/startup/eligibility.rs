@@ -24,10 +24,14 @@ pub(crate) struct Eligibility {
     pub(crate) wan_change: bool,
     pub(crate) snapshot: [u8; 32],
     pub(crate) engine: [u8; 32],
+    pub(super) config_id: [u8; 32],
     pub(super) networks: [ipnet::IpNet; 4],
 }
 
 pub(super) fn preview(mut v: Value) -> Check<bool> {
+    project_settings(&mut v)
+}
+pub(super) fn project_settings(v: &mut Value) -> Check<bool> {
     let settings = one(&v["minos_rescue"]).map_err(|_| Profile)?;
     if settings["profile"] != authority::PROFILE
         || settings["enabled"] != "0"
@@ -59,7 +63,7 @@ pub(super) fn preview(mut v: Value) -> Check<bool> {
         _ => return Err(Topology),
     };
     wan["auto"] = json!("0");
-    validate(&v).map_err(|_| Topology)?;
+    validate(v).map_err(|_| Topology)?;
     Ok(change)
 }
 
@@ -112,7 +116,7 @@ fn fresh_install() -> Check<[u8; 32]> {
     standby(Path::new(authority::ROOT), 0)
 }
 
-fn pending(dir: &Path, uid: u32) -> Check<()> {
+pub(super) fn pending(dir: &Path, uid: u32) -> Check<()> {
     if missing(dir) {
         return Ok(());
     }
@@ -131,10 +135,6 @@ fn pending(dir: &Path, uid: u32) -> Check<()> {
         }
     }
     Ok(())
-}
-fn config_stamp() -> Check<[u8; 32]> {
-    pending(Path::new("/tmp/.uci"), 0)?;
-    stamp().map_err(|_| Files)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -196,7 +196,7 @@ fn engine(pin: &Path, bin: &Path, uid: u32, end: Instant) -> Result<([u8; 32], [
     require(<[u8; 32]>::from(hash.finalize()) == expected && artifacts(pin, bin, uid)? == files)?;
     Ok((expected, files))
 }
-fn tools() -> Check<()> {
+pub(super) fn tools() -> Check<()> {
     for p in [
         "/usr",
         "/usr/bin",
@@ -216,12 +216,14 @@ fn tools() -> Check<()> {
 pub(crate) fn eligibility() -> Check<Eligibility> {
     let end = Instant::now() + Duration::from_secs(12);
     let install = fresh_install()?;
-    let config = config_stamp()?;
+    let original = edits::capture()?;
+    let config_id = original.id;
     let dependencies = crate::transaction::probe_dependencies().map_err(|_| Files)?;
     let owner = crate::transaction::identity().map_err(|_| Unavailable)?;
     tools()?;
     let value = settings().map_err(|_| Unavailable)?;
     let wan_change = preview(value.clone())?;
+    original.verify(value.clone())?;
     let pin = Path::new("/usr/share/minos/xray.sha256");
     let bin = Path::new("/usr/bin/xray");
     let (engine, files) = engine(pin, bin, 0, end).map_err(|_| Engine)?;
@@ -276,7 +278,7 @@ pub(crate) fn eligibility() -> Check<Eligibility> {
     let mut hash = Sha256::new();
     hash.update(b"minos-static-bridge-v1\0");
     hash.update(install);
-    hash.update(config);
+    hash.update(config_id);
     hash.update(engine);
     hash.update(dependencies);
     hash.update(serde_json::to_vec(&owner).map_err(|_| Unavailable)?);
@@ -295,7 +297,7 @@ pub(crate) fn eligibility() -> Check<Eligibility> {
     if crate::transaction::probe_dependencies().map_err(|_| Files)? != dependencies
         || crate::transaction::identity().map_err(|_| Unavailable)? != owner
         || fresh_install()? != install
-        || config_stamp()? != config
+        || edits::capture()?.id != config_id
         || artifacts(pin, bin, 0).map_err(|_| Engine)? != files
     {
         return Err(Unavailable);
@@ -305,6 +307,7 @@ pub(crate) fn eligibility() -> Check<Eligibility> {
         return Err(Unavailable);
     }
     Ok(Eligibility {
+        config_id,
         networks: networks.try_into().map_err(|_| Topology)?,
         wan_change,
         snapshot: hash.finalize().into(),

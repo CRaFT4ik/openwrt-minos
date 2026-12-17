@@ -11,7 +11,7 @@ fn product_profile_needs_exclusive_matching_authority() {
     profile["network"][3]["dns"] = json!(["0.0.0.0"]);
     assert!(validate(&profile).is_err());
 }
-fn fixture() -> Value {
+pub(super) fn fixture() -> Value {
     json!({
         "minos_rescue":[{".type":"rescue",".name":"main","enabled":"1","profile":"isolated-eth1-v1"}],
         "network":[

@@ -79,6 +79,7 @@ mod tests {
             wan_change: true,
             snapshot: [1; 32],
             engine: [2; 32],
+            config_id: [3; 32],
             networks: [
                 "8.8.8.1/24",
                 "2001:4860:1::1/64",

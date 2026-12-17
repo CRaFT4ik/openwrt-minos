@@ -4,6 +4,7 @@ use super::*;
 use sha2::{Digest, Sha256};
 use std::{net::Ipv4Addr, path::Path, thread};
 
+pub(crate) mod edits;
 pub(crate) mod eligibility;
 // Kept private until the controller can bind it to a one-use review.
 #[allow(dead_code)]
@@ -31,24 +32,38 @@ printf('%J',out);
 "#;
 
 fn stamp() -> Result<[u8; 32]> {
+    scan_config(
+        Path::new("/etc/config"),
+        Path::new("/tmp/.uci"),
+        0,
+        |_, _, _| {},
+    )
+}
+
+fn scan_config(
+    dir: &Path,
+    deltas: &Path,
+    uid: u32,
+    mut visit: impl FnMut(&str, &fs::Metadata, Vec<u8>),
+) -> Result<[u8; 32]> {
     let mut hash = Sha256::new();
-    for dir in ["/etc", "/etc/config"] {
-        let m = fs::symlink_metadata(dir)?;
-        require(m.is_dir() && m.uid() == 0 && m.mode() & 0o022 == 0)?;
+    for folder in [dir.parent().ok_or_else(invalid)?, dir] {
+        let m = fs::symlink_metadata(folder)?;
+        require(m.is_dir() && m.uid() == uid && m.mode() & 0o022 == 0)?;
     }
     for name in CONFIG {
-        let path = Path::new("/etc/config").join(name);
+        let path = dir.join(name);
         let m = fs::symlink_metadata(&path)?;
         require(
             m.is_file()
-                && m.uid() == 0
+                && m.uid() == uid
                 && m.nlink() == 1
                 && m.mode() & 0o022 == 0
                 && (name != "minos_rescue" || m.mode() & 0o7777 == 0o600)
                 && m.len() > 0
                 && m.len() <= 256 * 1024,
         )?;
-        match fs::symlink_metadata(Path::new("/tmp/.uci").join(name)) {
+        match fs::symlink_metadata(deltas.join(name)) {
             Ok(m) => require(m.is_file() && m.len() == 0)?,
             Err(e) if e.kind() == ErrorKind::NotFound => (),
             Err(e) => return Err(e),
@@ -71,7 +86,8 @@ fn stamp() -> Result<[u8; 32]> {
         )?;
         require(bytes.len() as u64 == m.len())?;
         hash.update(m.len().to_be_bytes());
-        hash.update(bytes);
+        hash.update(&bytes);
+        visit(name, &m, bytes);
     }
     Ok(hash.finalize().into())
 }
