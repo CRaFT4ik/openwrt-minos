@@ -28,7 +28,7 @@ def until(proc, marker, seconds):
     raise RuntimeError("guest did not reach checkpoint", marker, data[-1024:])
 
 
-def exercise(proc, checkpoint, *, interrupt=False):
+def exercise(proc, checkpoint, *, interrupt=False, after=None):
     until(proc, b"entered forwarding state", 240)
     proc.stdin.write(b"\n")
     proc.stdin.flush()
@@ -47,6 +47,8 @@ def exercise(proc, checkpoint, *, interrupt=False):
     if (log.count(b"VERIFY_OK") != 1 or b"VERIFY_FAILED" in log
             or log.count(checkpoint) != 1 or log.index(checkpoint) >= log.index(b"VERIFY_OK")):
         raise RuntimeError("guest verification failed", log[-18:])
+    if after is not None:
+        after(proc)
     if interrupt:
         # Abrupt loss of the whole guest, including its controller and RAM.
         proc.kill()
@@ -85,7 +87,8 @@ def isolated_ports():
         yield args, fds
 
 
-def guest(kernel, image, script, checkpoint, files, *, recovery=None, subsequent=()):
+def guest(kernel, image, script, checkpoint, files, *, recovery=None, subsequent=(),
+          port_factory=isolated_ports, after=None):
     if os.geteuid() == 0:
         raise SystemExit("Run QEMU unprivileged")
     with tempfile.TemporaryDirectory() as work:
@@ -119,11 +122,12 @@ def guest(kernel, image, script, checkpoint, files, *, recovery=None, subsequent
                     if not Path(path).is_file() or Path(path).is_symlink():
                         raise ValueError("expected regular file", path)
                     pack.add(path, arcname=dest)
-            with isolated_ports() as (network, fds), subprocess.Popen(
+            with port_factory() as (network, fds), subprocess.Popen(
                     [*cmd, *network], pass_fds=fds, stdin=subprocess.PIPE,
                     stdout=subprocess.PIPE, stderr=subprocess.STDOUT) as proc:
                 try:
-                    exercise(proc, marker, interrupt=index + 1 < len(boots))
+                    interrupt = index + 1 < len(boots)
+                    exercise(proc, marker, interrupt=interrupt, after=None if interrupt else after)
                 finally:
                     if proc.poll() is None:
                         proc.kill()
