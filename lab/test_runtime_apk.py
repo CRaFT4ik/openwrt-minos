@@ -22,8 +22,6 @@ sha256sum -c /tmp/network.before
 test "$(uci -q get minos_rescue.main.enabled)" = 0
 test "$(sha256sum /usr/bin/xray | cut -d' ' -f1)" = "$(cat /usr/share/minos/xray.sha256)"
 test -s /www/luci-static/resources/view/minos/overview.js
-/etc/init.d/rpcd restart
-ubus wait_for minos
 for i in $(seq 1 30);do
  ubus call minos status >/tmp/status && grep -q not_commissioned /tmp/status && break
  sleep 1

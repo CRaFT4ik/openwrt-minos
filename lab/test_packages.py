@@ -26,6 +26,7 @@ class UpgradeFiles(unittest.TestCase):
             base = Path(tmp)
             script = source.replace("/etc/minos", "./state").replace(
                 "/usr/sbin/minosd", "init_state").replace("/etc/init.d/minos", "controller")
+            script = script.replace("/etc/init.d/rpcd", "refresh")
             commands = """
 uci() {
  case "$1 $2" in
@@ -47,6 +48,7 @@ init_state() {
  mkdir state
 }
 controller() { echo "$1"; }
+refresh() { [ "$1" = reload ] && echo refresh; }
 """
             def invoke(enabled="0", rescue="0", image="", fail="0", bad="", pending="", ok=True):
                 result = sp.run(["sh", "-c", commands + script], cwd=base,
@@ -67,7 +69,7 @@ controller() { echo "$1"; }
             state.symlink_to(base)
             self.assertEqual(invoke(ok=False), [])
             state.unlink()
-            self.assertEqual(invoke(), ["init", "configure", "commit", "enable", "start"])
+            self.assertEqual(invoke(), ["init", "configure", "commit", "enable", "start", "refresh"])
             self.assertEqual(invoke(), [])
 
     def test_invalid_engine_never_yields_a_pin(self):

@@ -15,3 +15,4 @@ uci set minos.main.enabled=1
 uci commit minos
 /etc/init.d/minos enable
 /etc/init.d/minos start
+/etc/init.d/rpcd reload
