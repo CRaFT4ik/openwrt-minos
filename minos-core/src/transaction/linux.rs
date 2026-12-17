@@ -7,7 +7,7 @@ use crate::{
         netlink::{half, word},
         Error, Journal,
     },
-    topology::{self, groups::Assignment, Evidence},
+    topology::{self, groups::Assignment},
     transit::Policy,
 };
 use std::{
@@ -72,9 +72,21 @@ impl Writer {
     // cold indices under uninterrupted reservation of priorities, tables and
     // protocol 242. Kernel deletes match subsets. Even an immediate preflight
     // cannot prevent replacement by a privileged writer violating this fence.
+    #[cfg(test)]
     pub(super) fn routing(
         &self,
-        e: &mut Evidence,
+        e: &mut topology::Evidence,
+        p: &Policy,
+        links: &BTreeMap<u32, String>,
+        owned: &[usize],
+        index: usize,
+        add: bool,
+    ) -> Result<()> {
+        self.routing_checked(e.postflight()?, p, links, owned, index, add)
+    }
+    pub(super) fn routing_checked(
+        &self,
+        mut e: topology::Postflight<'_>,
         p: &Policy,
         links: &BTreeMap<u32, String>,
         owned: &[usize],
@@ -82,7 +94,7 @@ impl Writer {
         add: bool,
     ) -> Result<()> {
         self.check().map_err(|_| Changed)?;
-        e.reobserve()?;
+        e.check()?;
         let pre = Journal::partial(p, links, owned)?;
         let mut next = owned.to_vec();
         if add {

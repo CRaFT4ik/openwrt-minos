@@ -197,12 +197,64 @@ impl Receipt {
         previous: Option<(&Receipt, Scope)>,
     ) -> Result<()> {
         Self::previous(plan, scope, controller, evidence, previous)?;
-        let (tagged, _) = Self::transaction(plan, scope)?;
-        Self::verify_consumers(plan, previous)?;
-        controller.check(&tagged)?;
+        Self::dry_run(plan, scope, controller, previous, Self::verify_consumers)?;
         evidence
             .authorize(plan.seal.epoch.as_ref().ok_or(Invalid)?)
             .map_err(|_| Error::Changed)
+    }
+    fn dry_run(
+        plan: &Plan,
+        scope: Scope,
+        controller: &mut impl Controller,
+        previous: Option<(&Receipt, Scope)>,
+        verify: impl FnOnce(&Plan, Option<(&Receipt, Scope)>) -> Result<()>,
+    ) -> Result<()> {
+        let (tagged, _) = Self::transaction(plan, scope)?;
+        verify(plan, previous)?;
+        controller.check(&tagged)
+    }
+    // Read-only checks immediately before one journalled route write. The
+    // postflight resamples kernel state, netifd, offload and external owners
+    // after the last read. A dry run alone cannot authorize any mutation.
+    pub(crate) fn route_postflight<'a>(
+        plan: &Plan,
+        scope: Scope,
+        controller: &mut impl Controller,
+        evidence: &'a mut Evidence,
+        previous: Option<(&Receipt, Scope)>,
+    ) -> std::io::Result<crate::topology::Postflight<'a>> {
+        Self::route_postflight_with(
+            plan,
+            scope,
+            controller,
+            evidence,
+            previous,
+            Self::verify_consumers,
+        )
+    }
+    fn route_postflight_with<'a>(
+        plan: &Plan,
+        scope: Scope,
+        controller: &mut impl Controller,
+        evidence: &'a mut Evidence,
+        previous: Option<(&Receipt, Scope)>,
+        verify: impl FnOnce(&Plan, Option<(&Receipt, Scope)>) -> Result<()>,
+    ) -> std::io::Result<crate::topology::Postflight<'a>> {
+        let fail = |_| std::io::ErrorKind::InvalidData;
+        let epoch = plan
+            .seal
+            .epoch
+            .as_ref()
+            .ok_or(std::io::ErrorKind::InvalidData)?;
+        let (_, checked) = evidence.inspect(epoch, |read| {
+            Self::inspect_previous(plan, scope, controller, previous, |old| {
+                read.check(old).map_err(|_| Error::Changed)
+            })
+            .map_err(fail)?;
+            Self::dry_run(plan, scope, controller, previous, verify).map_err(fail)?;
+            Ok(())
+        })?;
+        Ok(checked)
     }
     fn verify_consumers(plan: &Plan, previous: Option<(&Receipt, Scope)>) -> Result<()> {
         crate::topology::groups::consumers(!plan.seal.clear_mask, previous.map(|(r, s)| (&r.0, s)))
@@ -215,12 +267,24 @@ impl Receipt {
         evidence: &mut Evidence,
         previous: Option<(&Receipt, Scope)>,
     ) -> Result<()> {
+        Self::inspect_previous(plan, scope, controller, previous, |epoch| {
+            evidence.authorize(epoch).map_err(|_| Error::Changed)
+        })
+    }
+    fn inspect_previous(
+        plan: &Plan,
+        scope: Scope,
+        controller: &mut impl Controller,
+        previous: Option<(&Receipt, Scope)>,
+        mut verify: impl FnMut(&Arc<()>) -> Result<()>,
+    ) -> Result<()> {
         let epoch = plan.seal.epoch.as_ref().ok_or(Invalid)?;
         require(plan.seal.previous_guard.is_some() == previous.is_some())?;
-        evidence.authorize(epoch).map_err(|_| Error::Changed)?;
+        verify(epoch)?;
         if let Some((old, old_scope)) = previous {
             require(old_scope.generation != scope.generation && old_scope.boot == scope.boot)?;
-            let state = old.reopen_pinned(old_scope, &controller.readback()?, evidence)?;
+            let state = Self::reopen(&old.0, old_scope, &controller.readback()?)?;
+            verify(old.1.as_ref().ok_or(Invalid)?)?;
             require(plan.seal.previous_guard == Some(matches!(state, Nft::OwnedGuarded)))?;
         }
         Ok(())
@@ -248,6 +312,25 @@ impl Receipt {
         Self::verify_consumers(plan, Some((&installed.0, scope)))?;
         evidence.authorize(epoch).map_err(|_| Error::Changed)?;
         Ok(installed)
+    }
+    /// Only valid inside Admission::inspect, which must succeed before
+    /// any result can be used. No public receipt or reusable stamp escapes.
+    pub(crate) fn inspect_live(
+        &self,
+        scope: Scope,
+        policy: &Policy,
+        bytes: &[u8],
+        read: &mut crate::topology::Inspection<'_>,
+        routes: impl FnOnce() -> std::io::Result<()>,
+    ) -> std::io::Result<Nft> {
+        let epoch = self.1.as_ref().ok_or(std::io::ErrorKind::InvalidData)?;
+        Self::reopen(&self.0, scope, bytes).map_err(|_| std::io::ErrorKind::InvalidData)?;
+        read.check(epoch)?;
+        routes()?;
+        let state = super::observe(policy, Some((&self.0, scope)))
+            .map_err(|_| std::io::ErrorKind::InvalidData)?;
+        read.check(epoch)?;
+        Ok(state)
     }
     /// Require the original live subscription even when JSON looks identical.
     pub fn reopen_pinned(&self, scope: Scope, list: &[u8], evidence: &mut Evidence) -> Result<Nft> {
@@ -689,9 +772,70 @@ mod tests {
     }
 
     #[test]
-    fn modified_routing_commands_cannot_pass_preflight() {
+    fn route_postflight_rescans_after_dry_run_and_before_another_write() {
+        use std::{
+            os::unix::net::UnixDatagram,
+            sync::atomic::{AtomicBool, Ordering},
+        };
+        struct DryRun {
+            events: UnixDatagram,
+            forwarding: Arc<AtomicBool>,
+            change: u8,
+            checked: bool,
+        }
+        impl Controller for DryRun {
+            fn check(&mut self, _: &str) -> Result<()> {
+                self.checked = true;
+                match self.change {
+                    1 => {
+                        self.events.send(&[1]).unwrap();
+                    }
+                    2 => self.forwarding.store(true, Ordering::SeqCst),
+                    _ => {}
+                }
+                Ok(())
+            }
+            fn commit(&mut self, _: &str) -> Result<Vec<u8>> {
+                panic!("read only")
+            }
+            fn readback(&mut self) -> Result<Vec<u8>> {
+                panic!("no predecessor")
+            }
+        }
+        for change in 0..=2 {
+            let forwarding = Arc::new(AtomicBool::new(false));
+            let (mut live, events, epoch) = Evidence::controlled_watch(forwarding.clone());
+            let mut probe = DryRun {
+                events,
+                forwarding,
+                change,
+                checked: false,
+            };
+            let (plan, scope) = plan_for(epoch);
+            let result = Receipt::route_postflight_with(
+                &plan,
+                scope,
+                &mut probe,
+                &mut live,
+                None,
+                |_, _| Ok(()),
+            );
+            assert!(probe.checked);
+            if change == 0 {
+                let mut permit = result.unwrap();
+                permit.check().unwrap();
+                probe.events.send(&[1]).unwrap();
+                assert!(permit.check().is_err());
+            } else {
+                assert!(result.is_err());
+                assert!(live.check().is_err());
+            }
+        }
+    }
+
+    fn plan_for(epoch: Arc<()>) -> (Plan, Scope) {
         let bindings = Bindings::live(
-            Arc::new(()),
+            epoch,
             BTreeMap::from([("lo".to_owned(), 1)]),
             BTreeMap::new(),
         );
@@ -699,7 +843,7 @@ mod tests {
             rules: vec![],
             l2: vec![],
         };
-        let mut plan = bindings
+        let plan = bindings
             .compile_inner(
                 &Policy::default(),
                 &Inventory::default(),
@@ -712,6 +856,11 @@ mod tests {
             boot: [1; 16],
             generation: 1,
         };
+        (plan, scope)
+    }
+    #[test]
+    fn modified_routing_commands_cannot_pass_preflight() {
+        let (mut plan, scope) = plan_for(Arc::new(()));
         Receipt::transaction(&plan, scope).unwrap();
         let original = plan.rpdb[0][3].clone();
         plan.rpdb[0][3] = "del".into();

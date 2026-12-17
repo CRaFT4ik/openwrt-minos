@@ -65,6 +65,8 @@ impl Scope {
 pub struct Watch {
     socket: OwnedFd,
     scope: Scope,
+    #[cfg(test)]
+    forwarding: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
 }
 
 impl Watch {
@@ -98,11 +100,25 @@ impl Watch {
             }
             socket
         };
-        Ok(Self { socket, scope })
+        Ok(Self {
+            socket,
+            scope,
+            #[cfg(test)]
+            forwarding: None,
+        })
     }
     /// Reject even startup events. Dropping the whole queue on failure avoids
     /// any unbounded drain. Retry only with fresh independent attestation.
     pub fn acquire(self) -> Result<Evidence> {
+        #[cfg(test)]
+        if let Some(flag) = self.forwarding.clone() {
+            return self.sample(|| {
+                Ok(Inventory {
+                    ip_forward: flag.load(std::sync::atomic::Ordering::SeqCst),
+                    ..Inventory::default()
+                })
+            });
+        }
         self.sample(observe)
     }
     fn sample(self, read: impl FnOnce() -> Result<Inventory>) -> Result<Evidence> {
@@ -308,6 +324,15 @@ mod tests {
     use std::os::unix::net::UnixDatagram;
 
     impl Evidence {
+        pub(crate) fn controlled_watch(
+            forwarding: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        ) -> (Self, UnixDatagram, std::sync::Arc<()>) {
+            let (mut watch, events) = fixture();
+            watch.forwarding = Some(forwarding);
+            let live = watch.acquire().unwrap();
+            let epoch = live.epoch.clone();
+            (live, events, epoch)
+        }
         pub(in crate::topology) fn isolated_watch() -> (Self, UnixDatagram) {
             let (watch, events) = fixture();
             (watch.sample(|| Ok(Inventory::default())).unwrap(), events)
@@ -319,6 +344,7 @@ mod tests {
         (
             Watch {
                 socket: a.into(),
+                forwarding: None,
                 scope: Scope::current().unwrap(),
             },
             b,
@@ -344,6 +370,49 @@ mod tests {
         }
     }
 
+    #[test]
+    fn bundled_read_must_check_each_epoch_and_reject_midflight_invalidations() {
+        let (mut live, _s) = Evidence::isolated_watch();
+        let other = std::sync::Arc::new(());
+        assert!(live
+            .inspect::<()>(&other, |_| panic!("incorrect epoch reached read"))
+            .is_err());
+        assert!(live.check().is_err());
+        let (mut live, _s) = Evidence::isolated_watch();
+        let epoch = live.epoch.clone();
+        assert!(live
+            .inspect::<()>(&epoch, |_| Err(std::io::ErrorKind::InvalidData.into()))
+            .is_err());
+        assert!(live.check().is_err());
+        let (mut live, _s) = Evidence::isolated_watch();
+        let epoch = live.epoch.clone();
+        assert!(live
+            .inspect(&epoch, |r| {
+                assert!(r.check(&other).is_err());
+                assert!(r.check(&epoch).is_err());
+                Ok(99)
+            })
+            .is_err());
+        let (mut live, s) = Evidence::isolated_watch();
+        let epoch = live.epoch.clone();
+        let result = live.inspect(&epoch, |r| {
+            assert!(r.check(&epoch).is_ok());
+            s.send(&[1, 2, 3]).unwrap();
+            assert!(r.check(&epoch).is_err());
+            Ok(99)
+        });
+        assert!(result.is_err());
+        assert!(live.check().is_err());
+        let (mut live, s) = Evidence::isolated_watch();
+        let epoch = live.epoch.clone();
+        let result = live.inspect(&epoch, |r| {
+            r.check(&epoch)?;
+            s.send(&[1]).unwrap();
+            Ok(12)
+        });
+        assert!(result.is_err());
+        assert!(live.check().is_err());
+    }
     #[test]
     fn stalled_or_failed_readers_are_terminal() {
         let (w, _s) = fixture();

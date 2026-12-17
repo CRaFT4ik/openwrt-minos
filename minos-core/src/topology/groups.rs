@@ -209,6 +209,21 @@ pub struct Admission {
 impl Admission {
     pub fn verify(&self, evidence: &mut Evidence) -> Result<()> {
         evidence.authorize(&self.epoch)?;
+        self.matches(evidence)
+    }
+    pub(crate) fn inspect<T>(
+        &self,
+        evidence: &mut Evidence,
+        read: impl FnOnce(&mut super::Inspection<'_>) -> std::io::Result<T>,
+    ) -> std::io::Result<T> {
+        self.matches(evidence)
+            .map_err(|_| std::io::ErrorKind::InvalidData)?;
+        let (value, _) = evidence.inspect(&self.epoch, read)?;
+        self.matches(evidence)
+            .map_err(|_| std::io::ErrorKind::InvalidData)?;
+        Ok(value)
+    }
+    fn matches(&self, evidence: &mut Evidence) -> Result<()> {
         for w in &self.writes {
             let link = evidence.inventory().links.get(&w.index).ok_or(Conflict)?;
             if link.name != w.name || link.group != w.group {

@@ -575,15 +575,15 @@ impl Machine {
                 Some(request.authority.store()),
             ))?;
             self.ready(s, doc)?;
-            verified(Receipt::check_pinned(
+            let postflight = Receipt::route_postflight(
                 plan,
                 scope,
                 &mut Nft::new(&self.log.writer),
                 &mut live.e,
                 previous,
-            ))?;
+            )?;
             verified(request.authority.check())?;
-            self.route(&mut live.e, t, index, add)?;
+            self.route(postflight, t, index, add)?;
         }
         trace("firewall", request.authority);
         self.log.change(Change::Intent(
@@ -659,13 +659,19 @@ impl Machine {
             .map(|engine| verified(engine.ready(s.synced())))
             .transpose()
     }
-    fn route(&mut self, e: &mut Evidence, t: Target, index: usize, add: bool) -> Result<()> {
+    fn route(
+        &mut self,
+        e: topology::Postflight<'_>,
+        t: Target,
+        index: usize,
+        add: bool,
+    ) -> Result<()> {
         let g = self.log.state().get(t)?;
         let owned = self.log.state().projection(t)?;
         verified(
             self.log
                 .writer
-                .routing(e, &g.policy, &g.links, &owned, index, add),
+                .routing_checked(e, &g.policy, &g.links, &owned, index, add),
         )?;
         self.log.change(Change::Observed(Outcome::Applied))
     }
@@ -844,7 +850,7 @@ impl Machine {
                     s.lifetime(self.log.state().get(t)?)?;
                     verified(groups::consumers(mask, None))?;
                     check(self.log.state())?;
-                    self.route(&mut e, view, projected, false)?;
+                    self.route(verified(e.postflight())?, view, projected, false)?;
                 }
             }
         }
@@ -944,35 +950,36 @@ fn complete(log: &Log, t: Target) -> Result<()> {
 }
 impl Live {
     fn inventory(&mut self, log: &Log, t: Target) -> Result<transit::Inventory> {
-        verified(self.admission.verify(&mut self.e))?;
         let g = log.state().get(t)?;
-        let nft = if let Some((r, k)) = &self.receipt {
-            require(
-                k.generation == g.id
-                    && k.boot == log.boot()
-                    && g.proof.as_ref().is_some_and(|p| p.receipt == r.bytes()),
-            )?;
-            verified(r.reopen_pinned(
-                *k,
-                &verified(Nft::new(&log.writer).readback())?,
-                &mut self.e,
+        self.admission.inspect(&mut self.e, |read| {
+            let nft = if let Some((r, k)) = &self.receipt {
+                require(
+                    k.generation == g.id
+                        && k.boot == log.boot()
+                        && g.proof.as_ref().is_some_and(|p| p.receipt == r.bytes()),
+                )?;
+                r.inspect_live(
+                    *k,
+                    &g.policy,
+                    &verified(Nft::new(&log.writer).readback())?,
+                    read,
+                    || complete(log, t),
+                )?
+            } else {
+                verified(firewall::observe(&g.policy, None))?
+            };
+            let j = verified(rpdb::Journal::partial(&g.policy, &g.links, &g.owned))?;
+            let inv = verified(j.reinspect_for(
+                &log.writer,
+                rpdb::Evidence {
+                    nft,
+                    reserved_bits: 0,
+                    lifetime_verified: true,
+                },
             ))?;
-            complete(log, t)?;
-            verified(r.observe_pinned(*k, &g.policy, &mut self.e))?
-        } else {
-            verified(firewall::observe(&g.policy, None))?
-        };
-        let j = verified(rpdb::Journal::partial(&g.policy, &g.links, &g.owned))?;
-        let inv = verified(j.reinspect_for(
-            &log.writer,
-            rpdb::Evidence {
-                nft,
-                reserved_bits: 0,
-                lifetime_verified: true,
-            },
-        ))?;
-        require(inv.owned.len() == g.owned.len())?;
-        Ok(inv)
+            require(inv.owned.len() == g.owned.len())?;
+            Ok(inv)
+        })
     }
 }
 struct Retirement<'a, S> {

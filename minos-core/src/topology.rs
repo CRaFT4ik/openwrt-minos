@@ -13,6 +13,29 @@ pub use crate::rpdb::Error;
 pub use observe::observe;
 use std::{collections::BTreeMap, net::IpAddr};
 pub use watch::{Evidence, Watch};
+
+/// Private read-only phase. It may inspect multiple views of a single
+/// generation, but cannot export authorization before the full rescan.
+pub(crate) struct Inspection<'a>(&'a mut Evidence);
+impl Inspection<'_> {
+    pub(crate) fn check(&mut self, epoch: &std::sync::Arc<()>) -> std::io::Result<()> {
+        if !std::sync::Arc::ptr_eq(epoch, &self.0.epoch) {
+            self.0.invalidate();
+            return Err(std::io::ErrorKind::InvalidData.into());
+        }
+        self.0
+            .check()
+            .map_err(|_| std::io::ErrorKind::InvalidData.into())
+    }
+}
+/// Non-clonable postflight, consumed immediately by the route writer.
+/// Its live watch and original deadline remain mandatory on both sides.
+pub(crate) struct Postflight<'a>(&'a mut Evidence);
+impl Postflight<'_> {
+    pub(crate) fn check(&mut self) -> Result<()> {
+        self.0.check()
+    }
+}
 type Result<T> = std::result::Result<T, Error>;
 
 // No Debug or serialization of raw observations.
@@ -141,6 +164,22 @@ impl Evidence {
         Ok(prepared)
     }
 
+    pub(crate) fn inspect<T>(
+        &mut self,
+        epoch: &std::sync::Arc<()>,
+        read: impl FnOnce(&mut Inspection<'_>) -> std::io::Result<T>,
+    ) -> std::io::Result<(T, Postflight<'_>)> {
+        let mut scope = Inspection(self);
+        scope.check(epoch)?;
+        let value = read(&mut scope).inspect_err(|_| self.invalidate())?;
+        self.authorize(epoch)
+            .map_err(|_| std::io::ErrorKind::InvalidData)?;
+        Ok((value, Postflight(self)))
+    }
+    pub(crate) fn postflight(&mut self) -> Result<Postflight<'_>> {
+        self.reobserve()?;
+        Ok(Postflight(self))
+    }
     pub(crate) fn authorize(&mut self, epoch: &std::sync::Arc<()>) -> Result<()> {
         if !std::sync::Arc::ptr_eq(epoch, &self.epoch) {
             return Err(Error::Changed);
