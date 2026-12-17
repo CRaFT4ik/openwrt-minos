@@ -1989,6 +1989,86 @@ async function prepareOwner(t) {
 	return {p,panel,confirm};
 }
 
+test('owner setup DNS defaults to System and omits local_doh for legacy requests',async t=>{
+	const {p,panel}=await startOwner(t);
+	const mode=panel.getByLabel('DNS при запуске');
+	const ports=panel.getByLabel('Порты https-dns-proxy');
+	assert.equal(await mode.inputValue(),'system');
+	assert.ok(await ports.isHidden());
+	const url=await requestOwnerPlan(panel);
+	await button(panel,'Подтвердить запуск после перезагрузки').waitFor();
+	assert.match(await panel.innerText(),/Системный DNS/);
+	const request=await p.evaluate(()=>JSON.parse(calls.find(c=>c.method==='setup_review').args[1]));
+	assert.equal(request.url,url);
+	assert.equal(Object.hasOwn(request,'local_doh'),false);
+});
+
+test('owner setup DNS rejects malformed local ports before requesting review',async t=>{
+	const {p,panel}=await startOwner(t);
+	await panel.getByLabel('DNS при запуске').selectOption('local_doh');
+	const ports=panel.getByLabel('Порты https-dns-proxy');
+	for(const invalid of ['', '0', '53', '65536', '05053', '5053, 5053', '5053,,5055', '127.0.0.1:5053',
+		Array.from({length:17},(_,i)=>5053+i).join(',')]) {
+		await ports.fill(invalid);
+		await requestOwnerPlan(panel);
+		await panel.getByText(/Проверьте порты/).waitFor({timeout:1500});
+		assert.equal(await p.evaluate(()=>calls.filter(c=>c.method.startsWith('setup_')).length),0,invalid);
+	}
+});
+
+test('owner setup DNS reviews the exact local order and sends endpoints only for review',async t=>{
+	const {p,panel}=await startOwner(t);
+	const exclusive=panel.getByLabel(/Исключительное управление/);
+	await exclusive.check();
+	await panel.getByLabel('DNS при запуске').selectOption('local_doh');
+	assert.equal(await exclusive.isChecked(),false);
+	await exclusive.check();
+	await panel.getByLabel('Порты https-dns-proxy').fill('5055, 5053, 5054');
+	assert.equal(await exclusive.isChecked(),false);
+	await requestOwnerPlan(panel);
+	const confirm=button(panel,'Подтвердить запуск после перезагрузки');
+	await confirm.waitFor();
+	assert.ok(await panel.getByLabel('DNS при запуске').isDisabled());
+	assert.ok(await panel.getByLabel('Порты https-dns-proxy').isDisabled());
+	assert.match(await panel.innerText(),/127\.0\.0\.1:5055.*127\.0\.0\.1:5053.*127\.0\.0\.1:5054/s);
+	assert.ok(await p.evaluate(()=>document.documentElement.scrollWidth<=innerWidth));
+	await panel.getByLabel(/Изменить автозапуск WAN/).check();
+	await confirm.click();
+	await panel.getByText(/План сохранён/).waitFor();
+	const requests=await p.evaluate(()=>calls.filter(c=>c.method.startsWith('setup_')));
+	assert.deepEqual(requests.map(c=>c.method),['setup_review','setup_poll','setup_confirm','setup_finish']);
+	const [review,...rest]=requests.map(c=>JSON.parse(c.args[1]));
+	assert.deepEqual(review.local_doh,['127.0.0.1:5055','127.0.0.1:5053','127.0.0.1:5054']);
+	assert.ok(rest.every(body=>!Object.hasOwn(body,'local_doh') && body.operation===review.operation));
+});
+
+test('owner setup DNS changing to System after cancellation needs a fresh review and consent',async t=>{
+	const {p,panel}=await startOwner(t);
+	const mode=panel.getByLabel('DNS при запуске');
+	await mode.selectOption('local_doh');
+	await panel.getByLabel('Порты https-dns-proxy').fill('5053');
+	await requestOwnerPlan(panel);
+	const confirm=button(panel,'Подтвердить запуск после перезагрузки');
+	await panel.getByLabel(/Изменить автозапуск WAN/).check();
+	assert.ok(await confirm.isEnabled());
+	await button(panel,'Отменить').click();
+	await panel.getByText(/План отменён/).waitFor();
+	assert.ok(await confirm.isHidden());
+	assert.equal(await mode.inputValue(),'system');
+	assert.equal(await panel.getByLabel(/Исключительное управление/).isChecked(),false);
+	await requestOwnerPlan(panel);
+	await confirm.waitFor();
+	assert.ok(await confirm.isDisabled());
+	assert.doesNotMatch(await panel.innerText(),/127\.0\.0\.1:5053/);
+	const requests=await p.evaluate(()=>calls.filter(c=>c.method.startsWith('setup_')));
+	assert.deepEqual(requests.map(c=>c.method),['setup_review','setup_poll','setup_cancel','setup_review','setup_poll']);
+	const [first,,cancel,second]=requests.map(c=>JSON.parse(c.args[1]));
+	assert.equal(first.operation,cancel.operation);
+	assert.notEqual(first.operation,second.operation);
+	assert.deepEqual(first.local_doh,['127.0.0.1:5053']);
+	assert.equal(Object.hasOwn(second,'local_doh'),false);
+});
+
 test('owner setup requires fresh authority, explicit WAN consent and a single finish', async t=>{
 	const {p,panel,confirm}=await prepareOwner(t);
 	await confirm.click();
