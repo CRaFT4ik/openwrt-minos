@@ -1,5 +1,8 @@
 //! On-demand fixed-source UCI inventory. No runtime, preview or candidate
 //! is returned. Only the aggregate report survives the worker.
+mod bypass;
+#[cfg(test)]
+mod bypass_tests;
 mod owners;
 #[cfg(test)]
 mod owners_tests;
@@ -62,6 +65,16 @@ enum Sockets {
     Wildcard6,
     Disabled,
 }
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum Bypass {
+    Unchecked,
+    None,
+    Unavailable,
+    Unsupported,
+    Different,
+    Matched,
+}
 type Tags = std::collections::BTreeMap<String, String>;
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -71,6 +84,11 @@ pub struct Report {
     reason: Reason,
     routing: Routing,
     sockets: Sockets,
+    bypass: Bypass,
+    enabled: usize,
+    expected_full: usize,
+    full: usize,
+    dns: usize,
     sections: usize,
     nodes: usize,
     profiles: usize,
@@ -89,6 +107,11 @@ impl Report {
             reason,
             routing: Routing::Unchecked,
             sockets: Sockets::Unchecked,
+            bypass: Bypass::Unchecked,
+            enabled: 0,
+            expected_full: 0,
+            full: 0,
+            dns: 0,
             sections: 0,
             nodes: 0,
             profiles: 0,
@@ -119,10 +142,19 @@ impl Report {
             (Routing::Missing, Sockets::Unavailable)
         })
     }
+    #[cfg(test)]
     fn assess(
+        revision: u64,
+        rows: Vec<Section>,
+        compare: impl FnOnce(&Document, &Tags, Option<&Fragment>) -> (Routing, Sockets),
+    ) -> Self {
+        Self::survey(revision, rows, compare, || None)
+    }
+    fn survey(
         revision: u64,
         mut rows: Vec<Section>,
         compare: impl FnOnce(&Document, &Tags, Option<&Fragment>) -> (Routing, Sockets),
+        table: impl FnOnce() -> Option<Vec<u8>>,
     ) -> Self {
         let tags = rows
             .iter()
@@ -155,7 +187,10 @@ impl Report {
         match result {
             Err(e) => r.failed(e),
             Ok(_) if r.unknown != 0 || r.mapped != r.sections => r.failed(Unsupported),
-            Ok((doc, fragment)) => (r.routing, r.sockets) = compare(&doc, &tags, fragment.as_ref()),
+            Ok((doc, fragment)) => {
+                (r.routing, r.sockets) = compare(&doc, &tags, fragment.as_ref());
+                bypass::assess(&doc, &mut r, table);
+            }
         }
         r
     }
@@ -167,6 +202,7 @@ impl Report {
             || (self.state == State::Observed) == (self.routing == Routing::Unchecked)
             || (self.state == State::Observed) == (self.sockets == Sockets::Unchecked)
             || self.sections > 4096
+            || !self.valid_bypass()
             || self.mapped > self.sections
             || self.unknown > self.sections - self.mapped
         {

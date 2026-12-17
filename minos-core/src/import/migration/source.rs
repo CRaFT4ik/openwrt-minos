@@ -320,9 +320,12 @@ fn capture(rev: u64) -> Result<Report, Fault> {
         return Err(Fault::Pending);
     }
     let rows = sections(raw, &bytes).map_err(Fault::Invalid)?;
-    let report = Report::assess(rev, rows, |doc, tags, fragment| {
-        (routing(doc, tags, fragment), owners::read(doc))
-    });
+    let report = Report::survey(
+        rev,
+        rows,
+        |doc, tags, fragment| (routing(doc, tags, fragment), owners::read(doc)),
+        bypass::read,
+    );
     if report.state == State::Observed && file()? != before {
         return Err(Fault::Stale);
     }
