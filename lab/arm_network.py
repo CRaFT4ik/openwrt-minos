@@ -1,5 +1,6 @@
 """One disposable user and network namespace per QEMU interface, no host uplink."""
 from contextlib import ExitStack, contextmanager, suppress
+import errno
 import fcntl
 import json
 import os
@@ -96,26 +97,36 @@ def client(action):
         return route['gateway']
     target = destination, 18090 if direct else 18088
     timeout = 2 if direct else 12
-    try:
-        if 'udp' in action:
-            marker = secrets.token_bytes(1100)
-            with socket.socket(socket.AF_INET6 if v6 else socket.AF_INET, socket.SOCK_DGRAM) as channel:
-                channel.settimeout(timeout)
-                channel.connect(target)
+    udp = 'udp' in action
+    marker = secrets.token_bytes(1100 if udp else 6000)
+    family = socket.AF_INET6 if v6 else socket.AF_INET
+    with socket.socket(family, socket.SOCK_DGRAM if udp else socket.SOCK_STREAM) as channel:
+        channel.settimeout(timeout)
+        if udp:
+            # Connecting a UDP socket only establishes a local destination.
+            channel.connect(target)
+        try:
+            if udp:
                 channel.sendall(marker)
                 reply = channel.recv(65535)
-        else:
-            marker = secrets.token_bytes(6000)
-            with socket.create_connection(target, timeout=timeout) as stream:
-                stream.sendall(b'GET / HTTP/1.0\r\n\r\n' if direct else marker)
-                with stream.makefile('rb') as reader:
+            else:
+                channel.connect(target)
+                channel.sendall(b'GET / HTTP/1.0\r\n\r\n' if direct else marker)
+                with channel.makefile('rb') as reader:
                     if direct:
                         return reader.readline(100) == b'HTTP/1.0 204 No Content\r\n'
                     reply = reader.read(len(marker))
-    except (ConnectionRefusedError, ConnectionResetError, TimeoutError, BrokenPipeError):
-        if direct:
-            return False
-        raise
+        except (ConnectionRefusedError, ConnectionResetError, TimeoutError, BrokenPipeError):
+            if direct:
+                return False
+            raise
+        except OSError as exc:
+            # The guest can send an ICMP error instead of timing out.
+            # The WAN hit counters are checked independently.
+            if direct and exc.errno in (errno.EHOSTUNREACH, errno.EACCES, errno.ENETUNREACH):
+                print(f'SAMPLE {action} {errno.errorcode[exc.errno]}', flush=True)
+                return False
+            raise
     if reply != marker:
         raise ConnectionError('invalid echo')
     return True if direct else len(reply)
@@ -176,7 +187,7 @@ def worker(role, directory, control):
             except ValueError:
                 reply = dict(error=True)
             except OSError as exc:
-                reply = dict(connection_error=type(exc).__name__)
+                reply = dict(connection_error=f'{msg!r}: {type(exc).__name__} errno={exc.errno}')
             control.sendall(json.dumps(reply).encode())
 
 

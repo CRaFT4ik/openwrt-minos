@@ -1,5 +1,6 @@
 """Exercise Minos' disconnected QEMU network without an OpenWrt image."""
 from pathlib import Path
+import errno
 import os
 import socket
 import signal
@@ -12,6 +13,25 @@ from unittest.mock import Mock, patch
 
 
 class Network(unittest.TestCase):
+    def test_explicit_rejection_only_counts_for_direct_controls(self):
+        with patch("arm_network._require_private_namespace"), \
+                patch("socket.if_nameindex", return_value=[(1, 'lo'), (2, 'tap0')]), \
+                patch("arm_network.ip", return_value='[{"dev":"tap0","gateway":"192.168.1.1","prefsrc":"192.168.1.2"}]'), \
+                patch("socket.socket") as sock:
+            connect = sock.return_value.__enter__.return_value.connect
+            for code in (errno.EHOSTUNREACH, errno.EACCES, errno.ENETUNREACH):
+                connect.side_effect = OSError(code, "denied")
+                self.assertFalse(inspect("lan", "direct"))
+                with self.assertRaises(OSError):
+                    inspect("lan", "echo")
+            connect.side_effect = OSError(errno.ENFILE, "file limit")
+            with self.assertRaises(OSError):
+                inspect("lan", "direct")
+            sock.side_effect = PermissionError(errno.EACCES, "local socket creation")
+            for action in ("direct", "direct_udp"):
+                with self.assertRaises(PermissionError):
+                    inspect("lan", action)
+
     def test_worker_timeout_terminates_private_service_group(self):
         segment = Segment("wan", ".")
         segment.control = Mock()
@@ -25,7 +45,7 @@ class Network(unittest.TestCase):
         self.assertEqual(segment.proc.wait.call_count, 2)
 
     def test_echo_requires_isolation(self):
-        with patch("socket.create_connection") as connect:
+        with patch("socket.socket") as connect:
             with self.assertRaises(RuntimeError):
                 inspect("lan", "echo")
             connect.assert_not_called()
