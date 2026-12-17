@@ -1,6 +1,7 @@
 """Exercise Minos' disconnected QEMU network without an OpenWrt image."""
 from pathlib import Path
 import errno
+import io
 import json
 import os
 import socket
@@ -141,6 +142,57 @@ class Network(unittest.TestCase):
                     inspect('lan', action)
                 sock.assert_not_called()
                 connect.assert_not_called()
+
+    def test_lan_dns_requires_fixed_destination_interface_and_role(self):
+        with patch("arm_network._require_private_namespace"), \
+                patch("socket.if_nameindex", return_value=[(1, "lo"), (2, "tap0")]), \
+                patch("arm_network.ip", return_value='[{"dev":"other"}]') as route, \
+                patch("socket.socket") as sock:
+            for role, action in [("wan", "dns_router_udp"), ("lan", "dns_external_tcp:1.2.3.4")]:
+                with self.assertRaises(ValueError):
+                    inspect(role, action)
+            route.assert_not_called()
+            for action in ("dns_router_udp", "dns_external_tcp6"):
+                with self.assertRaises(RuntimeError):
+                    inspect("lan", action)
+            sock.assert_not_called()
+
+    def test_lan_dns_verifies_complete_frames_and_both_answers(self):
+        def response(q):
+            local = b"\x07private\x05minos\x04test" in q
+            address = "192.0.2.21" if local else "209.0.0.13"
+            return (q[:2] + bytes.fromhex("81800001000100000000") + q[12:]
+                    + bytes.fromhex("c00c00010001000000000004") + socket.inet_aton(address))
+
+        with patch("arm_network._require_private_namespace"), \
+                patch("socket.if_nameindex", return_value=[(1, "lo"), (2, "tap0")]), \
+                patch("arm_network.ip") as route, patch("socket.socket") as sock:
+            channel = sock.return_value.__enter__.return_value
+            route.return_value = '[{"dev":"tap0","prefsrc":"192.168.1.2"}]'
+            channel.recv.side_effect = lambda _: response(channel.sendall.call_args.args[0])
+            self.assertEqual(inspect("lan", "dns_router_udp"), ["209.0.0.13", "192.0.2.21"])
+            channel.connect.assert_called_with(("192.168.1.1", 53))
+            for alter in (lambda a: a[:-1], lambda a: a+b"x", lambda a: a[:-1]+b"\x0a",
+                          lambda a: bytes([a[0]^1])+a[1:], lambda a: a[:2]+b"\x83"+a[3:],
+                          lambda a: a[:13]+b"x"+a[14:], lambda a: a[:-16]+bytes(12)+a[-4:]):
+                channel.recv.side_effect = lambda _: alter(response(channel.sendall.call_args.args[0]))
+                with self.assertRaises(ConnectionError):
+                    inspect("lan", "dns_router_udp")
+            route.return_value = '[{"dev":"tap0","gateway":"2001:db8:1::1","prefsrc":"2001:db8:1::2"}]'
+
+            def framed(*args):
+                q = channel.sendall.call_args.args[0]
+                self.assertEqual(int.from_bytes(q[:2], "big"), len(q)-2)
+                answer = response(q[2:])
+                return io.BytesIO(len(answer).to_bytes(2, "big") + answer)
+
+            channel.makefile.side_effect = framed
+            self.assertEqual(inspect("lan", "dns_external_tcp6"), ["209.0.0.13", "192.0.2.21"])
+            channel.connect.assert_called_with(("2001:db8:53::53", 53))
+            for frame in (b"\x01", b"\x02\x01", b"\0\x10abc"):
+                channel.makefile.side_effect = lambda *_: io.BytesIO(frame)
+                with self.assertRaises(ConnectionError):
+                    inspect("lan", "dns_external_tcp6")
 
     def test_udp_checks_entire_datagram(self):
         with patch("arm_network._require_private_namespace"), \

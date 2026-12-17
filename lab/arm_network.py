@@ -133,6 +133,55 @@ def client(action):
     return True if direct else len(reply)
 
 
+LAN_DNS = tuple(f"dns_{target}_{transport}{suffix}"
+                for suffix in ("", "6") for target in ("router", "external")
+                for transport in ("udp", "tcp"))
+
+
+def _lan_dns(action):
+    _require_private_namespace()
+    if action not in LAN_DNS:
+        raise ValueError("unsupported DNS control")
+    v6, tcp = action.endswith("6"), "tcp" in action
+    gateway, source, external = (("2001:db8:1::1", "2001:db8:1::2", "2001:db8:53::53") if v6
+                                 else ("192.168.1.1", "192.168.1.2", "203.0.113.53"))
+    remote = "external" in action
+    destination = external if remote else gateway
+    route, = json.loads(ip("-j", "route", "get", destination))
+    if (route.get("dev"), route.get("gateway"), route.get("prefsrc")) != (
+            "tap0", gateway if remote else None, source):
+        raise RuntimeError(f"unexpected isolated DNS route: {route}")
+
+    def ask(name, allowed):
+        labels = b"".join(bytes([len(label)]) + label for label in name.split(b"."))
+        q = secrets.token_bytes(2) + bytes.fromhex("01000001000000000000") + labels + b"\0\0\1\0\1"
+        with socket.socket(socket.AF_INET6 if v6 else socket.AF_INET,
+                           socket.SOCK_STREAM if tcp else socket.SOCK_DGRAM) as channel:
+            channel.settimeout(5)
+            channel.bind((source, 0))
+            channel.connect((destination, 53))
+            if tcp:
+                channel.sendall(len(q).to_bytes(2, "big") + q)
+                with channel.makefile("rb") as reader:
+                    if reader.read(2) != (len(q)+16).to_bytes(2, "big"):
+                        raise ConnectionError(f"invalid DNS frame via {action}")
+                    a = reader.read(len(q)+16)
+            else:
+                channel.sendall(q)
+                a = channel.recv(513)
+        # Match the guest control: one complete IN A record, AA/RA and TTL may vary.
+        if not (len(a) == len(q)+16 and a[:2] == q[:2] and a[2] in (0x81, 0x85)
+                and a[3] in (0, 128) and a[4:12] == bytes.fromhex("0001000100000000")
+                and a[12:-16] == q[12:] and a[-16:-10] == bytes.fromhex("c00c00010001")
+                and a[-6:-4] == b"\0\4" and socket.inet_ntoa(a[-4:]) in allowed):
+            raise ConnectionError(f"unexpected DNS answer for {name!r} via {action}")
+        return socket.inet_ntoa(a[-4:])
+
+    nonce = secrets.token_hex(8).encode()
+    return [ask(b"q" + nonce + b".minos.example", ("209.0.0.11", "209.0.0.12", "209.0.0.13")),
+            ask(b"private.minos.test", ("192.0.2.21",))]
+
+
 def inspect(role, action, outside=None, dns=None):
     _require_private_namespace()
     if {name for _, name in socket.if_nameindex()} != {'lo', 'tap0'}:
@@ -152,6 +201,8 @@ def inspect(role, action, outside=None, dns=None):
         return dns.plain_questions()
     if role == 'wan' and action == 'ntp' and dns is not None:
         return dns.ntp_snapshot()
+    if role == 'lan' and action in LAN_DNS:
+        return _lan_dns(action)
     if role == 'lan' and action in ('route', 'route6', 'echo', 'echo6', 'udp', 'udp6',
                                     'direct', 'direct6', 'direct_udp', 'direct_udp6'):
         return client(action)

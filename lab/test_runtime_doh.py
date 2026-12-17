@@ -13,7 +13,7 @@ import tempfile
 import time
 
 from arm_guest import guest
-from arm_network import Segment, ports
+from arm_network import LAN_DNS, Segment, ports
 from test_runtime_apk import INSTALL, PREREQUISITES, inputs
 from test_runtime_boot import PREPARE, STATIC_STANDBY, SYSTEM_DNS, VERIFY
 from test_runtime_setup import stage_checks
@@ -273,6 +273,18 @@ def main(kernel, image, *args):
                     if time.monotonic() >= deadline:
                         raise RuntimeError("no NTP round trip after local DNS start", sample)
                     time.sleep(2)
+            verify_wan()
+            if not fixture:
+                for action in LAN_DNS:
+                    before = wan.request('dns')['direct']
+                    public, local = lan.request(action)
+                    print("SAMPLE LAN", action, public, local, flush=True)
+                    index = ('209.0.0.11', '209.0.0.12', '209.0.0.13').index(public)
+                    if local != '192.0.2.21' or wan.request('dns')['direct'][index] <= before[index]:
+                        raise RuntimeError("no matching direct DoH evidence", action)
+                verify_wan()
+
+        def verify_wan():
             current = wan.request('dns')
             counts = {key: [a-b for a,b in zip(value,baseline[key])]
                       if isinstance(value,list) else value-baseline[key]
