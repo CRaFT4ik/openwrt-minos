@@ -13,7 +13,26 @@ struct Delegated {
     local: Option<Addr>,
 }
 #[derive(Deserialize, PartialEq, Eq)]
+struct Lease {
+    dhcpserver: Option<std::net::Ipv4Addr>,
+    leasetime: Option<u32>,
+}
+#[derive(Deserialize, PartialEq, Eq)]
+struct Route {
+    #[serde(rename = "type")]
+    kind: Option<String>,
+    target: IpAddr,
+    mask: u8,
+    nexthop: Option<IpAddr>,
+    source: Option<String>,
+    metric: Option<u32>,
+    table: Option<u32>,
+}
+#[derive(Deserialize, PartialEq, Eq)]
 struct Interface {
+    data: Option<Lease>,
+    #[serde(default)]
+    route: Vec<Route>,
     interface: String,
     up: bool,
     pending: bool,
@@ -31,6 +50,8 @@ struct Interface {
 }
 #[derive(Deserialize, PartialEq, Eq)]
 struct Device {
+    ifindex: Option<u32>,
+    iflink: Option<u32>,
     up: bool,
     present: Option<bool>,
     carrier: Option<bool>,
@@ -45,9 +66,22 @@ struct Device {
 impl Device {
     // netifd uses a generic type for Linux interfaces. In that case
     // devtype is needed to distinguish Ethernet from other devices.
-    fn agrees(&self, expected: &str, issues: &mut BTreeSet<Blocker>) -> bool {
-        if self.kind == "dsa" || self.devtype.as_deref() == Some("dsa") {
+    fn agrees(&self, id: u32, l: &super::super::Link, issues: &mut BTreeSet<Blocker>) -> bool {
+        let expected = l.kind.as_deref().unwrap_or("ethernet");
+        let dsa = self.kind == "dsa" || self.devtype.as_deref() == Some("dsa");
+        if dsa != (expected == "dsa") {
             issues.insert(Blocker::Dsa);
+            return false;
+        }
+        if self.ifindex.is_some_and(|i| i != id)
+            || self.iflink.is_some_and(|i| i != l.peer.unwrap_or(id))
+            || (expected != "bridge" && self.members.is_some())
+            || (dsa
+                && (self.present != Some(true)
+                    || self.carrier != Some(l.carrier)
+                    || self.devtype.as_deref() != Some("dsa")))
+        {
+            return false;
         }
         match self.kind.as_str() {
             "Network device" => expected != "bridge" && self.devtype.as_deref() == Some(expected),
@@ -107,12 +141,23 @@ impl Net {
         self.interfaces
             .keys()
             .any(|name| !matches!(name.as_str(), "lan" | "wan" | "wan6" | "loopback"))
+            || self.interfaces.get("loopback").is_some_and(|lo| {
+                !lo.up
+                    || lo.pending
+                    || !lo.available
+                    || lo.dynamic
+                    || lo.proto != "static"
+                    || lo.l3_device.as_deref() != Some("lo")
+                    || lo.device.as_deref() != Some("lo")
+                    || !lo.delegated.is_empty()
+                    || lo.v4.iter().chain(&lo.v6).any(|a| !a.address.is_loopback())
+            })
     }
     pub(super) fn side(
         &self,
         wan: bool,
         inv: &Inventory,
-        used: &mut BTreeSet<u32>,
+        used: &mut BTreeMap<u32, Role>,
         issues: &mut BTreeSet<Blocker>,
         side: &mut Side,
     ) -> Option<u32> {
@@ -133,20 +178,30 @@ impl Net {
             issues.insert(fault);
             return None;
         };
-        if !used.insert(idx) || policy::validate_link(link, role).is_err() {
+        let role = if link.kind.as_deref() == Some("dsa") && wan {
+            Role::DsaWan {
+                conduit: link.peer.unwrap_or(0),
+            }
+        } else {
+            role
+        };
+        if used.insert(idx, role).is_some()
+            || !matches!(link.kind.as_deref(), None | Some("bridge" | "dsa"))
+            || policy::validate_link(link, role).is_err()
+        {
             issues.insert(fault);
         }
         side.kind = match link.kind.as_deref() {
             Some("bridge") => Kind::Bridge,
-            Some("dsa") => {
-                issues.insert(Blocker::Dsa);
-                Kind::Dsa
-            }
+            Some("dsa") => Kind::Dsa,
             None if link.hardware_type == 1 && link.peer.is_none() => Kind::Ethernet,
             _ => Kind::Other,
         };
         let mut wanted = BTreeSet::new();
         let other = self.interfaces.get("wan6").filter(|_| wan);
+        if other.is_some_and(|i| !i.v4.is_empty() || i.v6.is_empty() || !i.delegated.is_empty()) {
+            issues.insert(fault);
+        }
         for i in std::iter::once(main).chain(other) {
             if !i.up
                 || i.pending
@@ -178,7 +233,7 @@ impl Net {
                 issues.insert(fault);
             }
         }
-        if side.dynamic {
+        if side.dynamic && !supported_dynamic(main, other, wan, inv, idx) {
             issues.insert(Blocker::Dynamic);
         }
         let mut matching = |v4: bool| {
@@ -201,7 +256,7 @@ impl Net {
             issues.insert(Blocker::Netifd);
             return Some(idx);
         };
-        if !dev.agrees(link.kind.as_deref().unwrap_or("ethernet"), issues)
+        if !dev.agrees(idx, link, issues)
             || !dev.up
             || dev.present == Some(false)
             || dev.carrier == Some(false)
@@ -211,14 +266,19 @@ impl Net {
         let mut ports = Vec::new();
         for (&id, p) in inv.links.iter().filter(|(_, l)| l.master == Some(idx)) {
             ports.push(p.name.clone());
-            if p.kind.as_deref() == Some("dsa") {
-                issues.insert(Blocker::Dsa);
-            }
-            if !used.insert(id)
-                || policy::validate_link(p, Role::Port).is_err()
+            let role = if p.kind.as_deref() == Some("dsa") && !wan {
+                Role::DsaPort {
+                    conduit: p.peer.unwrap_or(0),
+                }
+            } else {
+                Role::Port
+            };
+            if used.insert(id, role).is_some()
+                || !matches!(p.kind.as_deref(), None | Some("dsa"))
+                || policy::validate_link(p, role).is_err()
                 || inv.addresses.iter().any(|a| a.index == id && a.scope == 0)
                 || self.devices.get(&p.name).is_none_or(|d| {
-                    !d.agrees(p.kind.as_deref().unwrap_or("ethernet"), issues)
+                    !d.agrees(id, p, issues)
                         || d.present == Some(false)
                         || d.carrier.is_some_and(|v| v != p.carrier)
                         || d.up != (p.flags & 1 != 0)
@@ -259,5 +319,134 @@ impl<'de> serde::de::Visitor<'de> for Devices {
             }
         }
         Ok(out)
+    }
+}
+
+fn dhcp4(main: &Interface, inv: &Inventory) -> bool {
+    let ([addr], [route], Some(lease)) = (main.v4.as_slice(), main.route.as_slice(), &main.data)
+    else {
+        return false;
+    };
+    let (IpAddr::V4(ip), Some(IpAddr::V4(gateway)), Some(server)) =
+        (addr.address, route.nexthop, lease.dhcpserver)
+    else {
+        return false;
+    };
+    let Ok(subnet) = ipnet::Ipv4Net::new(ip, addr.mask) else {
+        return false;
+    };
+    let usable = |a: std::net::Ipv4Addr| {
+        (1..224).contains(&a.octets()[0])
+            && !a.is_loopback()
+            && !a.is_link_local()
+            && !inv.addresses.iter().any(|local| local.local == a)
+            && (addr.mask >= 31 || a != subnet.network() && a != subnet.broadcast())
+    };
+    // A relayed server may be remote. The default gateway must itself be
+    // on the leased link. Additional routes require separate support.
+    lease.leasetime.is_some_and(|s| s > 0)
+        && usable(server)
+        && usable(gateway)
+        && subnet.contains(&gateway)
+        && route.target == std::net::Ipv4Addr::UNSPECIFIED
+        && route.mask == 0
+        && route.kind.as_deref().is_none_or(|v| v == "unicast")
+        && route.table.is_none_or(|t| t == 254)
+        && route
+            .source
+            .as_ref()
+            .is_some_and(|s| s == &format!("{ip}/32"))
+}
+
+// Lease time, server, addresses, local delegation and route identity
+// participate in Net equality. Do not compare decrementing lifetimes.
+fn supported_dynamic(
+    main: &Interface,
+    other: Option<&Interface>,
+    wan: bool,
+    inv: &Inventory,
+    idx: u32,
+) -> bool {
+    if main.dynamic || other.is_some_and(|o| o.dynamic) {
+        return false;
+    }
+    if !wan {
+        return main.proto == "static"
+            && !main.delegated.is_empty()
+            && main.delegated.iter().all(|d| {
+                d.local
+                    .as_ref()
+                    .is_some_and(|a| a.address.is_ipv6() && a.mask <= 128)
+            })
+            && inv
+                .addresses
+                .iter()
+                .filter(|a| a.index == idx && a.dynamic && a.scope == 0)
+                .all(|a| {
+                    main.delegated.iter().any(|d| {
+                        d.local
+                            .as_ref()
+                            .is_some_and(|x| x.address == a.local && x.mask == a.prefix)
+                    })
+                });
+    }
+    let dhcp = main.proto == "dhcp";
+    if dhcp {
+        if !dhcp4(main, inv) || !main.v6.is_empty() {
+            return false;
+        }
+    } else if main.proto != "static" {
+        return false;
+    }
+    if !main.delegated.is_empty()
+        || other.is_some_and(|o| !matches!(o.proto.as_str(), "static" | "dhcpv6"))
+    {
+        return false;
+    }
+    let dhcp6 = other.is_some_and(|i| i.proto == "dhcpv6");
+    (dhcp || dhcp6)
+        && inv
+            .addresses
+            .iter()
+            .filter(|a| a.index == idx && a.scope == 0 && a.dynamic)
+            .all(|a| if a.local.is_ipv4() { dhcp } else { dhcp6 })
+}
+
+impl Net {
+    pub(super) fn conduits(
+        &self,
+        inv: &Inventory,
+        used: &mut BTreeMap<u32, Role>,
+        issues: &mut BTreeSet<Blocker>,
+    ) {
+        for (&id, user) in &inv.links {
+            if user.kind.as_deref() != Some("dsa") {
+                continue;
+            }
+            let Some(&role @ (Role::DsaWan { conduit } | Role::DsaPort { conduit })) =
+                used.get(&id)
+            else {
+                issues.insert(Blocker::Dsa);
+                continue;
+            };
+            let ok = policy::validate_link(user, role).is_ok()
+                && id != conduit
+                && !inv.addresses.iter().any(|a| a.index == conduit)
+                && !inv.links.values().any(|l| l.master == Some(conduit))
+                && used.get(&conduit).is_none_or(|r| *r == Role::Conduit)
+                && inv.links.get(&conduit).is_some_and(|l| {
+                    policy::validate_link(l, Role::Conduit).is_ok()
+                        && self.devices.get(&l.name).is_some_and(|d| {
+                            d.up && d.present == Some(true)
+                                && d.carrier == Some(true)
+                                && d.agrees(conduit, l, issues)
+                        })
+                });
+            if ok {
+                used.insert(conduit, Role::Conduit);
+            } else {
+                issues.insert(Blocker::Dsa);
+            }
+        }
     }
 }

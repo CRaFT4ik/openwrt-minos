@@ -1,5 +1,5 @@
-//! Diagnostic observations only. This module cannot mint a policy, grant
-//! continuity, or attest Docker ownership. Never serialize a raw inventory.
+//! Shared observations for diagnostics and controller bindings. No implicit
+//! policy, continuity or Docker approvals. Never serialize raw inventory.
 mod netifd;
 mod observe;
 #[cfg(test)]
@@ -121,6 +121,8 @@ impl Report {
             State::Observed => {
                 self.blockers.is_empty()
                     && self.offload == Offload::Clear
+                    && (self.lan.ipv4 || self.lan.ipv6)
+                    && (self.wan.ipv4 || self.wan.ipv6)
                     && self.lan.kind != Kind::Unknown
                     && self.wan.kind != Kind::Unknown
             }
@@ -197,26 +199,32 @@ fn networks(inv: &Inventory, issues: &mut BTreeSet<Blocker>) -> Networks {
     }
     result
 }
-fn assess(input: &Input, inv: &Inventory, net: &Net, offload: Offload) -> Report {
-    let mut r = Report::empty(input.revision, None);
+struct Layout<'a> {
+    lan: Option<u32>,
+    networks: Networks,
+    bridges: BTreeMap<&'a str, (u32, bool)>,
+    roles: BTreeMap<u32, Role>,
+}
+fn layout<'a>(inv: &'a Inventory, net: &Net, r: &mut Report, docker: &[u32]) -> Layout<'a> {
     let issues = &mut r.blockers;
-    r.offload = offload;
-    if offload != Offload::Clear {
-        issues.insert(Blocker::Offload);
+    let mut approved: BTreeSet<_> = docker.iter().copied().collect();
+    if approved.len() != docker.len() {
+        issues.insert(Blocker::Docker);
     }
     if policy::controls(inv, true).is_err() {
         issues.insert(Blocker::Controls);
     }
     let networks = networks(inv, issues);
-    let mut used = BTreeSet::new();
+    let mut used = BTreeMap::new();
     let lan = net.side(false, inv, &mut used, issues, &mut r.lan);
     let wan = net.side(true, inv, &mut used, issues, &mut r.wan);
     if lan.is_some() && lan == wan {
         issues.insert(Blocker::Overlap);
     }
+    net.conduits(inv, &mut used, issues);
     let mut bridges = BTreeMap::new();
     for (&id, l) in &inv.links {
-        if l.name == "lo" || used.contains(&id) || l.master.is_some() {
+        if l.name == "lo" || used.contains_key(&id) || l.master.is_some() {
             continue;
         }
         if l.kind.as_deref() != Some("bridge") {
@@ -233,7 +241,6 @@ fn assess(input: &Input, inv: &Inventory, net: &Net, offload: Offload) -> Report
             continue;
         }
         // Structural matches alone never attest who owns this bridge.
-        issues.insert(Blocker::Docker);
         let matches = policy::validate_link(l, Role::Docker).is_ok()
             && networks.contains_key(&id)
             && ports.iter().any(|(_, p)| p.carrier)
@@ -243,18 +250,68 @@ fn assess(input: &Input, inv: &Inventory, net: &Net, offload: Offload) -> Report
                     && !networks.contains_key(*idx)
             });
         bridges.insert(l.name.as_str(), (id, matches));
-        used.insert(id);
-        used.extend(ports.into_iter().map(|(i, _)| *i));
+        if !matches || !approved.remove(&id) {
+            issues.insert(Blocker::Docker);
+        }
+        used.insert(id, Role::Docker);
+        used.extend(ports.into_iter().map(|(i, _)| (*i, Role::Port)));
     }
     if inv
         .links
         .iter()
-        .any(|(i, l)| l.name != "lo" && !used.contains(i))
+        .any(|(i, l)| l.name != "lo" && !used.contains_key(i))
         || net.extra()
     {
         issues.insert(Blocker::Unassigned);
     }
+    if !approved.is_empty() {
+        issues.insert(Blocker::Docker);
+    }
     r.docker.bridges = bridges.len();
+    Layout {
+        lan,
+        networks,
+        bridges,
+        roles: used,
+    }
+}
+fn assignments(
+    inv: &Inventory,
+    net: &Net,
+    docker: &[u32],
+) -> super::Result<Vec<policy::Assignment>> {
+    let mut report = Report::empty(0, None);
+    let layout = layout(inv, net, &mut report, docker);
+    if !report.blockers.is_empty() || net.hardware() {
+        return Err(super::Error::Conflict);
+    }
+    Ok(layout
+        .roles
+        .into_iter()
+        .map(|(index, role)| {
+            let l = &inv.links[&index];
+            policy::Assignment {
+                index,
+                role,
+                name: l.name.clone(),
+                master: l.master,
+            }
+        })
+        .collect())
+}
+fn assess(input: &Input, inv: &Inventory, net: &Net, offload: Offload) -> Report {
+    let mut r = Report::empty(input.revision, None);
+    r.offload = offload;
+    let Layout {
+        lan,
+        networks,
+        bridges,
+        ..
+    } = layout(inv, net, &mut r, &[]);
+    let issues = &mut r.blockers;
+    if offload != Offload::Clear {
+        issues.insert(Blocker::Offload);
+    }
     let lan_name = lan
         .and_then(|id| inv.links.get(&id))
         .map(|l| l.name.as_str());
@@ -337,4 +394,45 @@ fn assess(input: &Input, inv: &Inventory, net: &Net, offload: Offload) -> Report
         State::Unsupported
     };
     r
+}
+/// Held with the kernel watch. No credentials or raw ubus output retained.
+pub(super) struct Binding {
+    net: Net,
+    roles: Vec<policy::Assignment>,
+}
+impl Binding {
+    fn agrees(&self, net: &Net, roles: &[policy::Assignment]) -> bool {
+        &self.net == net && self.roles == roles
+    }
+    pub(super) fn recheck(&self) -> super::Result<()> {
+        if self.agrees(&observe::openwrt()?, &self.roles) {
+            Ok(())
+        } else {
+            Err(super::Error::Changed)
+        }
+    }
+    pub(super) fn accepts(&self, roles: &[policy::Assignment]) -> bool {
+        self.roles == roles
+    }
+}
+pub(super) fn bind(
+    live: &mut super::Evidence,
+    docker: &[u32],
+) -> super::Result<Vec<policy::Assignment>> {
+    live.check()?;
+    let net = observe::openwrt()?;
+    let roles = assignments(live.inventory(), &net, docker)?;
+    if live
+        .openwrt
+        .as_ref()
+        .is_some_and(|b| !b.agrees(&net, &roles))
+    {
+        return Err(super::Error::Changed);
+    }
+    live.openwrt = Some(Binding {
+        net,
+        roles: roles.clone(),
+    });
+    live.reobserve()?;
+    Ok(roles)
 }

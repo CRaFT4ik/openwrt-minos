@@ -256,7 +256,12 @@ impl Machine {
         let targets: Vec<_> = i
             .assignments
             .iter()
-            .filter(|a| !matches!(a.role, Role::Port | Role::Dormant))
+            .filter(|a| {
+                !matches!(
+                    a.role,
+                    Role::Port | Role::DsaPort { .. } | Role::Conduit | Role::Dormant
+                )
+            })
             .map(|a| (a.index, a.name.clone()))
             .collect();
         let targets: Vec<_> = targets

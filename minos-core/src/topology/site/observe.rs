@@ -206,6 +206,19 @@ impl Drop for Cache {
     }
 }
 
+pub(super) fn openwrt() -> crate::topology::Result<Net> {
+    use crate::topology::Error;
+    let read = Read {
+        until: Instant::now() + Duration::from_secs(3),
+        cancelled: Arc::default(),
+    };
+    let net = read.network().ok_or(Error::Changed)?;
+    if read.offload(&net) != Offload::Clear || Instant::now() >= read.until {
+        return Err(Error::Conflict);
+    }
+    Ok(net)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

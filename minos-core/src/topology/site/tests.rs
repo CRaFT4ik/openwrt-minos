@@ -209,3 +209,261 @@ fn kernel_and_device_types_must_agree_for_ports_and_both_roles() {
         }
     }
 }
+fn dsa_fixture() -> (Inventory, Value, Value) {
+    let (mut inv, dump, mut dev) = fixture();
+    inv.links.insert(5, link("cpu", None, None));
+    inv.controls.insert("cpu".into(), controls());
+    dev["cpu"] = json!({"type":"Network device","devtype":"ethernet","up":true,"present":true,"carrier":true,"ifindex":5});
+    for id in [3, 4] {
+        let l = inv.links.get_mut(&id).unwrap();
+        l.kind = Some("dsa".into());
+        l.peer = Some(5);
+        dev[&l.name] = json!({"type":"Network device","devtype":"dsa","up":true,"present":true,"carrier":true,"ifindex":id,"iflink":5});
+    }
+    (inv, dump, dev)
+}
+fn parsed(dump: &Value, dev: &Value) -> Net {
+    Net::read(dump.to_string().as_bytes(), dev.to_string().as_bytes()).unwrap()
+}
+fn checked() -> policy::Verified {
+    policy::Verified {
+        continuous_identity: true,
+        privileged_services: true,
+        exclusive_marks: true,
+        offload_disabled: true,
+        native_nat: true,
+        loopback_isolated: true,
+        listeners: true,
+        connected_routes: true,
+        source_validation: true,
+        ..Default::default()
+    }
+}
+#[test]
+fn dsa_conduit_and_users_are_distinct_roles() {
+    let (inv, dump, dev) = dsa_fixture();
+    let net = parsed(&dump, &dev);
+    let r = report(&inv, &dump, &dev);
+    assert_eq!(r.state, State::Observed, "{r:?}");
+    assert_eq!(r.wan.kind, Kind::Dsa);
+    let rows = assignments(&inv, &net, &[]).unwrap();
+    assert!(rows
+        .iter()
+        .any(|a| a.index == 5 && matches!(a.role, Role::Conduit)));
+    let mut intent = policy::Intent {
+        assignments: rows,
+        policy: Default::default(),
+        verified: checked(),
+    };
+    let doc = Document::default();
+    let approved = policy::resolve(&inv, &doc, intent.clone()).unwrap();
+    assert_eq!(approved.policy().wan, ["wan-private"]);
+    assert!(approved
+        .policy()
+        .internal
+        .iter()
+        .all(|l| l.dev == "bridge-private"));
+    assert!(approved.l2.is_empty());
+    for role in [
+        Role::Wan,
+        Role::DsaWan { conduit: 3 },
+        Role::Port,
+        Role::Client { mac_visible: true },
+    ] {
+        intent
+            .assignments
+            .iter_mut()
+            .find(|a| a.index == 4)
+            .unwrap()
+            .role = role;
+        assert!(policy::resolve(&inv, &doc, intent.clone()).is_err());
+    }
+    intent
+        .assignments
+        .iter_mut()
+        .find(|a| a.index == 4)
+        .unwrap()
+        .role = Role::DsaWan { conduit: 5 };
+    intent.verified.continuous_identity = false;
+    assert!(policy::resolve(&inv, &doc, intent).is_err());
+}
+#[test]
+fn incomplete_dsa_and_masquerading_links_never_bind() {
+    for i in 0..15 {
+        let (mut inv, dump, mut dev) = dsa_fixture();
+        match i {
+            0 => inv.links.get_mut(&4).unwrap().peer = Some(4),
+            1 => inv.links.get_mut(&4).unwrap().peer_netns = Some(0),
+            2 => inv.links.get_mut(&3).unwrap().peer = Some(4),
+            3 => inv.links.get_mut(&5).unwrap().kind = Some("veth".into()),
+            4 => inv.links.get_mut(&5).unwrap().master = Some(2),
+            5 => inv.addresses.push(address(5, "192.168.9.2", 24)),
+            6 => dev["wan-private"]["ifindex"] = json!(7),
+            7 => dev["port-private"]["iflink"] = json!(4),
+            8 => dev["wan-private"]["devtype"] = json!("ethernet"),
+            9 => dev["cpu"]["carrier"] = json!(false),
+            10 => {
+                dev.as_object_mut().unwrap().remove("cpu");
+            }
+            11 => inv.links.get_mut(&5).unwrap().carrier = false,
+            12 => inv.links.get_mut(&3).unwrap().kind = None,
+            13 => inv.links.get_mut(&4).unwrap().peer = None,
+            _ => dev["cpu"]["devtype"] = json!("dsa"),
+        }
+        assert_eq!(
+            report(&inv, &dump, &dev).state,
+            State::Unsupported,
+            "case {i}"
+        );
+        assert!(
+            assignments(&inv, &parsed(&dump, &dev), &[]).is_err(),
+            "case {i}"
+        );
+    }
+}
+fn dhcp_fixture() -> (Inventory, Value, Value) {
+    let (mut inv, mut dump, dev) = fixture();
+    inv.addresses.retain(|a| a.index != 4 || a.local.is_ipv4());
+    let wan = &mut dump["interface"][1];
+    wan["proto"] = json!("dhcp");
+    wan["ipv6-address"] = json!([]);
+    wan["data"] = json!({"dhcpserver":"198.51.100.2","leasetime":3600});
+    wan["route"] =
+        json!([{"target":"0.0.0.0","mask":0,"nexthop":"198.51.100.2","source":"198.51.100.1/32"}]);
+    (inv, dump, dev)
+}
+#[test]
+fn dynamic_lease_must_be_consistent_and_l3_identity_stable() {
+    let (mut inv, dump, dev) = dhcp_fixture();
+    let r = report(&inv, &dump, &dev);
+    assert_eq!(r.state, State::Observed, "{r:?}");
+    assert!(r.wan.dynamic && r.wan.ipv4 && !r.wan.ipv6);
+    let first = parsed(&dump, &dev);
+    for field in ["dhcpserver", "leasetime"] {
+        let mut changed = dump.clone();
+        changed["interface"][1]["data"]
+            .as_object_mut()
+            .unwrap()
+            .remove(field);
+        assert!(first != parsed(&changed, &dev));
+        assert_eq!(report(&inv, &changed, &dev).state, State::Unsupported);
+    }
+    let mut changed = dump.clone();
+    changed["interface"][1]["route"][0]["nexthop"] = json!("198.51.100.3");
+    assert!(first != parsed(&changed, &dev));
+    changed["interface"][1]["l3_device"] = json!("port-private");
+    assert_eq!(report(&inv, &changed, &dev).state, State::Unsupported);
+    let mut dual = dump.clone();
+    dual["interface"].as_array_mut().unwrap().push(json!({"interface":"wan6","device":"wan-private","l3_device":"wan-private","proto":"dhcpv6","up":true,"available":true,"pending":false,"dynamic":false,"ipv6-address":[{"address":"2001:db8:4::1","mask":64}]}));
+    assert_eq!(report(&inv, &dual, &dev).state, State::Unsupported);
+    inv.addresses.push(address(4, "2001:db8:4::1", 64));
+    assert_eq!(report(&inv, &dual, &dev).state, State::Observed);
+}
+#[test]
+fn bound_roles_and_lease_do_not_survive_substitution() {
+    let (inv, mut dump, dev) = dhcp_fixture();
+    let net = parsed(&dump, &dev);
+    let roles = assignments(&inv, &net, &[]).unwrap();
+    let binding = Binding {
+        net,
+        roles: roles.clone(),
+    };
+    assert!(binding.agrees(&parsed(&dump, &dev), &roles));
+    let mut other = roles.clone();
+    other[0].role = Role::Client { mac_visible: true };
+    assert!(!binding.agrees(&parsed(&dump, &dev), &other));
+    dump["interface"][1]["data"]["leasetime"] = json!(7200);
+    assert!(!binding.agrees(&parsed(&dump, &dev), &roles));
+}
+#[test]
+fn docker_ownership_and_bridge_identity_are_separate_gates() {
+    let (mut inv, dump, dev) = fixture();
+    let net = parsed(&dump, &dev);
+    inv.links
+        .insert(5, link("br-dkr-abc", Some("bridge"), None));
+    inv.controls.insert("br-dkr-abc".into(), controls());
+    inv.addresses.push(address(5, "172.21.0.1", 16));
+    let mut port = link("veth0", Some("veth"), Some(5));
+    port.peer = Some(27);
+    port.peer_netns = Some(1);
+    inv.links.insert(6, port);
+    inv.controls.insert("veth0".into(), controls());
+    for ids in [&[][..], &[6], &[5, 5], &[5, 2]] {
+        assert!(assignments(&inv, &net, ids).is_err())
+    }
+    let intent = policy::Intent {
+        assignments: assignments(&inv, &net, &[5]).unwrap(),
+        verified: checked(),
+        policy: Default::default(),
+    };
+    let doc = Document::default();
+    assert!(policy::resolve(&inv, &doc, intent.clone()).is_err());
+    let mut approved = intent;
+    approved.verified.docker_ownership = true;
+    assert!(policy::resolve(&inv, &doc, approved).is_ok());
+}
+#[test]
+fn no_observed_status_without_an_address_on_both_sides() {
+    let (inv, dump, dev) = dhcp_fixture();
+    let expected = report(&inv, &dump, &dev);
+    assert!(expected.valid());
+    for lan in [true, false] {
+        let mut r = expected.clone();
+        let side = if lan { &mut r.lan } else { &mut r.wan };
+        side.ipv4 = false;
+        side.ipv6 = false;
+        assert!(!r.valid());
+    }
+}
+#[test]
+fn masquerading_interface_must_not_shadow_verified_roles() {
+    let (inv, dump, dev) = fixture();
+    for name in ["loopback", "wan6"] {
+        let mut other = dump.clone();
+        let mut alias = dump["interface"][1].clone();
+        alias["interface"] = json!(name);
+        alias["ipv6-address"] = json!([]);
+        if name == "wan6" {
+            other["interface"][1]["ipv4-address"] = json!([]);
+        }
+        other["interface"].as_array_mut().unwrap().push(alias);
+        assert_eq!(report(&inv, &other, &dev).state, State::Unsupported);
+        assert!(assignments(&inv, &parsed(&other, &dev), &[]).is_err());
+    }
+}
+#[test]
+fn dhcp_route_must_be_a_main_table_unicast_for_the_same_lease() {
+    for i in 0..15 {
+        let (inv, mut dump, dev) = dhcp_fixture();
+        let lease = &mut dump["interface"][1];
+        let route = &mut lease["route"][0];
+        match i {
+            0 => route["nexthop"] = json!("::1"),
+            1 => route["nexthop"] = json!("198.51.100.1"),
+            2 => route["nexthop"] = json!("198.51.100.0"),
+            3 => route["nexthop"] = json!("198.51.100.255"),
+            4 => route["nexthop"] = json!("203.0.113.1"),
+            5 => route["target"] = json!("::"),
+            6 => route["source"] = json!("198.51.100.3/32"),
+            7 => route["source"] = json!("198.51.100.1/24"),
+            8 => route["type"] = json!("blackhole"),
+            9 => route["mask"] = json!(1),
+            10 => route["table"] = json!(100),
+            11 => {
+                route.as_object_mut().unwrap().remove("source");
+            }
+            12 => lease["route"] = json!([]),
+            13 => lease["data"]["dhcpserver"] = json!("198.51.100.255"),
+            _ => lease["data"]["dhcpserver"] = json!("192.168.3.1"),
+        }
+        assert_eq!(
+            report(&inv, &dump, &dev).state,
+            State::Unsupported,
+            "case {i}"
+        );
+        assert!(assignments(&inv, &parsed(&dump, &dev), &[]).is_err());
+    }
+    let (inv, mut dump, dev) = dhcp_fixture();
+    dump["interface"][1]["data"]["dhcpserver"] = json!("203.0.113.5");
+    assert_eq!(report(&inv, &dump, &dev).state, State::Observed);
+}

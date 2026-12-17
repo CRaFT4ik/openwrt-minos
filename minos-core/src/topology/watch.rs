@@ -118,6 +118,7 @@ impl Watch {
             inventory,
             expires,
             watch: Some(self),
+            openwrt: None,
         })
     }
     fn wait(&self, timeout: Duration) -> Result<()> {
@@ -153,8 +154,12 @@ pub struct Evidence {
     inventory: Inventory,
     expires: Duration,
     watch: Option<Watch>,
+    pub(super) openwrt: Option<super::site::Binding>,
 }
 impl Evidence {
+    pub(super) fn invalidate(&mut self) {
+        self.watch = None;
+    }
     // The new watch already covers the postflight. Validate the original
     // queue before transferring authority, even under writer exclusion.
     pub(super) fn finish_change(
@@ -210,6 +215,14 @@ impl Evidence {
         }
         if boottime()? >= self.expires {
             return Err(Limit);
+        }
+        if let Some(binding) = self.openwrt.take() {
+            binding.recheck()?;
+            next.check()?;
+            if boottime()? >= self.expires {
+                return Err(Limit);
+            }
+            next.openwrt = Some(binding);
         }
         next.epoch = self.epoch.clone();
         *self = next;

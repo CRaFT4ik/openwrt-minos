@@ -9,7 +9,7 @@ use ipnet::IpNet;
 use std::collections::BTreeSet;
 use Error::Conflict;
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Role {
     /// True only with verified client MAC visibility and source enforcement.
     Client {
@@ -18,6 +18,14 @@ pub enum Role {
     /// Controller-owned bridge with container peers. Never infer MAC authority.
     Docker,
     Wan,
+    DsaWan {
+        conduit: u32,
+    },
+    DsaPort {
+        conduit: u32,
+    },
+    /// Addressless Ethernet conduit. No ingress rights or group allocation.
+    Conduit,
     /// L2 only, with an explicit expected master.
     Port,
     /// Disconnected, or an empty bridge. Reserve addresses without granting
@@ -25,7 +33,7 @@ pub enum Role {
     Dormant,
 }
 /// Expected identity from management evidence independent of the dump.
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct Assignment {
     pub index: u32,
     pub name: String,
@@ -142,12 +150,25 @@ pub(super) fn validate_link(link: &Link, role: Role) -> Result<()> {
         Role::Dormant => {
             require(dormant || (link.kind.as_deref() == Some("bridge") && link.operstate == 0))?
         }
-        Role::Port if dormant => {}
+        Role::Port | Role::DsaPort { .. } if dormant => {}
         _ => require(
             link.carrier && link.operstate == libc::IF_OPER_UP as u8 && link.flags & 1 != 0,
         )?,
     }
-    require(link.master.is_some() == matches!(role, Role::Port))?;
+    require(link.master.is_some() == matches!(role, Role::Port | Role::DsaPort { .. }))?;
+    match role {
+        Role::DsaPort { conduit } | Role::DsaWan { conduit } => {
+            return require(
+                link.kind.as_deref() == Some("dsa")
+                    && conduit != 0
+                    && link.peer == Some(conduit)
+                    && link.peer_netns.is_none()
+                    && link.vlan_filtering.is_none(),
+            )
+        }
+        Role::Conduit => require(link.kind.is_none() && link.vlan_filtering.is_none())?,
+        _ => (),
+    }
     match link.kind.as_deref() {
         Some("bridge") => require(
             link.vlan_filtering == Some(false) && link.peer.is_none() && link.peer_netns.is_none(),
@@ -272,6 +293,22 @@ pub fn resolve<'a>(
         locals.contains(&IpAddr::V4(std::net::Ipv4Addr::LOCALHOST))
             && locals.contains(&IpAddr::V6(std::net::Ipv6Addr::LOCALHOST)),
     )?;
+    let roles: BTreeMap<_, _> = assignments.iter().map(|a| (a.index, a.role)).collect();
+    let mut conduits = BTreeSet::new();
+    for a in &assignments {
+        if let Role::DsaPort { conduit } | Role::DsaWan { conduit } = a.role {
+            require(matches!(roles.get(&conduit), Some(Role::Conduit)) && conduit != a.index)?;
+            conduits.insert(conduit);
+            if matches!(a.role, Role::DsaPort { .. }) {
+                let master = a.master.ok_or(Conflict)?;
+                require(
+                    matches!(roles.get(&master), Some(Role::Client { .. }))
+                        && snapshot.links.get(&master).and_then(|l| l.kind.as_deref())
+                            == Some("bridge"),
+                )?;
+            }
+        }
+    }
     let mut docker = Vec::new();
     let mut seen = BTreeSet::new();
     let mut networks = Vec::<IpNet>::new();
@@ -286,7 +323,15 @@ pub fn resolve<'a>(
         let link = snapshot.links.get(&index).ok_or(Conflict)?;
         require(index != lo && seen.insert(index) && link.name == name && link.master == master)?;
         validate_link(link, role)?;
-        if matches!(role, Role::Port) {
+        if role == Role::Conduit {
+            require(
+                conduits.contains(&index)
+                    && !snapshot.addresses.iter().any(|a| a.index == index)
+                    && !snapshot.links.values().any(|l| l.master == Some(index)),
+            )?;
+            continue;
+        }
+        if matches!(role, Role::Port | Role::DsaPort { .. }) {
             require(!addresses.contains_key(&index))?;
             continue;
         }
@@ -301,7 +346,7 @@ pub fn resolve<'a>(
             }
         }
         match role {
-            Role::Wan => policy.wan.push(name.clone()),
+            Role::Wan | Role::DsaWan { .. } => policy.wan.push(name.clone()),
             Role::Client { mac_visible: true } => l2.push(name.clone()),
             _ => {}
         }
@@ -320,7 +365,7 @@ pub fn resolve<'a>(
             if matches!(role, Role::Docker) {
                 docker.push(net);
             }
-            if !matches!(role, Role::Wan | Role::Dormant) {
+            if !matches!(role, Role::Wan | Role::DsaWan { .. } | Role::Dormant) {
                 policy.internal.push(transit::Link {
                     dev: name.clone(),
                     network: net.network(),
@@ -389,5 +434,24 @@ pub fn resolve<'a>(
         document,
         policy,
         l2,
+    })
+}
+/// Bind the supported OpenWrt layout to this live epoch under controller
+/// exclusion, before group reservation and again after any assignment.
+/// Supply independently approved Docker bridge indices. Discovery grants
+/// no MAC visibility, fw4 exception or service/lease authority. Never
+/// transfer the resulting Intent to another epoch. Keep external fences
+/// for netifd, lease changes, hotplug and offload across the transaction.
+pub fn openwrt_intent(
+    live: &mut Evidence,
+    policy: transit::Policy,
+    verified: Verified,
+    docker: &[u32],
+) -> Result<Intent> {
+    let assignments = site::bind(live, docker).inspect_err(|_| live.invalidate())?;
+    Ok(Intent {
+        assignments,
+        policy,
+        verified,
     })
 }

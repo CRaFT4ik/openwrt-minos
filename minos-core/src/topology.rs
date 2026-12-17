@@ -99,6 +99,18 @@ impl Evidence {
         dns_ready: bool,
     ) -> Result<dispatch::Prepared<'a>> {
         admission.verify(self)?;
+        match &self.openwrt {
+            Some(binding) if !binding.accepts(&intent.assignments) => return Err(Error::Changed),
+            None if self
+                .inventory()
+                .links
+                .values()
+                .any(|l| l.kind.as_deref() == Some("dsa")) =>
+            {
+                return Err(Error::Conflict)
+            }
+            _ => (),
+        }
         let approved = policy::resolve(self.inventory(), document, intent)?;
         let mut indices = BTreeMap::new();
         for (&index, link) in &self.inventory().links {

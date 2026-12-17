@@ -109,6 +109,21 @@ fn link_info(data: &[u8], link: &mut Link) -> Result<()> {
     }
     match link.kind.as_deref() {
         Some("vrf") => return Err(Conflict),
+        Some("dsa") => {
+            // Linux net/dsa/netlink.c emits IFLA_DSA_CONDUIT (1).
+            // ndo_get_iflink reports the same local device independently.
+            let mut conduit = None;
+            attributes(info.ok_or(Invalid)?, |k, v| {
+                if k != 1 {
+                    return Err(Conflict);
+                }
+                conduit = Some(index(v)?);
+                Ok(())
+            })?;
+            if conduit.is_none() || conduit != link.peer || link.peer_netns.is_some() {
+                return Err(Conflict);
+            }
+        }
         Some("bridge") => {
             padded_attributes(info.ok_or(Invalid)?, Some(40), |k, v| {
                 if k == 7 {
@@ -221,7 +236,11 @@ pub(super) fn link(data: &[u8]) -> Result<(u32, Link)> {
     } else if dev.master.is_some() {
         return Err(Conflict);
     }
-    Ok((index(&data[4..8])?, dev))
+    let id = index(&data[4..8])?;
+    if dev.kind.as_deref() == Some("dsa") && dev.peer == Some(id) {
+        return Err(Conflict);
+    }
+    Ok((id, dev))
 }
 
 // Restrict the classifier search to known qdisc hierarchies.
@@ -423,6 +442,21 @@ mod tests {
         dev
     }
 
+    #[test]
+    fn dsa_requires_kernel_conduit_and_iflink_to_agree() {
+        let mut dev = link_fixture();
+        dev.extend([8, 0, 27, 0, 0, 0, 0, 0, 8, 0, 5, 0, 4, 0, 0, 0]);
+        dev.extend([
+            24, 0, 18, 0, 8, 0, 1, 0, b'd', b's', b'a', 0, 12, 0, 2, 0, 8, 0, 1, 0, 4, 0, 0, 0,
+        ]);
+        assert_eq!(link(&dev).unwrap().1.peer, Some(4));
+        let end = dev.len();
+        dev[end - 4] = 5;
+        assert!(link(&dev).is_err());
+        dev[end - 4] = 4;
+        dev[end - 6] = 2;
+        assert!(link(&dev).is_err());
+    }
     #[test]
     fn group_required_exactly_once() {
         let mut dev = link_fixture();
