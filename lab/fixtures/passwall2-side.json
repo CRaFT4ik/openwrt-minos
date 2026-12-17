@@ -1,0 +1,95 @@
+{
+  "log": {
+    "loglevel": "error"
+  },
+  "dns": {
+    "disableFallback": true,
+    "queryStrategy": "UseIP",
+    "disableFallbackIfMatch": true,
+    "servers": [
+      {
+        "address": "localhost",
+        "tag": "local"
+      }
+    ],
+    "disableCache": false,
+    "tag": "dns-global"
+  },
+  "policy": {
+    "levels": {
+      "0": {
+        "statsUserUplink": false,
+        "statsUserDownlink": false
+      }
+    }
+  },
+  "inbounds": [
+    {
+      "port": 10801,
+      "protocol": "socks",
+      "sniffing": {
+        "enabled": true,
+        "routeOnly": true,
+        "destOverride": [
+          "http",
+          "tls",
+          "quic"
+        ]
+      },
+      "settings": {
+        "udp": true,
+        "auth": "noauth"
+      },
+      "listen": "0.0.0.0",
+      "tag": "socks-in"
+    },
+    {
+      "settings": {
+        "allowTransparent": false
+      },
+      "port": 10802,
+      "protocol": "http",
+      "listen": "0.0.0.0"
+    }
+  ],
+  "outbounds": [
+    {
+      "streamSettings": {
+        "sockopt": {
+          "mark": 255,
+          "domainStrategy": "UseIP"
+        }
+      },
+      "settings": {
+        "finalRules": [
+          {
+            "action": "allow"
+          }
+        ]
+      },
+      "protocol": "freedom",
+      "tag": "direct"
+    },
+    {
+      "protocol": "blackhole",
+      "tag": "blackhole"
+    }
+  ],
+  "version": {
+    "min": "26.9.9"
+  },
+  "env": {
+    "XRAY_LOCATION_ASSET": "/usr/share/v2ray/"
+  },
+  "routing": {
+    "rules": [
+      {
+        "network": "tcp,udp",
+        "ruleTag": "default",
+        "outboundTag": "direct"
+      }
+    ],
+    "domainStrategy": "IPOnDemand",
+    "domainMatcher": "hybrid"
+  }
+}
