@@ -58,7 +58,7 @@ pub fn operational_daemon() -> ExitCode {
     let ok = match args.next() {
         None => supervise(|| {
             ensure_dir(Path::new(RUNTIME))?;
-            Server::operational()
+            Server::operational(&STOP)
         })
         .is_ok(),
         Some(arg) if arg == "--initialize" && args.next().is_none() => {

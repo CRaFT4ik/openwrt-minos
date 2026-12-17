@@ -432,13 +432,10 @@ impl Server {
     /// Acquire the private endpoint before any runtime transition.
     /// A failed admission still exposes read-only status. No fallback
     /// runtime can authorize writes, disarm policy or replay a transition.
-    pub fn operational() -> Result<Self, Error> {
-        Self::bind_with(Path::new("/tmp/minos-control"), || {
+    pub fn operational(stop: &AtomicBool) -> Result<Self, Error> {
+        Self::bind_checked(Path::new("/tmp/minos-control"), |owns| {
             let store = Store::open(Path::new("/etc/minos")).map_err(|_| Unavailable)?;
-            match crate::transaction::activate(&store) {
-                Ok(runtime) => Controller::new(store, runtime),
-                Err(reason) => Controller::new(store, super::Blocked(reason)),
-            }
+            Controller::operational(store, stop, owns)
         })
     }
     /// Supply a dedicated, precreated 0700 runtime directory. A directory
@@ -450,6 +447,12 @@ impl Server {
     pub(super) fn bind_with(
         dir: &Path,
         open: impl FnOnce() -> Result<Controller, Error>,
+    ) -> Result<Self, Error> {
+        Self::bind_checked(dir, |_| open())
+    }
+    fn bind_checked(
+        dir: &Path,
+        open: impl FnOnce(&dyn Fn() -> bool) -> Result<Controller, Error>,
     ) -> Result<Self, Error> {
         let path = endpoint(dir)?;
         let lock = File::open(dir)?;
@@ -478,9 +481,25 @@ impl Server {
             listener,
             controller: None,
         };
-        server.controller = Some(open()?);
+        let owns = server.ownership()?;
+        server.controller = Some(open(&owns)?);
         server.listener.listen(CLIENTS as i32)?;
         Ok(server)
+    }
+    fn ownership(&self) -> Result<impl Fn() -> bool + 'static, Error> {
+        let control = self.path.clone();
+        let inode = self.inode;
+        let locked = self._lock.metadata()?;
+        let owns = move || {
+            let Some(dir) = control.parent() else {
+                return false;
+            };
+            endpoint(dir).is_ok_and(|p| p == control)
+                && fs::symlink_metadata(dir)
+                    .is_ok_and(|m| m.dev() == locked.dev() && m.ino() == locked.ino())
+                && identity(&control) == Ok(inode)
+        };
+        Ok(owns)
     }
     /// Stop accepting work when stop becomes true, then finish the sole
     /// in-flight transaction and release the Store. Runtime calls must be bounded.
@@ -491,7 +510,10 @@ impl Server {
         let occupied = busy.clone();
         let stopping = Arc::new(AtomicBool::new(false));
         let shutdown = stopping.clone();
-        let worker = thread::Builder::new().spawn(move || {
+        let owns = self.ownership()?;
+        // Borrow the caller's actual stop flag through the last pre-log
+        // check. The accept loop may still be sleeping in poll on SIGTERM.
+        let work = move || {
             let mut last_tick = now()?;
             loop {
                 // Absolute boot-relative cadence. Even a stream of unrelated
@@ -504,6 +526,29 @@ impl Server {
                     .map(|e| e.expires)
                     .chain(controller.proposals.wake(at))
                     .min();
+                if let Some(retry) = &controller.startup {
+                    if shutdown.load(Ordering::Acquire)
+                        || stop.load(Ordering::Acquire)
+                        || controller.uncertain
+                        || controller.trials.busy()
+                    {
+                        controller.startup = None;
+                    } else if at >= retry.due {
+                        let queued = occupied.swap(true, Ordering::AcqRel);
+                        controller.retry(at, stop, &owns, |store, previous, stop| {
+                            crate::transaction::activate(store, previous, stop, &owns)
+                        })?;
+                        if !queued {
+                            occupied.store(false, Ordering::Release);
+                        }
+                        last_tick = now()?;
+                        continue;
+                    } else {
+                        // CLOCK_BOOTTIME includes suspend but recv_timeout does not.
+                        let due = retry.due.min(at + Duration::from_secs(1));
+                        wake = Some(wake.map_or(due, |expires| expires.min(due)));
+                    }
+                }
                 if let Some(due) = controller.trials.wake(at) {
                     if due <= at || shutdown.load(Ordering::Acquire) {
                         let queued = occupied.swap(true, Ordering::AcqRel);
@@ -558,19 +603,22 @@ impl Server {
                 controller.drive_trial(&shutdown)
             }
             Ok::<_, Error>(())
-        })?;
-        let result = self.serve(stop, &tx, &busy, &worker);
-        stopping.store(true, Ordering::Release);
-        drop(tx);
-        worker.join().map_err(|_| Uncertain)??;
-        result
+        };
+        thread::scope(|scope| {
+            let worker = thread::Builder::new().spawn_scoped(scope, work)?;
+            let result = self.serve(stop, &tx, &busy, &worker);
+            stopping.store(true, Ordering::Release);
+            drop(tx);
+            worker.join().map_err(|_| Uncertain)??;
+            result
+        })
     }
     fn serve(
         &self,
         stop: &AtomicBool,
         tx: &mpsc::SyncSender<Job>,
         busy: &AtomicBool,
-        worker: &thread::JoinHandle<Result<(), Error>>,
+        worker: &thread::ScopedJoinHandle<'_, Result<(), Error>>,
     ) -> Result<(), Error> {
         let mut waiting: Vec<(Socket, Duration)> = Vec::with_capacity(CLIENTS);
         while !stop.load(Ordering::Acquire) {
@@ -637,4 +685,46 @@ impl Server {
         }
         Ok(())
     }
+}
+
+#[test]
+fn startup_custody_requires_both_the_locked_directory_and_its_original_socket() {
+    use std::os::unix::fs::DirBuilderExt;
+    let base = std::env::temp_dir().join(format!("minos-custody-{}", std::process::id()));
+    let dir = base.join("private");
+    let retired = base.join("retired");
+    let path = dir.join("control");
+    for p in [&base, &dir] {
+        fs::DirBuilder::new().mode(0o700).create(p).unwrap();
+    }
+    let server = Server::bind_checked(&dir, |owns| {
+        assert!(owns());
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(!owns());
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        Controller::new(
+            Store::open_for_test(&base.join("store")).unwrap(),
+            super::Unavailable,
+        )
+    })
+    .unwrap();
+    let owns = server.ownership().unwrap();
+    assert!(owns());
+    fs::rename(&dir, &retired).unwrap();
+    fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
+    fs::rename(retired.join("control"), &path).unwrap();
+    assert!(!owns());
+    fs::rename(&path, retired.join("control")).unwrap();
+    fs::remove_dir(&dir).unwrap();
+    fs::rename(&retired, &dir).unwrap();
+    assert!(owns());
+    fs::rename(&path, dir.join("old")).unwrap();
+    let other = socket().unwrap();
+    other.bind(&SockAddr::unix(&path).unwrap()).unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+    assert!(!owns());
+    drop(server);
+    assert!(path.exists());
+    drop(other);
+    fs::remove_dir_all(&base).unwrap();
 }

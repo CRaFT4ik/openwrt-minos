@@ -13,6 +13,7 @@ pub(crate) use activation::Authority;
 pub use activation::{ActivationBudget, Completion, Outcome, Preparation, Prepared};
 pub use events::{Code, Event};
 mod setup;
+mod startup;
 pub use setup::SetupStatus;
 mod transport;
 use crate::{
@@ -362,6 +363,7 @@ struct Controller {
     trials: trial::Trials,
     store: Store,
     runtime: Box<dyn Runtime>,
+    startup: Option<startup::Deferred>,
     edits: HashMap<Scope, Entry>,
     since: Duration,
     last_verified: Duration,
@@ -394,6 +396,7 @@ impl Controller {
         Ok(Self {
             store,
             runtime: Box::new(runtime),
+            startup: None,
             edits: HashMap::new(),
             since,
             last_verified: since,
