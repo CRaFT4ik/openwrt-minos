@@ -258,6 +258,7 @@ test('migration inventory reads only on demand and drops stale or malformed coun
 	const section=p.locator('#minos-migration');
 	assert.equal(await p.evaluate(()=>calls.some(c=>c.method==='migration')),false);
 	await p.evaluate(()=>window.inventory={revision:snapshot.revision,state:'observed',reason:'none',routing:'missing',sockets:'missing',
+		bypass:'none',enabled:0,expected_full:0,full:0,dns:0,
 		sections:7,nodes:1,profiles:1,rules:1,acls:0,listeners:0,subscriptions:0,mapped:7,unknown:0});
 	await section.locator('summary').click({timeout:1500});
 	await section.getByText(/Узлы · 1/).waitFor({timeout:1500});
@@ -290,14 +291,43 @@ test('migration inventory reads only on demand and drops stale or malformed coun
 		assert.doesNotMatch(await section.innerText(),/Узлы ·|private.invalid/);
 		await p.evaluate(()=>window.inventory=good);
 	}
-	await p.evaluate(()=>Object.assign(inventory,{state:'unsupported',reason:'unknown',routing:'unchecked',sockets:'unchecked',mapped:6,unknown:1}));
+	await p.evaluate(()=>Object.assign(inventory,{state:'unsupported',reason:'unknown',routing:'unchecked',sockets:'unchecked',bypass:'unchecked',mapped:6,unknown:1}));
 	await poll(p);
 	assert.match(await section.innerText(),/Требуют проверки · 1/);
 	await p.evaluate(()=>window.inventory={revision:snapshot.revision,state:'pending',reason:'none',routing:'unchecked',sockets:'unchecked',
+		bypass:'unchecked',enabled:0,expected_full:0,full:0,dns:0,
 		sections:0,nodes:0,profiles:0,rules:0,acls:0,listeners:0,subscriptions:0,mapped:0,unknown:0});
 	await poll(p);
 	assert.match(await section.innerText(),/несохранённые изменения/);
 	assert.doesNotMatch(await section.innerText(),/Узлы ·/);
+});
+
+test('migration inventory distinguishes full bridge returns from port 53 and discards stale evidence',async t=>{
+	const p=await open(t,{width:320});
+	const section=p.locator('#minos-migration');
+	await p.evaluate(()=>window.inventory={revision:snapshot.revision,state:'observed',reason:'none',routing:'matched',sockets:'observed',
+		sections:9,nodes:1,profiles:1,rules:1,acls:3,listeners:0,subscriptions:0,mapped:9,unknown:0,
+		bypass:'different',enabled:2,expected_full:1,full:2,dns:0});
+	await section.locator('summary').click({timeout:1500});
+	await section.getByText(/Исключения мостов расходятся/).waitFor({timeout:1500});
+	assert.match(await section.innerText(),/Все порты TCP и UDP · 2.*настройках · 1/);
+	for(const patch of [{bypass:'matched',full:1,dns:1},{bypass:'different',full:1,dns:1},
+		{bypass:'unsupported',full:0,dns:0},{bypass:'unavailable',full:0,dns:0}]) {
+		await p.evaluate(patch=>Object.assign(inventory,patch),patch);
+		await poll(p);
+		const text=await section.innerText();
+		if(patch.bypass==='matched') assert.match(text,/Только порт 53 · 1/);
+		else assert.doesNotMatch(text,/Исключения мостов совпадают/);
+		if(!patch.full) assert.doesNotMatch(text,/Все порты TCP и UDP/);
+	}
+	await p.evaluate(()=>window.base={...inventory});
+	for(const patch of [{enabled:4},{enabled:0},{expected_full:3},{full:1},{dns:1},{bypass:'none'},
+		{bypass:'matched',full:2},{bypass:'matched',full:1},{bypass:'private.invalid'}]) {
+		await p.evaluate(patch=>window.inventory={...base,...patch},patch);
+		await poll(p);
+		assert.match(await section.innerText(),/Нет актуальных данных/);
+		assert.doesNotMatch(await section.innerText(),/Все порты TCP и UDP|private.invalid/);
+	}
 });
 
 async function resolverPanel(t) {

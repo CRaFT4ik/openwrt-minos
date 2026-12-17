@@ -281,8 +281,15 @@ function migrationPanel() {
 	const message=E('p',{role:'status'}), list=E('ul');
 	const node=E('details',{id:'minos-migration'},[
 		E('summary',{},'Проверка настроек PassWall2'),
-		E('p',{},'Minos сверяет сохранённые настройки с файлом основного профиля Xray. Проверка не показывает, какой маршрут использует работающий VPN.'),
+		E('p',{},'Перед переносом сверьте основной профиль Xray, порты прокси и исключения в цепочках IPv4 PassWall2. Эта проверка не показывает фактический маршрут пакетов.'),
 		message,list
+	]);
+	const bypass=new Map([
+		['none','Нет включённых исключений для мостов.'],
+		['matched','Исключения мостов совпадают с настройками в проверенных цепочках IPv4 PassWall2.'],
+		['different','Исключения мостов расходятся с настройками. Перед переносом проверьте, для каких мостов PassWall2 пропускает только порт 53, а для каких все порты.'],
+		['unsupported','Не удалось однозначно определить исключения мостов в правилах IPv4 PassWall2. Отложите перенос.'],
+		['unavailable','Правила IPv4 PassWall2 недоступны. Повторим проверку автоматически.']
 	]);
 	const sockets=new Map([
 		['observed','TCP-порты принадлежат ожидаемым процессам Xray.'],
@@ -310,7 +317,13 @@ function migrationPanel() {
 	const fields=[['nodes','Узлы'],['profiles','Профили маршрутизации'],['rules','Правила'],
 		['acls','Правила доступа'],['listeners','Секции локальных прокси (socks)'],['subscriptions','Подписки']];
 	return observation(node,message,list,migration,(r,clear)=>{
+		const compared=['matched','different'].includes(r.bypass);
 		if (!states.has(r.state) || (r.state==='observed' ? !routing.has(r.routing) : r.routing!=='unchecked') ||
+			(r.state==='observed' ? !bypass.has(r.bypass) || (r.bypass==='none')!==(r.enabled===0) :
+				r.bypass!=='unchecked' || r.enabled!==0) ||
+			[r.enabled,r.full,r.dns,r.expected_full].some(n=>!Number.isInteger(n) || n<0 || n>r.acls) ||
+			r.expected_full>r.enabled || r.full+r.dns>r.enabled || (!compared && (r.full || r.dns)) ||
+			(r.bypass==='matched' && (r.full!==r.expected_full || r.full+r.dns!==r.enabled)) ||
 			(r.state==='observed' ? !sockets.has(r.sockets) : r.sockets!=='unchecked') ||
 			!Number.isInteger(r.sections) || r.sections<0 || r.sections>4096 ||
 			['mapped','unknown',...fields.map(([key])=>key)].some(k=>!Number.isInteger(r[k]) || r[k]<0 || r[k]>r.sections) ||
@@ -325,7 +338,11 @@ function migrationPanel() {
 			return clear(r.reason==='limit' ? 'Превышен допустимый размер конфигурации.' :
 				r.reason==='duplicate' ? 'Проверьте повторяющиеся записи PassWall2.' : states.get(r.state));
 		message.textContent=r.state==='observed' ? routing.get(r.routing) : states.get(r.state);
-		list.replaceChildren(...(r.state==='observed' ? [E('li',{},sockets.get(r.sockets))] : []),
+		list.replaceChildren(...(r.state==='observed' ? [E('li',{},sockets.get(r.sockets)),E('li',{},bypass.get(r.bypass))] : []),
+			...(compared ? [
+				E('li',{},'Возврат из цепочки IPv4 PassWall2 по мостам. Все порты TCP и UDP · '+r.full+' (в настройках · '+r.expected_full+')'),
+				E('li',{},'Только порт 53 · '+r.dns+' (в настройках · '+(r.enabled-r.expected_full)+')')
+			] : []),
 			E('li',{},'Распознано секций · '+r.mapped+' из '+r.sections),
 			...fields.map(([k,label])=>E('li',{},label+' · '+r[k])),
 			...(r.unknown ? [E('li',{},'Требуют проверки · '+r.unknown)] : []));
