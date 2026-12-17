@@ -10,6 +10,9 @@ import tempfile
 
 import arm_peer
 
+if not __debug__:
+    raise RuntimeError("Run this regression with Python assertions enabled")
+
 
 def refused(directory):
     try:

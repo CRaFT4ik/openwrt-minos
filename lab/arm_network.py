@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 import socket
+import socketserver
 import secrets
 import signal
 import struct
@@ -41,6 +42,85 @@ class Outside(HTTPServer):
         return True
 
 
+class Outside6(Outside):
+    address_family = socket.AF_INET6
+
+
+class DatagramEcho(socketserver.BaseRequestHandler):
+    def handle(self):
+        data, transport = self.request
+        transport.sendto(data, self.client_address)
+
+
+class UDPOutside(socketserver.UDPServer):
+    hits = 0
+
+    def verify_request(self, request, address):
+        self.hits += 1
+        return True
+
+
+class UDPOutside6(UDPOutside):
+    address_family = socket.AF_INET6
+
+
+def controls(stack):
+    _require_private_namespace()
+    listeners = {}
+    for family, address, http, udp in (
+            ('', '198.51.100.2', Outside, UDPOutside),
+            ('6', '2001:db8:4::2', Outside6, UDPOutside6)):
+        for tag, transport, handler in (('direct', http, Direct), ('direct_udp', udp, DatagramEcho)):
+            service = stack.enter_context(transport((address, 18090), handler))
+            listeners[tag + family] = service
+            thread = Thread(target=service.serve_forever, args=(.1,))
+            thread.start()
+            stack.callback(thread.join)
+            stack.callback(service.shutdown)
+    return listeners
+
+
+def client(action):
+    _require_private_namespace()
+    v6 = action.endswith('6')
+    direct = action.startswith('direct')
+    if direct:
+        destination = '2001:db8:4::2' if v6 else '198.51.100.2'
+    else:
+        destination = '2001:db8:5::5' if v6 else '209.0.0.5'
+    route, = json.loads(ip('-j', 'route', 'get', destination))
+    addresses = ('2001:db8:1::1', '2001:db8:1::2') if v6 else ('192.168.1.1', '192.168.1.2')
+    if (route.get('dev'), route.get('gateway'), route.get('prefsrc')) != ('tap0', *addresses):
+        raise RuntimeError('unexpected route to isolated server')
+    if action == 'route':
+        return route['gateway']
+    target = destination, 18090 if direct else 18088
+    timeout = 2 if direct else 12
+    try:
+        if 'udp' in action:
+            marker = secrets.token_bytes(1100)
+            with socket.socket(socket.AF_INET6 if v6 else socket.AF_INET, socket.SOCK_DGRAM) as channel:
+                channel.settimeout(timeout)
+                channel.connect(target)
+                channel.sendall(marker)
+                reply = channel.recv(65535)
+        else:
+            marker = secrets.token_bytes(6000)
+            with socket.create_connection(target, timeout=timeout) as stream:
+                stream.sendall(b'GET / HTTP/1.0\r\n\r\n' if direct else marker)
+                with stream.makefile('rb') as reader:
+                    if direct:
+                        return reader.readline(100) == b'HTTP/1.0 204 No Content\r\n'
+                    reply = reader.read(len(marker))
+    except (ConnectionRefusedError, ConnectionResetError, TimeoutError, BrokenPipeError):
+        if direct:
+            return False
+        raise
+    if reply != marker:
+        raise ConnectionError('invalid echo')
+    return True if direct else len(reply)
+
+
 def inspect(role, action, outside=None):
     _require_private_namespace()
     if {name for _, name in socket.if_nameindex()} != {'lo', 'tap0'}:
@@ -51,32 +131,10 @@ def inspect(role, action, outside=None):
         with socket.create_connection(('198.51.100.1', 22), timeout=5) as conn:
             return conn.recv(128).startswith(b'SSH-2.0-')
     if role == 'wan' and action == 'hits':
-        return outside.hits
-    if action in ('route', 'echo', 'direct') and role == 'lan':
-        destination = '198.51.100.2' if action == 'direct' else '209.0.0.5'
-        route, = json.loads(ip('-j', 'route', 'get', destination))
-        if (route.get('dev'), route.get('gateway'), route.get('prefsrc')) != (
-                'tap0', '192.168.1.1', '192.168.1.2'):
-            raise RuntimeError('unexpected route to isolated echo server')
-        if action == 'route':
-            return route['gateway']
-    if role == 'lan' and action == 'direct':
-        try:
-            with socket.create_connection(('198.51.100.2', 18090), timeout=3) as conn:
-                conn.sendall(b'GET / HTTP/1.0\r\n\r\n')
-                with conn.makefile('rb') as reply:
-                    return reply.readline(100) == b'HTTP/1.0 204 No Content\r\n'
-        except (ConnectionRefusedError, ConnectionResetError, TimeoutError, BrokenPipeError):
-            return False
-    if action == 'echo' and role == 'lan':
-        marker = secrets.token_bytes(6000)
-        with socket.create_connection(('209.0.0.5', 18088), timeout=12) as stream:
-            stream.sendall(marker)
-            with stream.makefile('rb') as reader:
-                reply = reader.read(len(marker))
-            if reply != marker:
-                raise ConnectionError('invalid tunnel echo')
-            return len(reply)
+        return {name: service.hits for name, service in outside.items()}
+    if role == 'lan' and action in ('route', 'echo', 'echo6', 'udp', 'udp6',
+                                    'direct', 'direct6', 'direct_udp', 'direct_udp6'):
+        return client(action)
     raise ValueError('unsupported lab operation')
 
 
@@ -103,11 +161,9 @@ def worker(role, directory, control):
         else:
             from arm_peer import server
             stack.enter_context(server(directory))
-            outside = stack.enter_context(Outside(('198.51.100.2', 18090), Direct))
-            thread = Thread(target=outside.serve_forever, args=(.1,))
-            thread.start()
-            stack.callback(thread.join)
-            stack.callback(outside.shutdown)
+            # IPv6 is routed. The guest does not masquerade its LAN prefix.
+            ip('-6', 'route', 'add', '2001:db8:1::/64', 'via', '2001:db8:4::1')
+            outside = controls(stack)
         socket.send_fds(control, [b'ready'], [tap.fileno()])
         while msg := control.recv(128):
             try:

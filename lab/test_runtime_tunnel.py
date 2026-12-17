@@ -10,6 +10,7 @@ from pathlib import Path
 import secrets
 import shlex
 import sys
+import subprocess
 import tempfile
 import time
 
@@ -118,6 +119,8 @@ test "${#session}" = 32
         boot += edit(dict(version=1, base_revision="2", patch=dict(kill_switch=False)), tab, 'vpn')
     return boot + """
 test "$(curl -sS --max-time 5 -o /dev/null -w '%{http_code}' http://198.51.100.2:18090/)" = 204
+test "$(curl -g -sS --max-time 5 -o /dev/null -w '%{http_code}' 'http://[2001:db8:4::2]:18090/')" = 204
+/tmp/minos-guest-control
 echo 'TEST=> vpn'
 """
 
@@ -149,6 +152,18 @@ def stop_transit(proc):
         raise RuntimeError("guest transit Xray was not stopped")
 
 
+BASELINE = dict(direct=1, direct6=1, direct_udp=1, direct_udp6=1)
+
+
+def blocked(lan, wan):
+    for action in BASELINE:
+        if lan.request(action) or wan.request("hits") != BASELINE:
+            raise RuntimeError("client reached WAN directly via " + action)
+    time.sleep(1)
+    if wan.request("hits") != BASELINE:
+        raise RuntimeError("delayed client bypass")
+
+
 def main(kernel, image, feed, key, repo, mode=None):
     if mode not in (None, "--disarm"):
         raise SystemExit("unknown mode")
@@ -161,6 +176,12 @@ def main(kernel, image, feed, key, repo, mode=None):
         root = Path(d)
         peer = json.loads((root / 'client.json').read_text())
         packages.append((root / 'ca.pem', 'ca.pem'))
+        control = root / "minos-guest-control"
+        subprocess.run(["rustc", "--edition", "2021", "--target", "aarch64-unknown-linux-musl",
+                        "-C", "linker=rust-lld", "-C", "opt-level=s", "-C", "strip=symbols",
+                        str(Path(__file__).with_name("udp_control.rs")), "-o", str(control)],
+                       check=True, timeout=60)
+        packages.append((control, control.name))
         stop = root / 'stop-transit'
         stop.write_text(STOP_TRANSIT)
         packages.append((stop, 'stop-transit'))
@@ -183,31 +204,31 @@ uci commit firewall
 uci set minos_rescue.main.enabled=1''')
 
         def traffic(proc):
-            if lan.request("echo") != 6000:
-                raise RuntimeError("VPN data missing")
-            print("SAMPLE 6000 bytes via guest tunnel", flush=True)
-            if wan.request("hits") != 1 or not wan.request("ssh"):
+            for action, expected in (("echo", 6000), ("echo6", 6000), ("udp", 1100), ("udp6", 1100)):
+                print("SAMPLE checking", action, flush=True)
+                if lan.request(action) != expected:
+                    raise RuntimeError("VPN data missing for " + action)
+                print("SAMPLE", action, expected, "bytes via guest tunnel", flush=True)
+            if wan.request("hits") != BASELINE or not wan.request("ssh"):
                 raise RuntimeError("missing WAN control or SSH greeting")
-            if lan.request("direct") or wan.request("hits") != 1:
-                raise RuntimeError("direct client bypass with a healthy tunnel")
+            blocked(lan, wan)
             stop_transit(proc)
+            if not wan.request("ssh"):
+                raise RuntimeError("WAN SSH unavailable immediately after transit loss")
             if mode == "--disarm":
                 deadline = time.monotonic() + 120
                 while not lan.request("direct"):
                     if time.monotonic() >= deadline:
                         raise RuntimeError("confirmed disarm did not permit client forwarding")
                     time.sleep(1)
-                if wan.request("hits") < 2:
-                    raise RuntimeError("no independent evidence of client forwarding")
-                print("SAMPLE direct client forwarding with confirmed opt-out", flush=True)
+                for action in BASELINE:
+                    if not lan.request(action) or wan.request("hits")[action] < 2:
+                        raise RuntimeError("no direct forwarding for " + action)
+                print("SAMPLE direct TCP/UDP IPv4/IPv6 with confirmed opt-out", flush=True)
             else:
                 for _ in range(3):
-                    if lan.request("direct") or wan.request("hits") != 1:
-                        raise RuntimeError("client reached WAN directly after transit loss")
-                    time.sleep(1)
-                if wan.request("hits") != 1:
-                    raise RuntimeError("delayed client bypass")
-                print("SAMPLE no client bypass on three attempts", flush=True)
+                    blocked(lan, wan)
+                print("SAMPLE no client bypass on three rounds of TCP/UDP IPv4/IPv6", flush=True)
             if not wan.request("ssh"):
                 raise RuntimeError("WAN SSH unavailable during transit loss")
             print("SAMPLE WAN SSH greeting after Xray exit", flush=True)

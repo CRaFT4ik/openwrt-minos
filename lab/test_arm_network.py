@@ -30,6 +30,30 @@ class Network(unittest.TestCase):
                 inspect("lan", "echo")
             connect.assert_not_called()
 
+    def test_both_families_require_the_guest_gateway(self):
+        for action in ('echo', 'echo6', 'udp', 'udp6', 'direct', 'direct6', 'direct_udp', 'direct_udp6'):
+            with self.subTest(action=action), patch('arm_network._require_private_namespace'), \
+                    patch('socket.if_nameindex', return_value=[(1, 'lo'), (2, 'tap0')]), \
+                    patch('arm_network.ip', return_value='[{"dev":"other"}]'), \
+                    patch('socket.socket') as sock, patch('socket.create_connection') as connect:
+                with self.assertRaises(RuntimeError):
+                    inspect('lan', action)
+                sock.assert_not_called()
+                connect.assert_not_called()
+
+    def test_udp_checks_entire_datagram(self):
+        with patch("arm_network._require_private_namespace"), \
+                patch("socket.if_nameindex", return_value=[(1,'lo'),(2,'tap0')]), \
+                patch("arm_network.ip",return_value='[{"dev":"tap0","gateway":"2001:db8:1::1","prefsrc":"2001:db8:1::2"}]'), \
+                patch("socket.socket") as sock:
+            channel = sock.return_value.__enter__.return_value
+            channel.recv.return_value = b'wrong payload'
+            with self.assertRaises(ConnectionError):
+                inspect('lan','udp6')
+            channel.connect.assert_called_once_with(('2001:db8:5::5',18088))
+            channel.recv.side_effect = lambda limit: channel.sendall.call_args.args[0]
+            self.assertEqual(inspect('lan','udp6'), 1100)
+
     def test_isolated_lifetime(self):
         before = socket.if_nameindex()
         with tempfile.TemporaryDirectory() as tmp:
