@@ -181,6 +181,16 @@ pub(super) struct Plan {
     pub url: String,
 }
 impl Plan {
+    #[cfg(test)]
+    pub(super) fn same_static_input(&self, other: &Self) -> bool {
+        self.url == other.url
+            && self.probes.len() == other.probes.len()
+            && self.probes.iter().all(|(id, p)| {
+                other.probes.get(id).is_some_and(|q| {
+                    p.port == q.port && p.timeout == q.timeout && p.interval == q.interval
+                })
+            })
+    }
     pub fn oldest(&self) -> Result<Option<Instant>, Fault> {
         let mut oldest = None;
         for probe in self.probes.values() {

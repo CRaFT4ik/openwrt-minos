@@ -258,6 +258,15 @@ pub struct Candidate {
     plan: Plan,
 }
 impl Candidate {
+    #[cfg(test)]
+    pub(crate) fn same_static_input(&self, other: &Self) -> bool {
+        self.fronts.is_empty()
+            && other.fronts.is_empty()
+            && self.input == other.input
+            && self.sockets == other.sockets
+            && self.dynamic == other.dynamic
+            && self.plan.same_static_input(&other.plan)
+    }
     pub(crate) fn ports(&self) -> impl Iterator<Item = u16> + '_ {
         self.sockets
             .iter()

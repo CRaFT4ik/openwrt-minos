@@ -427,6 +427,90 @@ mod tests {
         }
     }
     #[test]
+    fn a_kill_switch_delta_preserves_the_exact_installed_engine_inputs() {
+        let compile = |doc: &Document, url: &str| {
+            let prepared = dispatch::Prepared::new(
+                doc,
+                transit::Policy::default(),
+                transit::Inventory::default(),
+                vec![],
+                true,
+            )
+            .unwrap();
+            let health = crate::model::Health {
+                enabled: true,
+                probe: Some(url.into()),
+                ..doc.health.clone()
+            };
+            prepared
+                .bind_controller(
+                    settings(doc, "209.0.0.4".parse().unwrap()),
+                    &[],
+                    |_| None,
+                    &[],
+                    Some(&health),
+                )
+                .unwrap()
+        };
+        let mut d = node();
+        let health = "https://209.0.0.4:9443/health";
+        d.profiles[0].fallback = crate::model::Route::Node("peer".into());
+        for router in [false, true] {
+            d.router_vpn = router;
+            for direct in [false, true] {
+                d.listeners.truncate(1);
+                if direct {
+                    let mut extra = d.listeners[0].clone();
+                    extra.id = "direct".into();
+                    extra.port = 10802;
+                    extra.kind = ListenerKind::Http;
+                    extra.route = crate::model::Route::Direct;
+                    d.listeners.push(extra);
+                }
+                d.kill_switch = true;
+                let guarded = compile(&d, health);
+                d.kill_switch = false;
+                let disarmed = compile(&d, health);
+                assert!(guarded
+                    .transit()
+                    .unwrap()
+                    .same_static_input(disarmed.transit().unwrap()));
+                assert!(guarded
+                    .local()
+                    .unwrap()
+                    .same_static_input(disarmed.local().unwrap()));
+                if direct {
+                    assert!(guarded
+                        .direct()
+                        .unwrap()
+                        .same_static_input(disarmed.direct().unwrap()));
+                }
+                assert_ne!(guarded.plan().nft_batch, disarmed.plan().nft_batch);
+                let changed = compile(&d, "https://209.0.0.4:9443/other");
+                assert!(!guarded
+                    .transit()
+                    .unwrap()
+                    .same_static_input(changed.transit().unwrap()));
+                let mut other = d.clone();
+                let crate::model::NodeSettings::VlessRealityVision(node) =
+                    &mut other.nodes[0].settings
+                else {
+                    panic!()
+                };
+                node.port = 443;
+                let changed = compile(&other, health);
+                assert!(!guarded
+                    .transit()
+                    .unwrap()
+                    .same_static_input(changed.transit().unwrap()));
+                assert!(!guarded
+                    .local()
+                    .unwrap()
+                    .same_static_input(changed.local().unwrap()));
+            }
+        }
+    }
+    #[test]
     fn commissioned_probe_required_for_manual_peer() {
         let mut d = node();
         assert!(endpoint(&d, false).is_err());
