@@ -1,5 +1,6 @@
 'use strict';
 'require baseclass';
+'require minos.overview as policy';
 'require minos.routes as routing';
 'require minos.profiles as profiles';
 'require minos.sources as sources';
@@ -192,7 +193,10 @@ return baseclass.extend({
 				['malformed','Проверьте идентификатор, адреса, ссылки и занятость портов.'],
 				['uncertain','Результат неизвестен. Сверьте сохранённые настройки перед следующей правкой.']
 			]);
-			message.textContent = messages.get(reason) ?? 'Не удалось получить данные. Откройте раздел снова.';
+			const hint = policy.unsaved(reason);
+			message.textContent = hint ?? messages.get(reason) ?? 'Не удалось получить данные. Откройте раздел снова.';
+			if (hint && body.querySelector('input[type=password]'))
+				message.textContent += ' Для повторной проверки введите приватные данные заново.';
 		}
 		function suspend(clearDraft = false) {
 			state = null;
@@ -331,7 +335,10 @@ return baseclass.extend({
 				const title = {insert:'Добавить',replace:'Изменить',move:'Переместить',remove:'Удалить'}[row.op];
 				message.textContent = title + ' «' + row.id + '»' + (row.index == null ? '' : ' на позицию ' + (row.index+1));
 				const agree = E('input',{type:'checkbox'});
-				const apply = button('Применить',()=>submit(ticket,agree),true);
+				// Preserve the editor itself, never a copy of the request. Private
+				// controls were cleared by sources.fields before the review.
+				const editor = Array.from(body.childNodes);
+				const apply = button('Применить',()=>submit(ticket,agree,editor),true);
 				apply.disabled = true;
 				agree.addEventListener('change',()=>{apply.disabled = !agree.checked || !freshForApply();});
 				body.replaceChildren();
@@ -358,12 +365,12 @@ return baseclass.extend({
 			} catch (error) { if (ticket === epoch) fail(error); }
 			finally { body.inert = false; }
 		}
-		async function submit(ticket,agree) {
+		async function submit(ticket,agree,editor) {
 			if (!agree.checked || pending || ticket !== epoch || !approval || !freshForApply()) return;
 			pending = true;
 			body.inert = true;
 			const id = approval, before = base;
-			let attempted = false;
+			let attempted = false, refusal;
 			try {
 				await api.authorize();
 				if (ticket !== epoch || !freshForApply() || !agree.checked) throw 'expired_edit';
@@ -378,14 +385,23 @@ return baseclass.extend({
 				reconciliation = {before,after:answer.revision};
 				message.textContent = 'Обновляем сохранённые настройки…';
 			} catch (error) {
-				if (attempted && !['denied','conflict','expired_edit','rejected'].includes(error)) {
+				if (attempted && policy.unsaved(error)) {
+					if (ticket === epoch && before === base && !document.hidden) refusal = error;
+					else fail(error);
+				}
+				else if (attempted && !['denied','conflict','expired_edit','rejected'].includes(error)) {
 					reconciliation = {before};
 					fail('uncertain');
 				}
 				else fail(error);
 			} finally { pending = false; body.inert = false; }
 			invalidate();
-			base = null;
+			if (refusal) {
+				body.replaceChildren(...editor);
+				fail(refusal);
+			}
+			else base = null;
+			// A newer revision invalidates the restored form on refresh.
 			if (attempted) await api.refresh();
 		}
 		for (const [key,label] of tabs) {
