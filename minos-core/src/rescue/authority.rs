@@ -4,6 +4,7 @@
 //! The daemon can check identity and drift; it cannot grant custody to itself.
 use super::{invalid, require};
 use serde::{Deserialize, Serialize};
+use std::net::SocketAddr;
 use std::{
     fs,
     io::{ErrorKind, Read, Result, Write},
@@ -20,6 +21,12 @@ struct Settings {
     xray_sha256: String,
     exclusive: bool,
     probe: Option<ProbeSettings>,
+    #[serde(
+        default,
+        deserialize_with = "listeners",
+        skip_serializing_if = "Option::is_none"
+    )]
+    local_doh: Option<Vec<SocketAddr>>,
 }
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -33,11 +40,31 @@ pub(crate) struct Probe {
     pub(crate) ip: std::net::IpAddr,
     pub(crate) health: crate::model::Health,
 }
+// Missing is the legacy System selection. Never decode null or an empty
+// list as permission to use a direct upstream.
+pub(crate) fn listeners<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> std::result::Result<Option<Vec<SocketAddr>>, D::Error> {
+    let servers = Vec::<SocketAddr>::deserialize(d)?;
+    crate::dns::check_local_servers(&servers)
+        .map_err(|_| serde::de::Error::custom("invalid local DNS listeners"))?;
+    Ok(Some(servers))
+}
+
 const MAX_BYTES: u64 = 4096;
+#[cfg(test)]
+pub(super) fn render(engine: [u8; 32], url: &str, ip: Option<std::net::IpAddr>) -> Result<Vec<u8>> {
+    render_with_dns(engine, url, ip, None)
+}
+
 // Serialize with the same closed schema that will be read during boot.
 // Passing URL validation alone does not ensure the final envelope fits.
-#[allow(dead_code)] // Private commissioning path, no mutating caller yet.
-pub(super) fn render(engine: [u8; 32], url: &str, ip: Option<std::net::IpAddr>) -> Result<Vec<u8>> {
+pub(super) fn render_with_dns(
+    engine: [u8; 32],
+    url: &str,
+    ip: Option<std::net::IpAddr>,
+    local_doh: Option<&[SocketAddr]>,
+) -> Result<Vec<u8>> {
     use std::fmt::Write as _;
     require(url.len() <= MAX_BYTES as usize)?;
     let mut xray_sha256 = String::with_capacity(64);
@@ -48,16 +75,29 @@ pub(super) fn render(engine: [u8; 32], url: &str, ip: Option<std::net::IpAddr>) 
         profile: PROFILE.to_owned(),
         xray_sha256,
         exclusive: true,
+        local_doh: local_doh.map(<[_]>::to_vec),
         probe: Some(ProbeSettings {
             url: url.to_owned(),
             ip,
         }),
     })?;
-    let (digest, probe) = parse(&bytes)?;
-    require(digest == engine && probe.is_some())?;
+    let parsed = decode(&bytes)?;
+    require(
+        parsed.engine == engine && parsed.probe.is_some() && parsed.local_doh.as_deref() == local_doh,
+    )?;
     Ok(bytes)
 }
 pub(super) fn parse(bytes: &[u8]) -> Result<([u8; 32], Option<Probe>)> {
+    decode(bytes).map(|s| (s.engine, s.probe))
+}
+
+struct Parsed {
+    engine: [u8; 32],
+    probe: Option<Probe>,
+    local_doh: Option<Vec<SocketAddr>>,
+}
+
+fn decode(bytes: &[u8]) -> Result<Parsed> {
     require(bytes.len() <= MAX_BYTES as usize)?;
     let s: Settings = serde_json::from_slice(bytes)?;
     require(s.profile == PROFILE && s.exclusive)?;
@@ -82,7 +122,11 @@ pub(super) fn parse(bytes: &[u8]) -> Result<([u8; 32], Option<Probe>)> {
     } else {
         None
     };
-    Ok((out, probe))
+    Ok(Parsed {
+        engine: out,
+        probe,
+        local_doh: s.local_doh,
+    })
 }
 
 pub(super) fn approved_digest(digest: &[u8]) -> Result<[u8; 32]> {
@@ -112,20 +156,38 @@ impl Grant {
         Self::settings().map(|(grant, _)| grant)
     }
     pub(crate) fn settings() -> Result<(Self, Option<Probe>)> {
+        let (grant, parsed) = Self::at(Path::new(ROOT), 0)?;
+        Ok((grant, parsed.probe))
+    }
+
+    fn at(root: &Path, uid: u32) -> Result<(Self, Parsed)> {
         use sha2::{Digest, Sha256};
-        let root = Path::new(ROOT);
         let d = fs::symlink_metadata(root)?;
-        require(d.is_dir() && d.uid() == 0 && d.mode() & 0o7777 == 0o700)?;
-        let (bytes, id) = read(&root.join("runtime.json"), 0)?;
-        let (engine, probe) = parse(&bytes)?;
+        require(d.is_dir() && d.uid() == uid && d.mode() & 0o7777 == 0o700)?;
+        let (bytes, id) = read(&root.join("runtime.json"), uid)?;
+        let parsed = decode(&bytes)?;
         Ok((
             Self {
-                engine,
+                engine: parsed.engine,
                 id,
                 digest: Sha256::digest(&bytes).into(),
             },
-            probe,
+            parsed,
         ))
+    }
+
+    pub(crate) fn factory(root: &Path, uid: u32) -> Result<Option<(Self, crate::model::Resolver)>> {
+        match fs::symlink_metadata(root.join("runtime.json")) {
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e),
+            Ok(_) => {}
+        }
+        let (grant, parsed) = Self::at(root, uid)?;
+        let mode = match parsed.local_doh {
+            None => crate::model::Resolver::System,
+            Some(local_doh) => crate::model::Resolver::Dnsmasq { local_doh },
+        };
+        Ok(Some((grant, mode)))
     }
 }
 
@@ -200,6 +262,38 @@ pub(crate) fn fresh(root: &Path, revision: u64) -> Result<bool> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn dns_choice_is_explicit_and_never_falls_back_on_invalid_input() {
+        let input = |extra: &str| {
+            format!(
+                r#"{{"profile":"static-bridge-v1","xray_sha256":"{}","exclusive":true{extra}}}"#,
+                "aa".repeat(32)
+            )
+        };
+        assert!(decode(input("").as_bytes()).unwrap().local_doh.is_none());
+        let approved = r#","local_doh":["127.0.0.1:5053","127.0.0.1:5054","127.0.0.1:5055"]"#;
+        assert_eq!(
+            decode(input(approved).as_bytes())
+                .unwrap()
+                .local_doh
+                .unwrap()
+                .len(),
+            3
+        );
+        for bad in [
+            "null",
+            "[]",
+            r#"["127.0.0.1:53"]"#,
+            r#"["127.0.0.1:0"]"#,
+            r#"["198.51.100.1:5053"]"#,
+            r#"["127.0.0.1:5053","127.0.0.1:5053"]"#,
+            r#"["[::ffff:127.0.0.1]:5053"]"#,
+            r#"["127.0.0.1:5053",null]"#,
+        ] {
+            assert!(decode(input(&format!(",\"local_doh\":{bad}")).as_bytes()).is_err());
+        }
+    }
+
     #[test]
     fn health_target_is_explicit_and_unambiguous() {
         let input = |probe: &str| {

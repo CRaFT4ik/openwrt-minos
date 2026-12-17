@@ -219,7 +219,7 @@ pub(super) fn system_inventory(i: &Inventory) -> Result<(), Error> {
     Ok(())
 }
 
-pub(super) fn check_proxy(servers: &[SocketAddr], i: &Inventory) -> Result<(), Error> {
+pub(crate) fn check_local_servers(servers: &[SocketAddr]) -> Result<(), Error> {
     if !(1..=16).contains(&servers.len())
         || servers.iter().enumerate().any(|(n, s)| {
             !canonical(s)
@@ -230,6 +230,11 @@ pub(super) fn check_proxy(servers: &[SocketAddr], i: &Inventory) -> Result<(), E
     {
         return Err(Error::InvalidListener);
     }
+    Ok(())
+}
+
+pub(super) fn check_proxy(servers: &[SocketAddr], i: &Inventory) -> Result<(), Error> {
+    check_local_servers(servers)?;
     let proxy = i.proxy.as_ref().ok_or(Error::ProxyMissing)?;
     if !proxy.running {
         return Err(Error::ProxyStopped);
@@ -270,6 +275,35 @@ fn reconcile(servers: &[SocketAddr], i: &Inventory) -> Vec<Change> {
         changes.push(Change::ReloadPrimary);
     }
     changes
+}
+
+/// Validate configuration alignment only. This grants no right to restart
+/// services, change DNS ownership or install packet interception.
+pub(crate) fn aligned(resolver: &Resolver, i: &Inventory) -> Result<(), Error> {
+    if i.primary != "127.0.0.1:53".parse().unwrap()
+        || i.automatic
+        || i.force_dns
+        || i.backup_present
+        || i.active.domains.iter().any(|d| d.target.is_some())
+    {
+        return Err(Error::AmbiguousOwner);
+    }
+    check_domains(&i.active.domains, i)?;
+    match resolver {
+        Resolver::System => system_inventory(i),
+        Resolver::Dnsmasq { local_doh } => {
+            check_proxy(local_doh, i)?;
+            if !i.active.no_resolv
+                || !i.persisted.no_resolv
+                || i.active.servers != *local_doh
+                || i.persisted.servers != *local_doh
+            {
+                return Err(Error::ListenerMismatch);
+            }
+            Ok(())
+        }
+        _ => Err(Error::Unsupported),
+    }
 }
 
 /// Plan only the shared base resolver. Profile features such as ECS, hosts,
