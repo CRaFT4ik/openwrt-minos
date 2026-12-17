@@ -136,9 +136,27 @@ for i in $(seq 1 20); do
 done
 echo "SAMPLE setup $result"
 case "$result" in eligible|wan_change|staged) ;; *)
+ # Read-only snapshots from the refused boot. The site report is asynchronous
+ # and describes a running site, so an idle standby WAN can be unsupported.
+ ubus call minos site |sed 's/^/SAMPLE site-before /'
+ for family in -4 -6; do
+  ip "$family" route show table all |sed "s/^/SAMPLE route$family /"
+  ip "$family" rule show |sed "s/^/SAMPLE rule$family /"
+ done
  ubus call network.interface dump |sed 's/^/SAMPLE net /'
+ for device in br-lan eth0 eth1; do
+  ubus call network.device status "{\"name\":\"$device\"}" |
+   grep -E '"(present|up|carrier|type|link-advertising|ifindex|macaddr|bridge-members|mtu|eth0|eth1)"' |
+   sed "s/^/SAMPLE device $device /"
+ done
  ip -j addr show |sed 's/^/SAMPLE addr /'
  uci export network |sed 's/^/SAMPLE uci /'
+ nft list tables |sed 's/^/SAMPLE nft /'
+ nft list table inet fw4 |
+  grep -Ei 'hook |policy |(iifname|oifname) |flowtable|flow offload|flow add|tproxy|redirect|dnat|mark |dport (53|853)|minos|https-dns-proxy' |
+  sed 's/^/SAMPLE fw4 /'
+ logread |grep -i minos |tail -24 |sed 's/^/SAMPLE log /'
+ ubus call minos site |sed 's/^/SAMPLE site-after /'
  ;; esac
 """
 CHECK = INITIAL + 'test "$result" = eligible\n' + review_checks() + r"""
