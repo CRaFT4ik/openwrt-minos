@@ -215,3 +215,30 @@ fn reject_impossible_proxy_or_backup_state() {
     r.backup = true;
     assert!(!r.valid());
 }
+
+#[test]
+fn migration_checks_exact_selected_service_without_claiming_custody() {
+    let mut i = local(true);
+    assert!(
+        matches!(migration(&i,true),Some(Resolver::Dnsmasq{local_doh}) if local_doh==target().servers)
+    );
+    assert!(migration(&i, false).is_none());
+    i.inventory.automatic = true;
+    i.inventory.backup_present = true;
+    assert!(migration(&i, true).is_some());
+    i.inventory.active.servers.clear();
+    assert!(migration(&i, true).is_none());
+    let mut i = local(false);
+    assert!(migration(&i, true).is_none());
+    i.inventory.proxy = None;
+    i.endpoints.clear();
+    i.inventory.active.servers.clear();
+    i.inventory.persisted.servers.clear();
+    i.inventory.active.no_resolv = false;
+    i.inventory.persisted.no_resolv = false;
+    assert!(migration(&i, false).is_none());
+    i.inventory
+        .resolv_servers
+        .push("192.0.2.3:53".parse().unwrap());
+    assert!(matches!(migration(&i, false), Some(Resolver::System)));
+}

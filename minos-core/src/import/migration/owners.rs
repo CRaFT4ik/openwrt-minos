@@ -169,7 +169,7 @@ pub(super) fn trusted(uid: u32, mode: u32, file: bool) -> bool {
     let kind = if file { libc::S_IFREG } else { libc::S_IFDIR };
     uid == 0 && mode & libc::S_IFMT == kind && mode & 0o7022 == 0 && mode & 0o111 != 0
 }
-fn sample(p: &Plan) -> Check<Sample> {
+pub(super) fn sample(p: &Plan) -> Check<Sample> {
     let proc = Path::new("/proc");
     let mut s = Sample {
         net: identity(&io(fs::metadata("/proc/self/ns/net"))?),

@@ -8,6 +8,7 @@ use serde_json::{json, Value};
 use ProxyPaths::{Different, Matched, Missing, Unavailable, Unsupported as Unknown};
 type Check<T = ()> = Result<T, ProxyPaths>;
 
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) struct Generated(String);
 impl Generated {
     const MAIN: &str = "/tmp/etc/passwall2/acl/acl_default.json";

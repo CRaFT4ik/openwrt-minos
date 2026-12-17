@@ -209,6 +209,8 @@ fn hooks(c: &Chains) -> Option<()> {
 
 #[derive(Default)]
 struct Returns {
+    first: [Option<usize>; 2],
+    interleaved: bool,
     dns: [bool; 2],
     ipv4: [Option<Scope>; 2],
 }
@@ -226,6 +228,7 @@ impl Returns {
 // terminal return after a jump, redirect or mark cannot prove exemption.
 fn collect(rules: &[Value], dns: bool, results: &mut BTreeMap<String, Returns>) -> Option<usize> {
     let mut prefix = 0;
+    let mut previous = None;
     for (index, rule) in rules.iter().enumerate() {
         let Some(selector) = rule
             .as_array()?
@@ -239,6 +242,11 @@ fn collect(rules: &[Value], dns: bool, results: &mut BTreeMap<String, Returns>) 
         let ingress = json!({"match":{"op":"==","left":{"meta":{"key":"iifname"}},"right":name}});
         let ret = json!({"return":null});
         let row = results.entry(name.to_owned()).or_default();
+        // A bridge occurs as one uninterrupted group in each chain.
+        if previous != Some(name) {
+            row.interleaved |= row.first[usize::from(dns)].replace(index).is_some();
+            previous = Some(name);
+        }
         let mut recognized = false;
         for (i, p, transport) in [(0, 6, "tcp"), (1, 17, "udp")] {
             let port = payload(transport, "dport", json!(53));
@@ -326,4 +334,39 @@ fn defaults(tail: &[Value], mark: &[Value]) -> Option<()> {
         ]);
     }
     check(tail == expected)
+}
+
+type BridgeScopes = Vec<(String, bool)>;
+
+/// Private source identity for adoption. Preserve rule order, handles and
+/// every match and verdict. Only observed traffic counts may advance.
+pub(super) fn evidence(bytes: &[u8]) -> Option<(BridgeScopes, Vec<u8>)> {
+    let parsed = parse(bytes)?;
+    let mut ordered = Vec::new();
+    for (name, row) in parsed {
+        check(!row.interleaved)?;
+        ordered.push((
+            row.first[0]?,
+            row.first[1]?,
+            name,
+            row.observed()? == Scope::Full,
+        ));
+    }
+    ordered.sort_unstable();
+    check(ordered.windows(2).all(|p| p[0].1 < p[1].1))?;
+    let mut rows = crate::firewall::decode(bytes).ok()?;
+    for row in &mut rows {
+        if let Some(rule) = row.get_mut("rule") {
+            for e in rule["expr"].as_array_mut()? {
+                if let Some(counter) = e.get_mut("counter") {
+                    *counter = Value::Null;
+                }
+            }
+        }
+    }
+    let pairs = ordered
+        .into_iter()
+        .map(|(_, _, name, full)| (name, full))
+        .collect();
+    Some((pairs, serde_json::to_vec(&rows).ok()?))
 }

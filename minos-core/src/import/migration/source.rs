@@ -214,7 +214,7 @@ pub(super) fn sections(raw: Vec<Raw>, bytes: &[u8]) -> Parsed<Vec<Section>> {
 
 // Root-owned ordinary config and path only. Never follow a symlink,
 // block opening a pipe, or pass source data to a command argument.
-#[derive(PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub(super) struct File {
     pub(super) bytes: Vec<u8>,
     pub(super) stamp: (u64, u64, i64, i64),
@@ -226,7 +226,7 @@ pub(super) enum Fault {
     Pending,
     Invalid(ImportError),
 }
-fn file() -> Result<File, Fault> {
+pub(super) fn file() -> Result<File, Fault> {
     for dir in ["/etc", "/etc/config"] {
         let m = fs::symlink_metadata(dir).map_err(|_| Fault::Source)?;
         if !m.is_dir() || m.uid() != 0 || m.mode() & 0o022 != 0 {
@@ -272,7 +272,7 @@ fn regular(path: &str, limit: usize) -> Result<File, Fault> {
         stamp: (meta.dev(), meta.ino(), meta.ctime(), meta.ctime_nsec()),
     })
 }
-fn generated(key: &proxy::Generated) -> Result<File, Fault> {
+pub(super) fn generated(key: &proxy::Generated) -> Result<File, Fault> {
     let mut path = std::path::PathBuf::from("/");
     for component in ["tmp", "etc", "passwall2"]
         .into_iter()
@@ -344,7 +344,7 @@ pub(super) fn profiles(
         )
     }
 }
-fn capture(rev: u64) -> Result<Report, Fault> {
+pub(super) fn load() -> Result<(File, Vec<Section>), Fault> {
     let before = file()?;
     let raw = parse(&before.bytes).map_err(Fault::Invalid)?;
     let mut cmd = Command::new("/usr/bin/ucode");
@@ -358,6 +358,10 @@ fn capture(rev: u64) -> Result<Report, Fault> {
         return Err(Fault::Pending);
     }
     let rows = sections(raw, &bytes).map_err(Fault::Invalid)?;
+    Ok((before, rows))
+}
+fn capture(rev: u64) -> Result<Report, Fault> {
+    let (before, rows) = load()?;
     let report = Report::inspect_paths(
         rev,
         rows,

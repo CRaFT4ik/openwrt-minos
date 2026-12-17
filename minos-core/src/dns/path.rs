@@ -264,6 +264,26 @@ impl Input {
     }
 }
 
+/// Validate just the observed source of a migration proposal. Package
+/// ownership and packet readiness are checked independently at activation.
+pub(crate) fn migration(s: &openwrt::Report, local: bool) -> Option<Resolver> {
+    let i = &s.inventory;
+    ownership::check_domains(&i.active.domains, i).ok()?;
+    if local {
+        let servers = &i.active.servers;
+        ownership::check_proxy(servers, i).ok()?;
+        if !i.active.no_resolv || !i.persisted.no_resolv || i.persisted.servers != *servers {
+            return None;
+        }
+        Some(Resolver::Dnsmasq {
+            local_doh: servers.clone(),
+        })
+    } else {
+        ownership::system_inventory(i).ok()?;
+        Some(Resolver::System)
+    }
+}
+
 // The age includes the observation itself. Never refresh a timestamp on a
 // read. There is only one joinable worker, even during revision changes.
 const AGE: Duration = Duration::from_secs(9);

@@ -1,5 +1,6 @@
 //! On-demand fixed-source UCI inventory. No runtime, preview or candidate
 //! is returned. Only the aggregate report survives the worker.
+pub mod adoption;
 mod bypass;
 #[cfg(test)]
 mod bypass_tests;
@@ -202,18 +203,7 @@ impl Report {
         ) -> (Routing, Sockets, ProxyPaths),
         table: impl FnOnce() -> Option<Vec<u8>>,
     ) -> Self {
-        // The importer reduces an empty shunt alias to Direct. Preserve the
-        // actual section relationship privately for the generated file check.
-        let aliases = rows
-            .iter()
-            .filter(|s| s.kind == "socks")
-            .filter_map(|s| Some((s.id.clone(), s.peek("node").ok()?.to_owned())))
-            .collect();
-        let tags = rows
-            .iter()
-            .filter(|s| s.kind == "shunt_rules")
-            .filter_map(|s| Some((s.id.clone(), s.peek("remarks").ok()?.to_string())))
-            .collect();
+        let (tags, aliases) = labels(&rows);
         let mut r = Self::empty(revision, State::Observed, Reason::None);
         r.sections = rows.len();
         for row in &rows {
@@ -353,4 +343,16 @@ impl Drop for Cache {
             let _ = worker.join();
         }
     }
+}
+
+// Preserve the original section relationships privately. The importer
+// can reduce an empty secondary shunt to a direct listener.
+fn labels(rows: &[Section]) -> (Tags, Tags) {
+    let map = |kind: &str, key: &str| {
+        rows.iter()
+            .filter(|s| s.kind == kind)
+            .filter_map(|s| Some((s.id.clone(), s.peek(key).ok()?.to_owned())))
+            .collect()
+    };
+    (map("shunt_rules", "remarks"), map("socks", "node"))
 }
