@@ -2,6 +2,9 @@
 //! invocation of a program is part of the end-user protocol.
 mod activation;
 mod adoption;
+// The private consent protocol precedes any RPC or mutating integration.
+#[allow(dead_code)]
+mod commission;
 mod events;
 pub(crate) mod reconnect;
 pub(crate) mod trial;
