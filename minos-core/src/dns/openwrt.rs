@@ -99,6 +99,7 @@ struct Dns {
     local: Option<String>,
     resolvfile: Option<String>,
     noresolv: Option<String>,
+    localuse: Option<String>,
     doh_backup_server: Option<Value>,
     doh_backup_noresolv: Option<String>,
     doh_server: Option<Vec<String>>,
@@ -473,6 +474,9 @@ pub(super) fn assemble(bytes: &[u8], live: Live<'_>, a: Attestation) -> Check<Re
         })
     {
         return Err(Ownership);
+    }
+    if let Some(localuse) = &dns.localuse {
+        flag(localuse)?;
     }
     let persisted = syntax::parse_uci(
         flag(dns.noresolv.as_deref().unwrap_or("0"))?,

@@ -424,3 +424,17 @@ fn current_proxy_command_omits_defaults_and_matches_only_configured_overrides() 
         .extend(["-t".into(), "127.0.0.1:10800".into()]);
     assert!(inspect(manual(), &changed, Attestation::default()).is_err());
 }
+
+#[test]
+fn explicit_primary_localuse_stays_in_the_captured_config() {
+    for mode in ["0", "1"] {
+        let mut v = manual();
+        v["dns"][0]["localuse"] = json!(mode);
+        assert!(inspect(v, &running(), Attestation::default()).is_ok());
+    }
+    for bad in ["2", "yes", ""] {
+        let mut v = manual();
+        v["dns"][0]["localuse"] = json!(bad);
+        assert!(inspect(v, &running(), Attestation::default()).is_err());
+    }
+}

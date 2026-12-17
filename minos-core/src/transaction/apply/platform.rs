@@ -265,6 +265,15 @@ impl Platform {
     fn resolver(&self, doc: &Document) -> Result<()> {
         self.lease.check()?;
         let snapshot = if self.lease.installation.is_some() {
+            let selected = &doc
+                .dns
+                .iter()
+                .find(|dns| dns.id == doc.default_dns)
+                .ok_or_else(invalid)?
+                .resolver;
+            if matches!(selected, crate::model::Resolver::Dnsmasq { .. }) {
+                crate::rescue::startup::verify_router_dns()?;
+            }
             Some(check_dns_settings(doc)?)
         } else {
             None
