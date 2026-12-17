@@ -9,7 +9,7 @@
 **Tech Stack:** Rust, nftables, OpenWrt, LuCI.
 
 ### Task 1. Compare effective bridge returns
-- [ ] Verify a real packaged PassWall2 installation under ARM emulation and derive minimal reproducible fixtures.
-- [ ] Test missing, partial and conflicting selectors and ordering. Add the bounded collector and compare with the structured import.
-- [ ] Show the result in LuCI, test stale and contradictory responses and real guest checks.
-- [ ] Independent QA and architecture review before integration.
+- [x] Verify a real packaged PassWall2 installation under ARM emulation and derive minimal reproducible fixtures.
+- [x] Test missing, partial and conflicting selectors and ordering. Add the bounded collector and compare with the structured import.
+- [x] Show the result in LuCI, test stale and contradictory responses and real guest checks.
+- [x] Independent QA and architecture review before integration.
