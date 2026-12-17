@@ -81,6 +81,7 @@ for (const [theme, width] of [['light', 1120], ['dark', 1120], ['dark', 320], ['
 		assert.equal(await box(p, 'VPN для роутера').isChecked(), false);
 		await button(p, /Проверить/).press('Enter');
 		assert.ok(await button(p, /Подтвердить/).isDisabled());
+		assert.match(await p.locator('.minos-risk').innerText(), /без VPN.*после перезагрузки/i);
 		await capture(p, theme + width + '-review');
 		await p.getByRole('checkbox', { name: /риск/ }).press('Space');
 		await button(p, /Подтвердить/).press('Enter');
