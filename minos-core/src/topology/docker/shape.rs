@@ -121,7 +121,13 @@ pub(super) fn parse(n: Value, c: Value) -> Result<Source> {
     let mut containers = BTreeMap::new();
     let mut pids = BTreeSet::new();
     let mut sandboxes = BTreeSet::new();
-    for x in workloads {
+    for mut x in workloads {
+        // Engine bindings describe sockets. Only the exact dual wildcard
+        // pair is supported and the order of its two members is immaterial.
+        for pair in x.ports.values_mut().flatten() {
+            need(pair.len() == 2)?;
+            pair.sort_unstable_by_key(|p| p.host_ip);
+        }
         need(
             id(&x.id)
                 && id(&x.sandbox)

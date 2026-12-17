@@ -405,8 +405,12 @@ pub fn observe(live: &mut Evidence) -> Result<Observation> {
             .and_then(|v| v.ok_or(Error::Io))
             .inspect_err(|_| live.invalidate())?;
         live.docker = Some(Arc::new(sample));
+        // Discovery alone has no authority. Binding performs the second
+        // full sweep before admitting assignments. Do not extend the lease.
+        live.check()?;
+    } else {
+        live.reobserve()?;
     }
-    live.reobserve()?;
     Ok(Observation {
         epoch: live.epoch.clone(),
         sample: live.docker.clone().ok_or(Error::Changed)?,

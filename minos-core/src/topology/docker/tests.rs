@@ -309,3 +309,12 @@ fn same_projection_is_not_the_same_lease_or_snapshot() {
     assert!(observed.bound(&mut evidence).is_err());
     assert!(observed.bound(&mut evidence).is_err());
 }
+
+#[test]
+fn engine_binding_order_is_not_socket_identity() {
+    let (h, n, c, p) = fixture();
+    let before = parse(&h, &n, &c, p).unwrap();
+    let (h, n, mut c, p) = fixture();
+    c["Ports"]["9443/tcp"].as_array_mut().unwrap().reverse();
+    assert!(before == parse(&h, &n, &c, p).unwrap());
+}
