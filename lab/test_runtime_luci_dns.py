@@ -21,13 +21,29 @@ const executablePath = process.env.CHROMIUM_PATH || path.join(base,
     'ms-playwright/chromium_headless_shell-1223/chrome-headless-shell-win64/chrome-headless-shell.exe');
 const origin = process.argv[1];
 if (!/^https:\/\/127\.0\.0\.1:\d+$/.test(origin)) throw Error('expected loopback');
+const sensitive = /(?:sysauth|cookie|password|authorization|session|token)\s*["']?\s*[:=]|[a-f0-9]{32,}/i;
+const clean = (text, max) => text.split('\n').map(line => sensitive.test(line) ? '[redacted]' : line)
+    .join('\n').slice(0, max);
+const location = raw => {
+    const url = new URL(raw);
+    return clean(url.origin + url.pathname, 240);
+};
 (async () => {
     const browser = await chromium.launch({executablePath, args: [
         '--disable-background-networking', '--no-proxy-server',
         '--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1'
     ]});
+    let page;
+    const errors = [];
+    function record(text) {
+        if (errors.length < 12) errors.push(clean(text, 300));
+    }
     try {
-        const page = await browser.newPage({ignoreHTTPSErrors:true, serviceWorkers:'block'});
+        page = await browser.newPage({ignoreHTTPSErrors:true, serviceWorkers:'block'});
+        page.on('pageerror', err => record('JS ' + err.message));
+        page.on('console', msg => { if (msg.type() === 'error') record(msg.text()); });
+        page.on('response', r => { if (r.status() >= 400) record(r.status() + ' ' + location(r.url())); });
+        page.on('requestfailed', r => record(r.failure()?.errorText + ' ' + location(r.url())));
         await page.route('**/*', route => new URL(route.request().url()).origin === origin
             ? route.continue() : route.abort());
         page.setDefaultTimeout(45000);
@@ -44,7 +60,10 @@ if (!/^https:\/\/127\.0\.0\.1:\d+$/.test(origin)) throw Error('expected loopback
                 await new Promise(resolve => setTimeout(resolve, 300));
             }
         }
-        const login = page.locator('input[name="luci_password"]');
+        // Bootstrap initially renders a hidden form and moves it into a modal
+        // after ui.instantiateView('bootstrap.sysauth') resolves.
+        const login = page.locator('input[name="luci_password"]:visible');
+        await login.or(page.locator('#minos-setup:visible')).first().waitFor();
         if (await login.isVisible()) {
             await page.locator('input[name="luci_username"]').fill('root');
             await login.fill('');
@@ -60,14 +79,29 @@ if (!/^https:\/\/127\.0\.0\.1:\d+$/.test(origin)) throw Error('expected loopback
         await button('Подтвердить запуск после перезагрузки').click();
         await panel.getByText(/План сохранён/).waitFor();
         console.log('SAMPLE HTTPS LuCI accepted owner plan with three DNS proxies');
+    } catch (error) {
+        if (page && !page.isClosed()) {
+            const title = await page.title().catch(() => '');
+            const body = await page.locator('body').innerText({timeout:2000}).catch(() => '');
+            console.error('SAMPLE LuCI failure', JSON.stringify({
+                url:location(page.url()), title:clean(title, 200), body:clean(body, 2000), errors
+            }));
+            const file = path.join(require('node:os').tmpdir(), 'minos-luci-' + process.pid + '.png');
+            const mask = page.locator(sensitive.test(body) ? 'body' : 'input,textarea,[contenteditable]');
+            await page.screenshot({path:file, mask:[mask], timeout:5000})
+                .then(() => console.error('SAMPLE LuCI screenshot', file))
+                .catch(() => console.error('SAMPLE LuCI screenshot unavailable'));
+        }
+        throw error;
     } finally { await browser.close(); }
-})().catch(err => { console.error(err.message); process.exitCode = 1; });
+})().catch(err => { console.error(clean(err.message, 500)); process.exitCode = 1; });
 """
 
 
 def commission(lan, proc):
     with luci_proxy(lan) as origin:
-        subprocess.run(["node.exe", "-e", BROWSER, origin], check=True, timeout=160)
+        if subprocess.run(["node.exe", "-e", BROWSER, origin], timeout=180).returncode:
+            raise RuntimeError("guest LuCI setup failed")
     # Validate the staged disk, then let arm_guest interrupt this boot.
     marker = secrets.token_hex(16)
     command = ("test -s /etc/minos/first-install && test ! -e /etc/minos/runtime.json "
