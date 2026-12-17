@@ -12,7 +12,7 @@ pub(super) fn product_grant(e: Error) -> ActivationBlocker {
         Configuration
     }
 }
-pub(super) fn system_resolver() -> Result<()> {
+pub(super) fn system_resolver() -> Result<crate::dns::openwrt::Capture> {
     use crate::dns::{self, openwrt};
     let snapshot = verified(
         openwrt::capture().inspect_err(|reason| eprintln!("minos: DNS observation {reason:?}")),
@@ -43,19 +43,36 @@ pub(super) fn system_resolver() -> Result<()> {
         dns::preflight(&crate::model::Resolver::System, &approval, inventory)
             .inspect_err(|reason| eprintln!("minos: DNS selection {reason:?}")),
     )?;
-    Ok(())
+    Ok(snapshot)
 }
 
 // Retry only a read-only admission attempt while netifd and its resolver
 // settle. Never retry ownership drift, a failed launch or any journal action.
-fn settle<T>(
-    mut inspect: impl FnMut() -> Admission<T>,
+fn settle<T, S: Eq>(
+    mut inspect: impl FnMut() -> Admission<(T, S)>,
     mut wait: impl FnMut() -> bool,
-) -> Admission<T> {
+) -> Admission<(T, S)> {
+    // dnsmasq can answer briefly during boot before netifd regenerates
+    // its configuration. Require the same daemon, listeners and files
+    // on both sides of the interval before consuming the install permit.
+    let mut previous = None;
     loop {
-        match inspect() {
-            Err(Topology | Resolver) if wait() => continue,
-            result => return result,
+        let blocker = match inspect() {
+            Ok((platform, evidence)) => {
+                if previous.as_ref() == Some(&evidence) {
+                    return Ok((platform, evidence));
+                }
+                previous = Some(evidence);
+                Resolver
+            }
+            Err(reason @ (Topology | Resolver)) => {
+                previous = None;
+                reason
+            }
+            Err(reason) => return Err(reason),
+        };
+        if !wait() {
+            return Err(blocker);
         }
     }
 }
@@ -199,7 +216,7 @@ pub(crate) fn activate(store: &Store) -> Admission<impl Runtime> {
     }
     let writer = Writer::acquire().map_err(|_| Ownership)?;
     let until = Instant::now() + Duration::from_secs(12);
-    let platform = settle(
+    let (platform, resolver) = settle(
         || {
             let commission = Commission::product(&grant).map_err(|e| {
                 if e.kind() == ErrorKind::WouldBlock {
@@ -244,8 +261,13 @@ pub(crate) fn activate(store: &Store) -> Admission<impl Runtime> {
             .map_err(|_| Topology)?;
             platform.plan(&doc).map_err(|_| Configuration)?;
             platform.quiesce().map_err(|_| Ownership)?;
-            platform.resolver().map_err(|_| Resolver)?;
-            Ok(platform)
+            platform.lease.check().map_err(|_| Ownership)?;
+            let evidence = system_resolver().map_err(|_| Resolver)?;
+            dns().map_err(|_| Resolver)?;
+            if Instant::now() >= until {
+                return Err(Resolver);
+            }
+            Ok((platform, evidence))
         },
         || {
             if until.saturating_duration_since(Instant::now()) <= Duration::from_secs(1) {
@@ -265,7 +287,6 @@ pub(crate) fn activate(store: &Store) -> Admission<impl Runtime> {
     })()
     .map_err(|_| Engine)?;
     platform.lease.check().map_err(|_| Ownership)?;
-    eprintln!("minos: runtime checks passed");
     let root = Path::new(installation::ROOT);
     let fresh = installation::fresh(root, doc.revision).map_err(|_| Recovery)?;
     if fresh {
@@ -278,6 +299,11 @@ pub(crate) fn activate(store: &Store) -> Admission<impl Runtime> {
             }
         }
     }
+    // Engine qualification may outlive the observed DNS generation.
+    // Reject drift before creating the journal or consuming runtime-new.
+    resolver.unchanged().map_err(|_| Resolver)?;
+    platform.lease.check().map_err(|_| Ownership)?;
+    eprintln!("minos: runtime checks passed");
     let log = Log::open(writer, fresh).map_err(|_| Recovery)?;
     if fresh {
         fs::remove_file(root.join("runtime-new")).map_err(|_| Recovery)?;
@@ -586,6 +612,32 @@ mod tests {
         }
     }
     #[test]
+    fn dns_must_remain_identical_across_a_boot_interval() {
+        let mut samples = [
+            Ok((1, "old")),
+            Ok((2, "new")),
+            Err(Resolver),
+            Ok((3, "new")),
+            Ok((4, "new")),
+        ]
+        .into_iter();
+        assert_eq!(settle(|| samples.next().unwrap(), || true), Ok((4, "new")));
+        let mut late = [Ok((1, "a")), Err(Resolver)].into_iter();
+        let mut budget = [true, false].into_iter();
+        assert_eq!(
+            settle(|| late.next().unwrap(), || budget.next().unwrap()),
+            Err(Resolver)
+        );
+        let mut samples = [Ok((1, "a")), Ok((2, "b"))].into_iter();
+        let mut waits = [true, false].into_iter();
+        assert_eq!(
+            settle(|| samples.next().unwrap(), || waits.next().unwrap()),
+            Err(Resolver)
+        );
+        assert_eq!(settle(|| Ok((1, "a")), || false), Err(Resolver));
+    }
+
+    #[test]
     fn bounded_boot_wait_stops_on_permanent_failures() {
         let mut tries = 0;
         let r = settle(
@@ -594,16 +646,22 @@ mod tests {
                 if tries < 3 {
                     Err(Topology)
                 } else {
-                    Ok(())
+                    Ok(((), ()))
                 }
             },
             || true,
         );
-        assert_eq!(tries, 3);
+        assert_eq!(tries, 4);
         assert!(r.is_ok());
         for blocker in [Ownership, Recovery, Engine, Configuration, NotCommissioned] {
-            assert_eq!(settle(|| Err::<(), _>(blocker), || panic!()), Err(blocker));
+            assert_eq!(
+                settle(|| Err::<((), ()), _>(blocker), || panic!()),
+                Err(blocker)
+            );
         }
-        assert_eq!(settle(|| Err::<(), _>(Resolver), || false), Err(Resolver));
+        assert_eq!(
+            settle(|| Err::<((), ()), _>(Resolver), || false),
+            Err(Resolver)
+        );
     }
 }
