@@ -963,6 +963,129 @@ test('sources-panel rejects multiple pasted links even after input line folding'
 	assert.equal(await p.evaluate(()=>calls.some(c=>c.method==='review')),false);
 });
 
+const editMethods = p => p.evaluate(()=>calls.filter(c=>['review','submit'].includes(c.method)).map(c=>c.method));
+
+for (const [code,tab,prefix,label,value] of [
+	['unsupported_nodes','Узлы','Узлы','Идентификатор','second'],
+	['unsupported_dns','Профили DNS','DNS','Локальные записи','lab.example 192.0.2.1'],
+	['unsupported_listeners','Локальные прокси','Локальные прокси','Адрес прослушивания','0.0.0.0'],
+	['unsupported_routes','Профили маршрутизации','Маршрутизация','Если ничего не подошло','Блокировать'],
+	['unsupported_acl','Правила доступа','Правила доступа','Порты назначения','443, 8000-8090']
+]) {
+	test('policy refusal at review keeps public fields for '+code,async t=>{
+		const [p,area] = await accessPanel(t,{secure:true,width:360});
+		await p.evaluate(code=>{
+			const reply=accessReply;
+			window.accessReply=(method,body)=>method==='review'?{error:code}:reply(method,body);
+		},code);
+		await area.getByText(tab,{exact:true}).click();
+		await button(area,code==='unsupported_nodes'?'Добавить':'Изменить').click();
+		const field=area.getByLabel(label);
+		if(code==='unsupported_routes') await field.selectOption({label:value});
+		else await field.fill(value);
+		const before=await field.inputValue();
+		if(code==='unsupported_nodes') await area.getByLabel('Ссылка VLESS').fill('vless://fixture-marker@node.invalid:443');
+		await button(area,'Проверить').click();
+		await area.getByText('Изменения не сохранены. '+prefix).waitFor({timeout:2000});
+		await poll(p);
+		assert.deepEqual(await editMethods(p),['review']);
+		assert.doesNotMatch(await area.innerText(),/неизвестен|не подтвержд/);
+		assert.equal(await button(area,'Применить').count(),0);
+		assert.equal(await field.inputValue(),before);
+		assert.ok(await button(area,'Проверить').isEnabled());
+		if(code==='unsupported_nodes') {
+			assert.equal(await area.getByLabel('Ссылка VLESS').inputValue(),'');
+			assert.equal(await p.evaluate(()=>document.body.innerHTML.includes('fixture-marker')),false);
+		}
+		await area.getByText(code==='unsupported_nodes'?'Профили DNS':'Узлы',{exact:true}).click();
+		await button(area,'Добавить').waitFor();
+		assert.doesNotMatch(await area.innerText(),/Изменения не сохранены/);
+	});
+}
+
+test('policy refusal after a tab switch leaves the newly selected editor available',async t=>{
+	const [p,area]=await accessPanel(t);
+	await p.evaluate(()=>{
+		const reply=accessReply;
+		window.accessReply=(method,body)=>method==='review'?
+			new Promise(resolve=>{window.finishDns=()=>resolve({error:'unsupported_dns'});}):reply(method,body);
+	});
+	await area.getByText('Профили DNS',{exact:true}).click();
+	await button(area,'Изменить').click();
+	await area.getByLabel('FakeDNS',{exact:true}).check();
+	await button(area,'Проверить').click();
+	await p.waitForFunction(()=>window.finishDns);
+	await area.getByText('Локальные прокси',{exact:true}).click();
+	await p.evaluate(()=>finishDns());
+	await button(area,'Изменить').waitFor();
+	assert.doesNotMatch(await area.innerText(),/Изменения не сохранены/);
+	await button(area,'Изменить').click();
+	assert.equal(await area.getByLabel('Порт',{exact:true}).inputValue(),'10800');
+	assert.deepEqual(await editMethods(p),['review']);
+});
+
+test('policy refusal at submit allows a port correction only with fresh review and consent',async t=>{
+	const [p,area]=await accessPanel(t,{width:360});
+	await p.evaluate(()=>{
+		const reply=accessReply;
+		let busy=true;
+		window.accessReply=(method,body)=>{
+			if(method==='submit' && busy) { busy=false; return {error:'port_busy'}; }
+			const answer=reply(method,body);
+			if(method==='review' && !busy) answer.result.edit_id='d'.repeat(32);
+			return answer;
+		};
+	});
+	await area.getByText('Локальные прокси',{exact:true}).click();
+	await button(area,'Добавить').click();
+	await area.getByLabel('Идентификатор').fill('extra');
+	await area.getByLabel('Протокол').selectOption('http');
+	await area.getByLabel('Маршрут').selectOption({label:'Напрямую'});
+	const port=area.getByLabel('Порт',{exact:true});
+	await port.fill('11802');
+	await button(area,'Проверить').click();
+	await box(area,/Подтверждаю/).check();
+	await button(area,'Применить').click();
+	await area.getByText('Изменения не сохранены. Порт занят').waitFor({timeout:2000});
+	await poll(p);
+	await poll(p);
+	assert.doesNotMatch(await area.innerText(),/неизвестен|не подтвержд/);
+	assert.equal(await button(area,'Применить').count(),0);
+	assert.deepEqual(await editMethods(p),['review','submit']);
+	assert.equal(await port.inputValue(),'11802');
+	await port.fill('11803');
+	await button(area,'Проверить').click();
+	assert.ok(await button(area,'Применить').isDisabled());
+	assert.equal(await box(area,/Подтверждаю/).isChecked(),false);
+	assert.deepEqual(await p.evaluate(()=>[change.value.id,change.value.port,change.value.kind,change.value.route]),
+		['extra',11803,'http','direct']);
+	await box(area,/Подтверждаю/).check();
+	await button(area,'Применить').click();
+	await p.waitForFunction(()=>window.accepted);
+	assert.deepEqual(await editMethods(p),['review','submit','review','submit']);
+	assert.deepEqual(await p.evaluate(()=>calls.filter(c=>c.method==='submit').map(c=>JSON.parse(c.args[1]).edit_id)),
+		['c'.repeat(32),'d'.repeat(32)]);
+});
+
+for (const [code,label,prefix] of [['unsupported_client_vpn','VPN для клиентов','VPN для клиентов'],
+	['unsupported_policy','VPN для роутера','Политика']]) {
+	test('policy refusal at submit keeps overview choice for '+code,async t=>{
+		const p=await open(t);
+		await p.evaluate(code=>{window.submitFailure=code;},code);
+		await box(p,label).click();
+		const choice=await box(p,label).isChecked();
+		await button(p,'Проверить изменения').click();
+		await button(p,'Подтвердить').click();
+		await view(p).getByText('Изменения не сохранены. '+prefix).waitFor({timeout:2000});
+		await poll(p);
+		assert.doesNotMatch(await view(p).innerText(),/неизвестен|не подтвержд/);
+		assert.deepEqual(await editMethods(p),['review','submit']);
+		assert.equal(await button(p,'Подтвердить').count(),0);
+		assert.equal(await box(p,label).isChecked(),choice);
+		assert.ok(await button(p,'Проверить изменения').isEnabled());
+	});
+}
+
 test('sources-panel protects managed nodes and excludes private values from review or submission',async t=>{
 	const [p,area] = await accessPanel(t,{secure:true,width:360});
 	await area.getByText('Узлы',{exact:true}).click();
