@@ -47,6 +47,29 @@ class Outside6(Outside):
     address_family = socket.AF_INET6
 
 
+def negative_answer(packet):
+    """Answer one ordinary uncompressed question, dropping EDNS options."""
+    if len(packet) < 17 or packet[2] & 0xf8 or packet[4:6] != b'\0\1':
+        return None
+    end = 12
+    while end < len(packet) and packet[end]:
+        if packet[end] > 63:
+            return None
+        end += 1 + packet[end]
+    if end - 12 >= 255 or end + 5 > len(packet):
+        return None
+    flags = bytes([0x80 | (packet[2] & 1), 0x83])
+    return packet[:2] + flags + b'\0\1' + bytes(6) + packet[12:end + 5]
+
+
+class OfflineDNS(socketserver.BaseRequestHandler):
+    def handle(self):
+        data, transport = self.request
+        answer = negative_answer(data)
+        if answer:
+            transport.sendto(answer, self.client_address)
+
+
 class DatagramEcho(socketserver.BaseRequestHandler):
     def handle(self):
         data, transport = self.request
@@ -67,6 +90,12 @@ class UDPOutside6(UDPOutside):
 
 def controls(stack):
     _require_private_namespace()
+    # Match the guest's advertised WAN resolver. No recursion or host DNS.
+    resolver = stack.enter_context(socketserver.UDPServer(('198.51.100.2', 53), OfflineDNS))
+    worker = Thread(target=resolver.serve_forever, args=(.1,))
+    worker.start()
+    stack.callback(worker.join)
+    stack.callback(resolver.shutdown)
     listeners = {}
     for family, address, http, udp in (
             ('', '198.51.100.2', Outside, UDPOutside),

@@ -13,6 +13,17 @@ from unittest.mock import Mock, patch
 
 
 class Network(unittest.TestCase):
+    def test_offline_resolver_preserves_question_and_never_forwards(self):
+        from arm_network import negative_answer
+        header = bytes.fromhex("cafe01000001000000000001")
+        query = b"\x04test\x07invalid\0\0\x01\0\x01"
+        edns = bytes.fromhex("00002904d0000000000000")
+        self.assertEqual(negative_answer(header + query + edns),
+                         bytes.fromhex("cafe81830001000000000000") + query)
+        for invalid in (b"", header, header + query[:-1], header + b"\xc0\x0c\0\1\0\1",
+                        bytes.fromhex("cafe81830001000000000000") + query):
+            self.assertIsNone(negative_answer(invalid))
+
     def test_explicit_rejection_only_counts_for_direct_controls(self):
         with patch("arm_network._require_private_namespace"), \
                 patch("socket.if_nameindex", return_value=[(1, 'lo'), (2, 'tap0')]), \
