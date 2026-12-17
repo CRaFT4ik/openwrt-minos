@@ -1,6 +1,5 @@
-//! Standalone startup for a physically disconnected, explicitly commissioned
-//! test image. This build asserts independent custody and absence of bypasses
-//! for the lifetime of the guest. No board is commissioned by a profile name.
+//! Standalone protected startup. Product admission requires an appliance
+//! grant in addition to UCI. Isolated builds support a separate lab profile.
 use super::*;
 use sha2::{Digest, Sha256};
 use std::{net::Ipv4Addr, path::Path, thread};
@@ -75,7 +74,7 @@ fn run(f: impl FnOnce(&mut Stage) -> Result<()>) -> std::result::Result<(), Stag
     let mut stage = Stage::Owner;
     f(&mut stage).map_err(|_| stage)
 }
-fn config(stage: &mut Stage) -> Result<[u8; 32]> {
+fn config(stage: &mut Stage) -> Result<([u8; 32], Option<[u8; 32]>)> {
     *stage = Stage::Files;
     let before = stamp()?;
     *stage = Stage::Uci;
@@ -84,9 +83,16 @@ fn config(stage: &mut Stage) -> Result<[u8; 32]> {
     let bytes = exchange(cmd, b"", Duration::from_secs(3)).map_err(|_| invalid())?;
     require(bytes.len() <= 65536)?;
     *stage = Stage::Profile;
-    validate(&serde_json::from_slice(&bytes)?)?;
+    let v = serde_json::from_slice(&bytes)?;
+    validate(&v)?;
+    let grant = if one(&v["minos_rescue"])?["profile"] == authority::PROFILE {
+        Some(authority::Grant::read()?.digest)
+    } else {
+        require(cfg!(feature = "isolated-rescue"))?;
+        None
+    };
     require(stamp()? == before)?;
-    Ok(before)
+    Ok((before, grant))
 }
 
 fn one(v: &Value) -> Result<&Value> {
@@ -144,7 +150,8 @@ fn validate(v: &Value) -> Result<()> {
         setting[".type"] == "rescue"
             && setting[".name"] == "main"
             && setting["enabled"] == "1"
-            && setting["profile"] == PROFILE,
+            && (setting["profile"] == authority::PROFILE
+                || (cfg!(any(test, feature = "isolated-rescue")) && setting["profile"] == PROFILE)),
     )?;
     let defaults = one(&v["defaults"])?;
     for key in ["flow_offloading", "flow_offloading_hw"] {
@@ -173,9 +180,21 @@ fn validate(v: &Value) -> Result<()> {
             ("interface", "wan") => {
                 fields(
                     s,
-                    &["device", "proto", "ipaddr", "netmask", "ip6addr", "auto"],
+                    &[
+                        "device", "proto", "ipaddr", "netmask", "ip6addr", "auto", "dns",
+                    ],
                 )?;
                 require(s["device"] == "eth1" && s["auto"] == "0")?;
+                if let Some(dns) = s.get("dns") {
+                    require(setting["profile"] == authority::PROFILE)?;
+                    let addr = text(dns)?.parse::<Ipv4Addr>().map_err(|_| invalid())?;
+                    require(
+                        !addr.is_unspecified()
+                            && !addr.is_loopback()
+                            && !addr.is_multicast()
+                            && !addr.is_broadcast(),
+                    )?;
+                }
                 wan = Some(addresses(s)?);
                 2
             }
@@ -258,6 +277,8 @@ struct Generation {
 #[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Gate {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    grant: Option<[u8; 32]>,
     config: [u8; 32],
     ports: [u32; 2],
     requested: Option<Generation>,
@@ -333,8 +354,8 @@ fn ports(net: &topology::Inventory, cold: bool) -> Result<[u32; 2]> {
     Ok(ports)
 }
 
-// This type exists only in the isolated image build. Continuous physical
-// custody and service exclusion remain external test fixture obligations.
+// A revoked grant must not prevent repair of an existing barrier. It
+// prevents any subsequent uplink request or handoff.
 struct Lease(Identity);
 impl Exclusion for Lease {
     fn check(&self) -> Result<()> {
@@ -351,7 +372,7 @@ fn commission(stage: &mut Stage) -> Result<()> {
     let mut guard = Guard::acquire()?;
     let lease = Lease(identity()?);
     require(guard.record.load::<Owner>()?.is_none())?;
-    let config = config(stage)?;
+    let (config, grant) = config(stage)?;
     *stage = Stage::Topology;
     let observed = topology::Watch::subscribe()
         .and_then(|w| w.acquire())
@@ -374,12 +395,19 @@ fn commission(stage: &mut Stage) -> Result<()> {
     guard.check(&lease, Some(&owner))?;
     owner.gate = Some(Gate {
         config,
+        grant,
         ports,
         requested: None,
     });
     guard.record.save(&owner)
 }
 
+fn matches_grant(gate: &Gate) -> Result<()> {
+    match gate.grant {
+        Some(hash) => require(authority::Grant::read()?.digest == hash),
+        None => require(cfg!(feature = "isolated-rescue")),
+    }
+}
 fn request(
     before: Generation,
     after: Generation,
@@ -446,6 +474,7 @@ fn tick(stage: &mut Stage, inactive: &mut Option<Withdrawal>) -> Result<()> {
         return Ok(());
     }
     *stage = Stage::Files;
+    matches_grant(&gate)?;
     require(stamp()? == gate.config)?;
     *stage = Stage::Uplink;
     ready_to_start(&ubus(&["network.interface", "dump"], None)?)?;
@@ -476,6 +505,7 @@ fn tick(stage: &mut Stage, inactive: &mut Option<Withdrawal>) -> Result<()> {
         gate.requested,
         || {
             watch.reobserve().map_err(|_| invalid())?;
+            matches_grant(&gate)?;
             require(stamp()? == gate.config)?;
             owner.gate = Some(Gate {
                 requested: Some(after),
@@ -516,6 +546,7 @@ fn commissioning() -> Result<(Guard, Gate)> {
     let owner = guard.record.load::<Owner>()?.ok_or_else(invalid)?;
     let gate = owner.gate.ok_or_else(invalid)?;
     guard.check(&Lease(identity()?), Some(&owner))?;
+    matches_grant(&gate)?;
     require(gate.requested == Some(generation()?) && stamp()? == gate.config)?;
     require(ports(&topology::observe().map_err(|_| invalid())?, false)? == gate.ports)?;
     Ok((guard, gate))
@@ -523,13 +554,19 @@ fn commissioning() -> Result<(Guard, Gate)> {
 
 /// Borrow the boot owner's verified incarnation. Config drift or a new
 /// netifd process invalidates this generation, even on identical indices.
-#[cfg(feature = "isolated-rescue")]
 #[derive(Clone, Copy)]
 pub(crate) struct Commission(Gate);
-#[cfg(feature = "isolated-rescue")]
 impl Commission {
+    #[cfg(feature = "isolated-rescue")]
     pub(crate) fn read() -> Result<Self> {
-        commissioning().map(|(_, gate)| Self(gate))
+        let (_, gate) = commissioning()?;
+        require(gate.grant.is_none())?;
+        Ok(Self(gate))
+    }
+    pub(crate) fn product(grant: &authority::Grant) -> Result<Self> {
+        let (_, gate) = commissioning()?;
+        require(gate.grant == Some(grant.digest))?;
+        Ok(Self(gate))
     }
     pub(crate) fn check(&self) -> Result<()> {
         let expected = self.0.requested.ok_or_else(invalid)?;

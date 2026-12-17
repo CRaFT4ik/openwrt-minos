@@ -1,7 +1,6 @@
 //! Boot and fenced-transition L3 transit stop. Neither local input nor
 //! local output is a forwarding path. This deliberately makes no steady
 //! state ACL, DNS, proxy, bridge or uplink readiness claim.
-//! Startup admission is available only in the isolated lab build.
 use crate::{
     firewall, rpdb, topology,
     transaction::{exchange, identity, Identity, Pair, Writer},
@@ -16,6 +15,7 @@ use std::{
     time::Duration,
 };
 
+pub(crate) mod authority;
 mod handoff;
 pub(crate) use handoff::Held;
 const TABLE: &str = "minos_rescue";
@@ -119,7 +119,6 @@ struct Owner {
     claimed: [bool; 2],
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     released: bool,
-    #[cfg(any(test, feature = "isolated-rescue"))]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     gate: Option<startup::Gate>,
 }
@@ -215,7 +214,6 @@ pub(crate) struct Guard {
     writer: Writer,
     record: Pair,
 }
-#[cfg_attr(not(any(test, feature = "isolated-rescue")), allow(dead_code))]
 impl Guard {
     pub(crate) fn acquire() -> Result<Self> {
         Self::new(Writer::rescue()?)
@@ -303,7 +301,6 @@ impl Guard {
                 handles: None,
                 claimed: [false; 2],
                 released: false,
-                #[cfg(any(test, feature = "isolated-rescue"))]
                 gate: None,
             },
         };
@@ -346,7 +343,6 @@ impl Guard {
     }
 }
 
-#[cfg(any(test, feature = "isolated-rescue"))]
 pub mod startup;
 #[cfg(test)]
 mod tests;

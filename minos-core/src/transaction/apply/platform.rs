@@ -1,9 +1,8 @@
-//! Explicit disconnected ARM guest only. The image owner reserves the
-//! network namespace, mark space, loopback and service ports, Xray install,
-//! static netifd bridge and fw4 for this boot, including process death.
-//! No hotplug, competing privileged writer, DNS redirects, offload, tunnels,
-//! untrusted local peers, other engine or non-guest access is permissible.
-//! These external facts cannot be established by a matching journal or PID.
+//! OpenWrt static bridge runtime. The product and the isolated harness share
+//! activation, health and ownership checks. Only the isolated binary can
+//! construct the separate guest lease or access lab feed settings.
+use crate::{rescue::authority as installation, service::ActivationBlocker};
+mod installed;
 use super::{
     adapter::{Adapter, Environment, Plan},
     *,
@@ -15,6 +14,10 @@ use crate::{
     topology::policy::{Assignment, Verified},
     transaction::{identity, Identity, Writer},
 };
+pub(crate) use installed::activate;
+#[cfg(test)]
+use installed::product_grant;
+use installed::system_resolver;
 use std::{
     fs,
     io::{Read, Write},
@@ -23,17 +26,20 @@ use std::{
     time::{Duration, Instant, SystemTime},
 };
 
+#[cfg(feature = "isolated-rescue")]
 const MARKER: &str = "/etc/minos-isolated-live";
+#[cfg(feature = "isolated-rescue")]
 const NEW: &str = "/etc/minos-isolated-new";
 const ENGINE: &str = "/usr/bin/xray";
 const ASSETS: &str = "/usr/share/xray";
+#[cfg(feature = "isolated-rescue")]
 const HASH: [u8; 32] = [
     0x6d, 0x6a, 0x59, 0x82, 0x70, 0x9e, 0xac, 0x3d, 0x67, 0xef, 0xa4, 0x32, 0xc8, 0xf5, 0xc1, 0x7c,
     0x19, 0x64, 0x35, 0x2a, 0x2d, 0x94, 0xc9, 0xed, 0xfd, 0xef, 0xbd, 0xe3, 0x10, 0x0a, 0x73, 0x89,
 ];
 const TIMEOUT: Duration = Duration::from_millis(300);
 
-fn supported(d: &Document) -> bool {
+fn base_policy(d: &Document) -> bool {
     if d.validate().is_err() || d.health.probe.is_some() || !(1..=3).contains(&d.listeners.len()) {
         return false;
     }
@@ -66,6 +72,36 @@ fn supported(d: &Document) -> bool {
             .is_ok_and(|bytes| serde_json::to_vec(&expected).is_ok_and(|wanted| wanted == bytes))
 }
 
+fn settings(d: &Document, health: Ipv4Addr) -> dispatch::Settings<'static> {
+    use crate::xray::{Origin, Transparent};
+    let mut transparent = vec![Transparent {
+        origin: Origin::Client,
+        port: 17991,
+    }];
+    if d.router_vpn {
+        transparent.push(Transparent {
+            origin: Origin::Router,
+            port: 17992,
+        });
+    }
+    dispatch::Settings {
+        loopback_isolated: true,
+        transparent,
+        resolver: (Ipv4Addr::LOCALHOST, 53).into(),
+        transit_fake: None,
+        local_fake: None,
+        first_private: 23000,
+        probe_ip: if d.nodes.is_empty() {
+            Ipv4Addr::LOCALHOST
+        } else {
+            health
+        }
+        .into(),
+        transit_probe: 24000,
+        local_probe: 25000,
+        dual_stack: &[],
+    }
+}
 fn trusted(path: &str, dir: bool) -> Result<fs::Metadata> {
     let m = fs::symlink_metadata(path)?;
     require(
@@ -79,6 +115,7 @@ fn trusted(path: &str, dir: bool) -> Result<fs::Metadata> {
     )?;
     Ok(m)
 }
+#[cfg(feature = "isolated-rescue")]
 fn marker(path: &str) -> Result<(u64, u64)> {
     let m = trusted(path, false)?;
     let bytes = b"isolated-eth1-v1\n";
@@ -89,21 +126,46 @@ fn marker(path: &str) -> Result<(u64, u64)> {
 }
 
 struct Lease {
+    installation: Option<installation::Grant>,
+    #[cfg(feature = "isolated-rescue")]
     peer: Option<peer::Grant>,
     commission: Commission,
     ns: Identity,
     token: (u64, u64),
 }
+impl Lease {
+    fn renewed(&self) -> Result<Self> {
+        self.check()?;
+        Ok(Self {
+            #[cfg(feature = "isolated-rescue")]
+            peer: self.peer,
+            installation: self.installation,
+            commission: self.commission,
+            token: self.token,
+            ns: identity()?,
+        })
+    }
+}
 impl Exclusion for Lease {
     fn check(&self) -> Result<()> {
-        require(self.ns == identity()? && marker(MARKER)? == self.token)?;
+        require(self.ns == identity()?)?;
+        if let Some(grant) = self.installation {
+            require(installation::Grant::read()? == grant)?;
+        } else {
+            #[cfg(feature = "isolated-rescue")]
+            require(marker(MARKER)? == self.token)?;
+            #[cfg(not(feature = "isolated-rescue"))]
+            return Err(invalid());
+        }
+        #[cfg(feature = "isolated-rescue")]
         if let Some(grant) = self.peer {
             grant.check()?;
         }
         self.commission.check()
     }
 }
-struct Guest {
+struct Platform {
+    #[cfg(feature = "isolated-rescue")]
     feed: Option<feed::Grant>,
     lease: Lease,
     bridge: u32,
@@ -111,7 +173,32 @@ struct Guest {
     wall: SystemTime,
     started: Instant,
 }
-impl Guest {
+impl Platform {
+    fn digest(&self) -> [u8; 32] {
+        if let Some(grant) = self.lease.installation {
+            return grant.engine;
+        }
+        #[cfg(feature = "isolated-rescue")]
+        return HASH;
+        #[cfg(not(feature = "isolated-rescue"))]
+        unreachable!()
+    }
+    fn admitted(&self, d: &Document) -> bool {
+        #[cfg(feature = "isolated-rescue")]
+        if self.lease.installation.is_none() {
+            return peer::admitted(d, self.lease.peer.is_some());
+        }
+        base_policy(d)
+    }
+    fn resolver(&self) -> Result<()> {
+        self.lease.check()?;
+        if self.lease.installation.is_some() {
+            system_resolver()?;
+        }
+        dns()
+    }
+
+    #[cfg(feature = "isolated-rescue")]
     fn inspect() -> Result<Self> {
         for path in ["/etc", "/usr", "/usr/bin", "/usr/share", ASSETS] {
             trusted(path, true)?;
@@ -130,6 +217,7 @@ impl Guest {
         let guest = Self {
             feed: feed::Grant::read().ok(),
             lease: Lease {
+                installation: None,
                 peer: peer::Grant::acquire()?,
                 commission,
                 ns: identity()?,
@@ -254,7 +342,8 @@ fn vacant_except(ports: &[u16], retained: &[u16]) -> Result<()> {
 fn supervisor() -> Result<Supervisor> {
     verified(Supervisor::new(ENGINE.into(), ASSETS.into(), None))
 }
-impl Environment for Guest {
+impl Environment for Platform {
+    #[cfg(feature = "isolated-rescue")]
     fn feed_checks(
         &self,
         policy: &transit::Policy,
@@ -262,6 +351,7 @@ impl Environment for Guest {
     ) -> Option<crate::service::runner::Checks> {
         self.checks(policy, generation).ok()
     }
+    #[cfg(feature = "isolated-rescue")]
     fn parked_direct(&self, doc: &Document) -> Result<()> {
         self.lease.check()?;
         require(self.lease.peer.is_some() && !doc.nodes.is_empty() && peer::admitted(doc, true))?;
@@ -281,6 +371,7 @@ impl Environment for Guest {
     fn allow_recovery(&self) -> bool {
         true
     }
+    #[cfg(feature = "isolated-rescue")]
     fn peer_disconnected(&self, mark: u32) -> Result<bool> {
         require(self.lease.peer.is_some())?;
         self.lease.check()?;
@@ -288,14 +379,14 @@ impl Environment for Guest {
     }
     fn custody(&self, state: &State, selected: &Document) -> Result<()> {
         self.lease.check()?;
-        require(peer::admitted(selected, self.lease.peer.is_some()))?;
+        require(self.admitted(selected))?;
         for g in state.incumbent.iter().chain(&state.candidate) {
             self.lifetime(g)?;
         }
         Ok(())
     }
     fn plan(&self, d: &Document) -> Result<Plan> {
-        require(peer::admitted(d, self.lease.peer.is_some()) && self.synced())?;
+        require(self.admitted(d) && self.synced())?;
         self.lease.check()?;
         Ok(Plan {
             epoch: self.lease.token.1,
@@ -318,13 +409,13 @@ impl Environment for Guest {
         if !new_ports.is_empty() {
             vacant(&new_ports)?;
         }
-        dns()
+        self.resolver()
     }
     fn measure(&self, d: &Document, pids: [Option<u32>; 2]) -> Result<[Option<Route>; 2]> {
         let [Some(transit), Some(local)] = pids else {
             return Err(invalid());
         };
-        require(transit != local && peer::admitted(d, self.lease.peer.is_some()))?;
+        require(transit != local && self.admitted(d))?;
         // Both supervisors attest the pinned binaries, live process handles and
         // exact listeners before and after this check. Verify the protocol too.
         for l in &d.listeners {
@@ -344,15 +435,10 @@ impl Environment for Guest {
         ])
     }
 }
-impl Safety for Guest {
+impl Safety for Platform {
     fn handoff(&self) -> Result<Option<Held>> {
         self.lease.check()?;
-        let lease = Lease {
-            peer: self.lease.peer,
-            ns: identity()?,
-            commission: self.lease.commission,
-            token: self.lease.token,
-        };
+        let lease = self.lease.renewed()?;
         self.lease.commission.hold(lease).map(Some)
     }
     fn rescue(&self, _: &State) -> Result<()> {
@@ -360,6 +446,7 @@ impl Safety for Guest {
     }
     fn quiesce(&self) -> Result<()> {
         self.lease.check()?;
+        #[cfg(feature = "isolated-rescue")]
         if self.lease.peer.is_some() {
             vacant(&[24000, 25000])?;
         }
@@ -367,7 +454,7 @@ impl Safety for Guest {
     }
     fn services(&self, _: &Document, _: bool) -> Result<()> {
         self.lease.check()?;
-        dns()
+        self.resolver()
     }
     fn intent(
         &self,
@@ -379,7 +466,7 @@ impl Safety for Guest {
         self.lease.check()?;
         self.check_links(e.inventory())?;
         let [lan, wan] = self.ports;
-        Ok(Intent {
+        let intent = Intent {
             assignments: vec![
                 Assignment {
                     index: lan,
@@ -396,13 +483,15 @@ impl Safety for Guest {
                 Assignment {
                     index: self.bridge,
                     name: "br-lan".into(),
-                    role: Role::Client { mac_visible: true },
+                    role: Role::Client {
+                        mac_visible: self.lease.installation.is_none(),
+                    },
                     master: None,
                 },
             ],
             policy: transit::Policy::default(),
-            // The explicit boot grant covers residual external facts in this
-            // fixed, disconnected image. No publications or wildcard approval.
+            // The owner attests residual exclusive custody, fixed firmware and
+            // disabled bypass paths. No wildcard or publication authority.
             verified: Verified {
                 fw4_dual_stack: vec![],
                 continuous_identity: true,
@@ -416,7 +505,24 @@ impl Safety for Guest {
                 docker_ownership: true,
                 source_validation: true,
             },
-        })
+        };
+        if self.lease.installation.is_none() {
+            return Ok(intent);
+        }
+        let live = verified(policy::openwrt_intent(
+            e,
+            intent.policy,
+            intent.verified,
+            &[],
+        ))?;
+        require(
+            live.assignments.len() == intent.assignments.len()
+                && intent
+                    .assignments
+                    .iter()
+                    .all(|role| live.assignments.contains(role)),
+        )?;
+        Ok(live)
     }
     fn lifetime(&self, g: &Generation) -> Result<()> {
         self.lease.check()?;
@@ -432,7 +538,7 @@ impl Safety for Guest {
         Ok(())
     }
     fn synced(&self) -> bool {
-        // The isolated lab supplies the UTC RTC for the commissioned peer.
+        // The trusted appliance supplies UTC for the commissioned peer.
         // Require a plausible epoch and reject a subsequent step or suspension.
         self.wall
             .duration_since(SystemTime::UNIX_EPOCH)
@@ -442,11 +548,18 @@ impl Safety for Guest {
             })
     }
     fn settings(&self, d: &Document) -> Result<dispatch::Settings<'_>> {
-        Ok(peer::settings(d))
+        #[cfg(feature = "isolated-rescue")]
+        if self.lease.peer.is_some() {
+            return Ok(peer::settings(d));
+        }
+        require(d.nodes.is_empty())?;
+        Ok(settings(d, Ipv4Addr::LOCALHOST))
     }
+    #[cfg(feature = "isolated-rescue")]
     fn qualification(&self, doc: &Document) -> Option<crate::model::Health> {
         (!doc.nodes.is_empty()).then(peer::health)
     }
+    #[cfg(feature = "isolated-rescue")]
     fn renew(
         &self,
         doc: &Document,
@@ -468,23 +581,27 @@ impl Safety for Guest {
     }
     fn direct_engine(&self) -> Result<Supervisor> {
         self.lease.check()?;
-        verified(supervisor()?.with_transparent_udp(HASH))
+        verified(supervisor()?.with_transparent_udp(self.digest()))
     }
     fn engines(&self) -> Result<(Supervisor, Supervisor)> {
         let engine = || {
+            #[cfg(not(feature = "isolated-rescue"))]
+            let sup = supervisor()?;
+            #[cfg(feature = "isolated-rescue")]
             let sup = match self.lease.peer {
                 Some(peer) => peer.supervisor()?,
                 None => supervisor()?,
             };
-            verified(sup.with_transparent_udp(HASH))
+            verified(sup.with_transparent_udp(self.digest()))
         };
         Ok((engine()?, engine()?))
     }
 }
 
+#[cfg(feature = "isolated-rescue")]
 pub(crate) fn open() -> Result<(Store, impl Runtime)> {
     eprintln!("minos: guest admission");
-    let guest = Guest::inspect()?;
+    let guest = Platform::inspect()?;
     let store = verified(Store::open(std::path::Path::new("/etc/minos")))?;
     let writer = Writer::acquire()?;
     let doc = verified(store.load())?;
@@ -526,6 +643,7 @@ pub(crate) fn open() -> Result<(Store, impl Runtime)> {
 mod tests {
     use super::*;
     use crate::model::{ListenerKind, Route};
+    #[cfg(feature = "isolated-rescue")]
     #[test]
     #[ignore = "isolated loopback namespace with MINOS_TOOLS/xray-dist"]
     fn independent_http_during_park() {
@@ -576,31 +694,58 @@ mod tests {
         vacant(&[10800, 10802]).unwrap();
     }
     #[test]
+    fn default_install_needs_an_active_commission_and_fresh_permit() {
+        use crate::service::ActivationBlocker;
+        assert!(matches!(
+            product_grant(Err(ErrorKind::NotFound.into())),
+            Err(ActivationBlocker::NotCommissioned)
+        ));
+        assert!(matches!(
+            product_grant(Err(ErrorKind::PermissionDenied.into())),
+            Err(ActivationBlocker::Configuration)
+        ));
+        assert!(matches!(
+            product_grant(Err(invalid())),
+            Err(ActivationBlocker::Configuration)
+        ));
+        let mut d = Document::default();
+        assert!(base_policy(&d));
+        let mut l = d.listeners[0].clone();
+        l.id = "ddns".into();
+        l.port = 10802;
+        l.kind = ListenerKind::Http;
+        l.route = Route::Direct;
+        d.listeners.push(l);
+        assert!(base_policy(&d));
+        d.listeners[1].bind = "::".parse().unwrap();
+        assert!(!base_policy(&d));
+    }
+    #[test]
     fn explicit_policy_subset() {
         let mut d = Document::default();
-        assert!(supported(&d));
+        assert!(base_policy(&d));
         d.kill_switch = false;
-        assert!(supported(&d));
+        assert!(base_policy(&d));
         let mut extra = d.listeners[0].clone();
         extra.id = "local-direct".to_owned();
         extra.port = 10801;
         extra.route = Route::Direct;
         d.listeners.push(extra);
-        assert!(supported(&d));
+        assert!(base_policy(&d));
         d.listeners[1].bind = "0.0.0.0".parse().unwrap();
-        assert!(!supported(&d));
+        assert!(!base_policy(&d));
         d.listeners[1].bind = "127.0.0.1".parse().unwrap();
         d.listeners[1].kind = ListenerKind::MixedUdp;
-        assert!(!supported(&d));
+        assert!(!base_policy(&d));
         d.listeners.pop();
         d.client_vpn = false;
-        assert!(!supported(&d));
+        assert!(!base_policy(&d));
         d.client_vpn = true;
         d.profiles[0].fallback = Route::Direct;
-        assert!(!supported(&d));
+        assert!(!base_policy(&d));
         d.profiles[0].fallback = Route::Block;
         d.dns[0].intercept_53 = false;
-        assert!(!supported(&d));
+        assert!(!base_policy(&d));
     }
     #[test]
     fn dns_evidence_must_answer_the_actual_question() {
@@ -619,6 +764,7 @@ mod tests {
         assert!(!localhost(&packet[..packet.len() - 1], &q));
     }
 }
+#[cfg(feature = "isolated-rescue")]
 #[test]
 fn explicit_feed_subset() {
     let mut doc = Document::default();
@@ -626,7 +772,7 @@ fn explicit_feed_subset() {
         id:"test".into(),url:"https://209.0.0.4:9443/feed".into(),hwid:None,user_agent:None,filter_mode:0,include:vec![],exclude:vec![],
         schedule:serde_json::from_str(r#"{"check":true,"automatic":false,"weekday":"daily","hour":3,"minute":42,"route":"direct"}"#).unwrap()
     });
-    assert!(supported(&doc));
+    assert!(base_policy(&doc));
     let feed = &mut doc.subscriptions[0];
     assert!(feed::eligible(feed));
     feed.schedule.automatic = true;
@@ -637,5 +783,7 @@ fn explicit_feed_subset() {
     feed.url = "https://209.0.0.4:9443/other".into();
     assert!(!feed::eligible(feed));
 }
+#[cfg(feature = "isolated-rescue")]
 mod feed;
+#[cfg(feature = "isolated-rescue")]
 mod peer;

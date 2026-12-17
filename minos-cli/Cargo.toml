@@ -10,7 +10,6 @@ isolated-rescue = ["minos-core/isolated-rescue"]
 [[bin]]
 name = "minos-rescue"
 path = "src/bin/minos-rescue.rs"
-required-features = ["isolated-rescue"]
 
 [[bin]]
 name = "minos-live-guest"

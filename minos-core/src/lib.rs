@@ -16,6 +16,8 @@ mod rescue;
 #[cfg(all(target_os = "linux", any(test, feature = "isolated-rescue")))]
 pub use rescue::startup as isolated_rescue;
 #[cfg(target_os = "linux")]
+pub use rescue::{authority::initialize_runtime, startup as protected_startup};
+#[cfg(target_os = "linux")]
 pub mod rpdb;
 pub mod schedule;
 #[cfg(target_os = "linux")]

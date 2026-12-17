@@ -355,6 +355,18 @@ impl Drop for Server {
     }
 }
 impl Server {
+    /// Acquire the private endpoint before any runtime transition.
+    /// A failed admission still exposes read-only status. No fallback
+    /// runtime can authorize writes, disarm policy or replay a transition.
+    pub fn operational() -> Result<Self, Error> {
+        Self::bind_with(Path::new("/tmp/minos-control"), || {
+            let store = Store::open(Path::new("/etc/minos")).map_err(|_| Unavailable)?;
+            match crate::transaction::activate(&store) {
+                Ok(runtime) => Controller::new(store, runtime),
+                Err(reason) => Controller::new(store, super::Blocked(reason)),
+            }
+        })
+    }
     /// Supply a dedicated, precreated 0700 runtime directory. A directory
     /// lock distinguishes a socket left by a crashed instance from a live one.
     pub fn bind(dir: &Path, store: Store, runtime: impl Runtime) -> Result<Self, Error> {

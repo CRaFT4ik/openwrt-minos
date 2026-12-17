@@ -993,7 +993,7 @@ fn verify_table(log: &Log, s: &impl Safety, t: Target, mask: u32) -> Result<()> 
 #[cfg(test)]
 mod tests;
 
+mod platform;
+pub(crate) use platform::activate;
 #[cfg(feature = "isolated-rescue")]
-mod guest;
-#[cfg(feature = "isolated-rescue")]
-pub(crate) use guest::open as guest;
+pub(crate) use platform::open as guest;

@@ -34,7 +34,6 @@ impl Guard {
         self.install(lease)
     }
 
-    #[cfg(any(test, feature = "isolated-rescue"))]
     pub(crate) fn hold(mut self, lease: impl Exclusion + Send + 'static) -> Result<Held> {
         self.reenter(&lease)?;
         let owner = self

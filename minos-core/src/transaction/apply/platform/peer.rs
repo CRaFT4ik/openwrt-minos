@@ -220,7 +220,7 @@ impl Grant {
 }
 pub(super) fn admitted(d: &Document, authorized: bool) -> bool {
     if d.nodes.is_empty() {
-        return supported(d);
+        return base_policy(d);
     }
     let [node] = d.nodes.as_slice() else {
         return false;
@@ -253,7 +253,7 @@ pub(super) fn admitted(d: &Document, authorized: bool) -> bool {
         }
         base.profiles[0].fallback = Path::Block;
     }
-    supported(&base)
+    base_policy(&base)
 }
 pub(super) fn health() -> Health {
     Health {
@@ -264,32 +264,5 @@ pub(super) fn health() -> Health {
     }
 }
 pub(super) fn settings(d: &Document) -> dispatch::Settings<'static> {
-    use crate::xray::{Origin, Transparent};
-    let mut transparent = vec![Transparent {
-        origin: Origin::Client,
-        port: 17991,
-    }];
-    if d.router_vpn {
-        transparent.push(Transparent {
-            origin: Origin::Router,
-            port: 17992,
-        });
-    }
-    dispatch::Settings {
-        loopback_isolated: true,
-        transparent,
-        resolver: (Ipv4Addr::LOCALHOST, 53).into(),
-        transit_fake: None,
-        local_fake: None,
-        first_private: 23000,
-        probe_ip: if d.nodes.is_empty() {
-            Ipv4Addr::LOCALHOST
-        } else {
-            HEALTH
-        }
-        .into(),
-        transit_probe: 24000,
-        local_probe: 25000,
-        dual_stack: &[],
-    }
+    super::settings(d, HEALTH)
 }

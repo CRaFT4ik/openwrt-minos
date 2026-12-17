@@ -52,19 +52,14 @@ struct ProviderLease {
     issued: Instant,
 }
 
-impl Guest {
+impl Platform {
     pub(super) fn checks(&self, policy: &transit::Policy, epoch: u64) -> Result<Checks> {
         let grant = self.feed.ok_or_else(invalid)?;
         self.lease.check()?;
         require(self.synced() && grant == Grant::stamps()?)?;
         Ok(Checks(Box::new(ProviderLease {
             grant,
-            lease: Lease {
-                peer: self.lease.peer,
-                commission: self.lease.commission,
-                ns: identity()?,
-                token: self.lease.token,
-            },
+            lease: self.lease.renewed()?,
             wall: self.wall,
             started: self.started,
             epoch,

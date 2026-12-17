@@ -50,6 +50,29 @@ fn bind(dir: &Path, store: Store, runtime: impl Runtime) -> Result<Server, Error
     Server::bind(dir, store, runtime)
 }
 
+/// Ordinary service and a distinct installation-only invocation. Neither
+/// accepts paths, policy or runtime selection via command line.
+pub fn operational_daemon() -> ExitCode {
+    std::panic::set_hook(Box::new(|_| eprintln!("minos: controller halted")));
+    let mut args = std::env::args_os().skip(1);
+    let ok = match args.next() {
+        None => supervise(|| {
+            ensure_dir(Path::new(RUNTIME))?;
+            Server::operational()
+        })
+        .is_ok(),
+        Some(arg) if arg == "--initialize" && args.next().is_none() => {
+            minos_core::initialize_runtime().is_ok()
+        }
+        _ => false,
+    };
+    if ok {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
+    }
+}
+
 /// The adapter is fixed by the binary at build time. SIGTERM drains the
 /// current transaction. Stopping this process never changes routing policy.
 pub fn daemon(runtime: impl Runtime) -> ExitCode {

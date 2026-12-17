@@ -157,7 +157,6 @@ impl Pair {
         self.sequence = seq;
         Ok(Some(value))
     }
-    #[cfg(any(test, feature = "isolated-rescue"))]
     pub(crate) fn sequence(&self) -> u64 {
         self.sequence
     }

@@ -1,6 +1,16 @@
 use super::*;
 use serde_json::{json, Value};
 
+#[test]
+fn product_profile_needs_exclusive_matching_authority() {
+    let mut profile = fixture();
+    profile["minos_rescue"][0]["profile"] = json!("static-bridge-v1");
+    assert!(validate(&profile).is_ok());
+    profile["network"][3]["dns"] = json!(["198.51.100.2"]);
+    assert!(validate(&profile).is_ok());
+    profile["network"][3]["dns"] = json!(["0.0.0.0"]);
+    assert!(validate(&profile).is_err());
+}
 fn fixture() -> Value {
     json!({
         "minos_rescue":[{".type":"rescue",".name":"main","enabled":"1","profile":"isolated-eth1-v1"}],
@@ -120,6 +130,7 @@ fn no_replay_for_same_or_uncertain_generation() {
 pub(in crate::rescue) fn exercise(guard: &mut Guard, action: &str) {
     let lease = Lease(identity().unwrap());
     let gate = Gate {
+        grant: None,
         config: [255; 32],
         ports: [2, 3],
         requested: Some(Generation {

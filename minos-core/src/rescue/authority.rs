@@ -1,0 +1,168 @@
+//! Product authority is supplied by the appliance owner. It asserts exclusive
+//! custody across reboot (see Exclusion), a trusted clock, local processes,
+//! service ports, firmware tools and absence of independent packet paths.
+//! The daemon can check identity and drift; it cannot grant custody to itself.
+use super::{invalid, require};
+use serde::Deserialize;
+use std::{
+    fs,
+    io::{ErrorKind, Read, Result, Write},
+    os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt},
+    path::Path,
+};
+
+pub(crate) const PROFILE: &str = "static-bridge-v1";
+pub(crate) const ROOT: &str = "/etc/minos";
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Settings {
+    profile: String,
+    xray_sha256: String,
+    exclusive: bool,
+}
+fn parse(bytes: &[u8]) -> Result<[u8; 32]> {
+    let s: Settings = serde_json::from_slice(bytes)?;
+    let digest = s.xray_sha256.as_bytes();
+    require(
+        s.profile == PROFILE
+            && s.exclusive
+            && digest.len() == 64
+            && digest
+                .iter()
+                .all(|&b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()),
+    )?;
+    let mut out = [0; 32];
+    for (i, pair) in digest.chunks_exact(2).enumerate() {
+        out[i] = u8::from_str_radix(std::str::from_utf8(pair).map_err(|_| invalid())?, 16)
+            .map_err(|_| invalid())?;
+    }
+    require(out != [0; 32])?;
+    Ok(out)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Grant {
+    pub(crate) engine: [u8; 32],
+    pub(crate) id: (u64, u64),
+    pub(crate) digest: [u8; 32],
+}
+impl Grant {
+    pub(crate) fn read() -> Result<Self> {
+        use sha2::{Digest, Sha256};
+        let root = Path::new(ROOT);
+        let d = fs::symlink_metadata(root)?;
+        require(d.is_dir() && d.uid() == 0 && d.mode() & 0o7777 == 0o700)?;
+        let (bytes, id) = read(&root.join("runtime.json"), 0)?;
+        Ok(Self {
+            engine: parse(&bytes)?,
+            id,
+            digest: Sha256::digest(&bytes).into(),
+        })
+    }
+}
+
+fn read(path: &Path, uid: u32) -> Result<(Vec<u8>, (u64, u64))> {
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)?;
+    let m = file.metadata()?;
+    require(
+        m.is_file()
+            && m.uid() == uid
+            && m.mode() & 0o7777 == 0o600
+            && m.nlink() == 1
+            && m.len() <= 4096,
+    )?;
+    let mut bytes = Vec::new();
+    file.take(4097).read_to_end(&mut bytes)?;
+    let after = fs::symlink_metadata(path)?;
+    require(
+        bytes.len() as u64 == m.len()
+            && after.dev() == m.dev()
+            && after.ino() == m.ino()
+            && after.ctime() == m.ctime()
+            && after.ctime_nsec() == m.ctime_nsec(),
+    )?;
+    Ok((bytes, (m.dev(), m.ino())))
+}
+
+const PERMIT: &[u8] = b"static-bridge-v1\n";
+/// Only the package installer on an independently verified fresh install
+/// can create the directory. Never infer freshness from missing journals.
+pub fn initialize_runtime() -> Result<()> {
+    let etc = fs::symlink_metadata("/etc")?;
+    require(
+        etc.is_dir()
+            && etc.uid() == 0
+            && etc.mode() & 0o022 == 0
+            && fs::metadata("/proc/self")?.uid() == 0,
+    )?;
+    initialize(Path::new(ROOT))
+}
+fn initialize(root: &Path) -> Result<()> {
+    fs::DirBuilder::new().mode(0o700).create(root)?;
+    let mut f = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(root.join("runtime-new"))?;
+    f.write_all(PERMIT)?;
+    f.sync_all()?;
+    fs::File::open(root)?.sync_all()?;
+    fs::File::open(root.parent().ok_or_else(invalid)?)?.sync_all()
+}
+pub(crate) fn fresh(root: &Path, revision: u64) -> Result<bool> {
+    let path = root.join("runtime-new");
+    match fs::symlink_metadata(&path) {
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(false),
+        m => {
+            m?;
+        }
+    }
+    require(revision == 0 && read(&path, fs::symlink_metadata(root)?.uid())?.0 == PERMIT)?;
+    for n in ["group-high-v1", "group-high-v1.witness"] {
+        require(
+            matches!(fs::symlink_metadata(root.join(n)),Err(e) if e.kind()==ErrorKind::NotFound),
+        )?;
+    }
+    Ok(true)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn explicit_grant_only() {
+        let valid = format!(
+            r#"{{"profile":"static-bridge-v1","xray_sha256":"{}","exclusive":true}}"#,
+            "aa".repeat(32)
+        );
+        assert_eq!(parse(valid.as_bytes()).unwrap(), [0xaa; 32]);
+        for bad in [
+            valid.replace("true", "false"),
+            valid.replace("true", r#"true,"extra":false"#),
+            valid.replace("true", r#"true,"exclusive":false"#),
+            valid.replace("static-bridge-v1", "isolated-eth1-v1"),
+            valid.replace("aa", "00"),
+            valid.replace("aa", "AA"),
+            valid.replace("aa", "a"),
+        ] {
+            assert!(parse(bad.as_bytes()).is_err());
+        }
+    }
+    #[test]
+    fn never_reissue_first_install_even_after_consumption() {
+        let root = std::env::temp_dir().join(format!("minos-factory-{}", std::process::id()));
+        initialize(&root).unwrap();
+        let permit = root.join("runtime-new");
+        assert!(fresh(&root, 0).unwrap());
+        assert!(fresh(&root, 1).is_err());
+        fs::write(root.join("group-high-v1.witness"), []).unwrap();
+        assert!(fresh(&root, 0).is_err());
+        fs::remove_file(permit).unwrap();
+        assert!(initialize(&root).is_err());
+        assert!(!fresh(&root, 0).unwrap());
+        fs::remove_dir_all(root).unwrap();
+    }
+}
