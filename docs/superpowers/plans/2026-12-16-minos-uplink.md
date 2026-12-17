@@ -9,7 +9,7 @@
 **Tech Stack:** Rust, Linux, netifd, OpenWrt.
 
 ### Task 1. Bind production roles to live kernel links
-- [ ] Negative and positive tests for DSA user, conduit, bridge, peer/index mismatch, masquerading links and dynamics. No loss of old protections.
-- [ ] Implement production role binder, reuse for site and policy resolution. Explicit unsupported outcomes for incomplete observations.
-- [ ] Exercise realistic synthetic DSA fixtures and isolated OpenWrt network. Distinguish VM coverage from physical hardware.
-- [ ] QA and independent architecture review.
+- [x] Negative and positive tests for DSA user, conduit, bridge, peer/index mismatch, masquerading links and dynamics. No loss of old protections.
+- [x] Implement production role binder, reuse for site and policy resolution. Explicit unsupported outcomes for incomplete observations.
+- [x] Exercise realistic synthetic DSA fixtures and isolated OpenWrt network. Distinguish VM coverage from physical hardware.
+- [x] QA and independent architecture review.
