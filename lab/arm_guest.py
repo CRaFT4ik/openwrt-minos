@@ -1,5 +1,6 @@
 """Disposable ARM OpenWrt guests with two disconnected network segments."""
 from contextlib import ExitStack, contextmanager
+from functools import partial
 import os
 import socket
 from threading import Thread
@@ -88,7 +89,7 @@ def isolated_ports():
 
 
 def guest(kernel, image, script, checkpoint, files, *, recovery=None, subsequent=(),
-          port_factory=isolated_ports, after=None):
+          port_factory=isolated_ports, after=None, checkpoint_action=None):
     if os.geteuid() == 0:
         raise SystemExit("Run QEMU unprivileged")
     with tempfile.TemporaryDirectory() as work:
@@ -127,7 +128,10 @@ def guest(kernel, image, script, checkpoint, files, *, recovery=None, subsequent
                     stdout=subprocess.PIPE, stderr=subprocess.STDOUT) as proc:
                 try:
                     interrupt = index + 1 < len(boots)
-                    exercise(proc, marker, interrupt=interrupt, after=None if interrupt else after)
+                    callback = None if interrupt else after
+                    if interrupt and checkpoint_action is not None:
+                        callback = partial(checkpoint_action, index)
+                    exercise(proc, marker, interrupt=interrupt, after=callback)
                 finally:
                     if proc.poll() is None:
                         proc.kill()

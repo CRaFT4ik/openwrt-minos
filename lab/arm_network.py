@@ -13,7 +13,7 @@ import struct
 import subprocess as sp
 import sys
 from http.server import BaseHTTPRequestHandler, HTTPServer
-from threading import Thread
+from threading import Lock, Thread
 
 from arm_peer import _require_private_namespace
 from arm_doh import Counters
@@ -209,6 +209,16 @@ def inspect(role, action, outside=None, dns=None):
     raise ValueError('unsupported lab operation')
 
 
+def _luci_socket(role):
+    _require_private_namespace()
+    if role != "lan" or {name for _, name in socket.if_nameindex()} != {"lo", "tap0"}:
+        raise ValueError("isolated LAN required")
+    route, = json.loads(ip("-j", "route", "get", "192.168.1.1"))
+    if (route.get("dev"), route.get("gateway"), route.get("prefsrc")) != ("tap0", None, "192.168.1.2"):
+        raise ValueError("unexpected LuCI route")
+    return socket.create_connection(("192.168.1.1", 443), timeout=5, source_address=("192.168.1.2", 0))
+
+
 def worker(role, directory, control):
     if (role not in ('lan', 'wan') or socket.if_nameindex() != [(1, 'lo')]
             or Path('/proc/self/uid_map').read_text().split()[2:] != ['1']
@@ -243,6 +253,10 @@ def worker(role, directory, control):
         socket.send_fds(control, [b'ready'], [tap.fileno()])
         while msg := control.recv(128):
             try:
+                if msg == b"luci":
+                    with _luci_socket(role) as conn:
+                        socket.send_fds(control, [b"luci"], [conn.fileno()])
+                    continue
                 reply = dict(value=inspect(role, msg.decode('ascii'), outside, dns))
             except ValueError:
                 reply = dict(error=True)
@@ -255,6 +269,7 @@ class Segment:
     def __init__(self, role, directory):
         self.role = role
         self.directory = directory
+        self.lock = Lock()
 
     def __enter__(self):
         if os.getuid() == 0:
@@ -281,12 +296,36 @@ class Segment:
             raise
 
     def request(self, action):
-        self.control.sendall(action.encode('ascii'))
-        result = json.loads(self.control.recv(4096))
+        if action == "luci" and self.role != "lan":
+            raise ValueError("isolated LAN required")
+        with self.lock:
+            self.control.sendall(action.encode('ascii'))
+            data, fds, flags, _ = socket.recv_fds(self.control, 4096, 1, socket.MSG_CMSG_CLOEXEC)
+        try:
+            if flags & (socket.MSG_TRUNC | socket.MSG_CTRUNC):
+                raise ConnectionError("truncated isolated response")
+            if action == "luci" and data == b"luci" and len(fds) == 1:
+                conn = socket.socket(fileno=fds[0])
+                fds.clear()
+                try:
+                    if conn.getpeername() != ("192.168.1.1", 443) or conn.getsockname()[0] != "192.168.1.2":
+                        raise ConnectionError("unexpected LuCI socket")
+                    return conn
+                except BaseException:
+                    conn.close()
+                    raise
+            if fds:
+                raise ConnectionError("unexpected isolated descriptor")
+        finally:
+            for fd in fds:
+                os.close(fd)
+        result = json.loads(data)
         if 'error' in result:
             raise ValueError('unsupported lab operation')
         if 'connection_error' in result:
             raise ConnectionError(result['connection_error'])
+        if action == "luci":
+            raise ConnectionError("missing LuCI socket")
         return result['value']
 
     def __exit__(self, kind, value, trace):

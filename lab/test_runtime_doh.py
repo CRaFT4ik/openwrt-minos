@@ -233,7 +233,7 @@ def check_dns(counts, rounds):
         raise RuntimeError("unexpected isolated WAN DNS activity", counts)
 
 
-def main(kernel, image, *args):
+def main(kernel, image, *args, browser_action=None):
     loopback = args == ('--loopback',)
     fixture = args == ('--fixture',) or loopback
     if not fixture and len(args) not in (2, 3):
@@ -294,11 +294,22 @@ def main(kernel, image, *args):
                 print("SAMPLE plain DNS",wan.request("dns_plain_questions"),flush=True)
             check_dns(counts, 3 if fixture else 1)
 
-        review = (stage_checks(local_doh=[f"127.0.0.1:{port}" for port in (5053,5054,5055)]), b'TEST=> staged')
+        checkpoint_action = None
+        if browser_action is None:
+            review = (stage_checks(local_doh=[f"127.0.0.1:{port}" for port in (5053,5054,5055)]), b'TEST=> staged')
+        else:
+            if fixture:
+                raise ValueError("browser setup requires the installed Minos guest")
+            from test_runtime_setup import INITIAL
+            review = (INITIAL + 'test "$result" = eligible\necho "TEST=> browser"\n', b'TEST=> browser')
+
+            def checkpoint_action(index, proc):
+                if index == 1:
+                    browser_action(lan, proc)
         guest(kernel, image, setup, b'TEST=> prepared', files,
               recovery=(check, b'TEST=> doh') if fixture else review,
               subsequent=[] if fixture else [(check, b'TEST=> doh')],
-              port_factory=links, after=witness)
+              port_factory=links, checkpoint_action=checkpoint_action, after=witness)
 
 
 if __name__ == '__main__':
