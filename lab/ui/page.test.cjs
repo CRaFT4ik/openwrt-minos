@@ -283,6 +283,7 @@ async function trialPanel(t,mode='') {
 			const answer=state=>({result:{id:body.id,state}});
 			switch(method){
 			case 'trial_start':
+				if(trialMode==='not-admitted')return {error:'busy'};
 				window.stage='testing';
 				window.beginBody=body;
 				if(trialMode==='lost')throw Error('lost');
@@ -328,6 +329,16 @@ test('trial stays unavailable when the daemon has no verified owner', async t=>{
 	await p.waitForFunction(()=>calls.some(c=>c.method==='trial_ready'),null,{timeout:1500});
 	assert.ok(await start.isHidden());
 	assert.equal(await p.evaluate(()=>calls.some(c=>c.method==='trial_start')),false);
+});
+
+test('trial starts over after a busy refusal without polling an unaccepted job',async t=>{
+	const {p,panel}=await trialPanel(t,'not-admitted');
+	await panel.getByText('Переход отклонён',{exact:true}).waitFor();
+	assert.deepEqual(await p.evaluate(()=>calls.map(c=>c.method).filter(m=>['trial_start','trial_poll'].includes(m))),['trial_start']);
+	await p.locator('#minos-dashboard').waitFor();
+	const form=p.locator('#minos-adoption');
+	assert.equal(await form.locator('input[type=url]').inputValue(),'');
+	assert.equal(await form.getByRole('checkbox').count(),0);
 });
 
 test('trial recovers lost start and finish replies without repeating writes',async t=>{
