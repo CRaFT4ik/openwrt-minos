@@ -9,7 +9,7 @@
 **Tech Stack:** Rust, OpenWrt, Docker Engine, Linux, LuCI.
 
 ### Task 1. Observe Docker networks on OpenWrt
-- [ ] TDD positive and adversarial cases for kernel ownership, dormant docker0, multiple bridges, TCP/UDP publications, stale and contradictory input.
-- [ ] Implement production observer. Integrate with policy binder and read-only site preview without treating visibility as a grant.
-- [ ] Run real Docker in ARM OpenWrt including a container on several networks. Verify membership changes invalidate previous approvals.
-- [ ] Separate QA and independent review before merge.
+- [x] TDD positive and adversarial cases for kernel ownership, dormant docker0, multiple bridges, TCP/UDP publications, stale and contradictory input.
+- [x] Implement production observer. Integrate with policy binder and read-only site preview without treating visibility as a grant.
+- [x] Run real Docker in ARM OpenWrt including a container on several networks. Verify membership changes invalidate previous approvals.
+- [x] Separate QA and independent review before merge.
