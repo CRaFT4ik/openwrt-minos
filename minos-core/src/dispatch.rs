@@ -428,11 +428,13 @@ impl Bound {
         mut guarded: impl FnMut() -> bool,
         mut synced: impl FnMut() -> bool,
     ) -> Result<(Plan, Supervisor, Supervisor, Option<Supervisor>), Fault> {
-        if self.direct.is_some() != direct.is_some() || !guarded() {
-            return Err(Fault::Guard);
-        }
         let has_transit = self.transit.is_some();
         let has_local = self.local.is_some();
+        let has_direct = self.direct.is_some();
+        let (before, after) = explicit_guards([has_transit, has_local, has_direct]);
+        if has_direct != direct.is_some() || (before && !guarded()) {
+            return Err(Fault::Guard);
+        }
         for (engine, candidate) in [(&mut transit, self.transit), (&mut local, self.local)] {
             if let Some(c) = candidate {
                 engine.replace(c, &mut guarded, &mut synced)?;
@@ -443,7 +445,7 @@ impl Bound {
         if let (Some(engine), Some(c)) = (&mut direct, self.direct) {
             engine.replace(c, &mut guarded, &mut synced)?;
         }
-        if !guarded() {
+        if after && !guarded() {
             return Err(Fault::Guard);
         }
         if has_transit {
@@ -456,6 +458,31 @@ impl Bound {
             engine.ready(synced())?;
         }
         Ok((self.plan, transit, local, direct))
+    }
+}
+
+// Supervisor::replace verifies the guard as its first operation and
+// after validation as its last. Keep both of those checks on every
+// engine. The outer edges need their own checks only around stop().
+fn explicit_guards([transit, local, direct]: [bool; 3]) -> (bool, bool) {
+    (!transit, !local && !direct)
+}
+
+#[test]
+fn explicit_launch_checks_cover_only_edges_without_a_replace() {
+    // All eight combinations. Every replacement begins and ends with
+    // fresh evidence. A stop lacks both checks.
+    for (bindings, edges) in [
+        ([false, false, false], (true, true)),
+        ([false, false, true], (true, false)),
+        ([false, true, false], (true, false)),
+        ([false, true, true], (true, false)),
+        ([true, false, false], (false, true)),
+        ([true, false, true], (false, false)),
+        ([true, true, false], (false, false)),
+        ([true, true, true], (false, false)),
+    ] {
+        assert_eq!(explicit_guards(bindings), edges);
     }
 }
 
