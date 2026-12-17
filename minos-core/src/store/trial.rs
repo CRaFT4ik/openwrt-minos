@@ -142,10 +142,12 @@ impl Store {
         }
         Ok(live)
     }
-    pub(crate) fn trial(&self) -> Result<Option<Trial>> {
+    // Authenticate the same buffer we decode. A second slot read after
+    // verifying the obligation would not be covered by its digest.
+    pub(super) fn trial_document(&self) -> Result<Document> {
         self.check_locked()?;
         let Format::TrialV1(a) = self.state.format else {
-            return Ok(None);
+            return Err(StoreError::Conflict);
         };
         let slot = if self.state.confirmed == 0 {
             !self.state.slot
@@ -156,7 +158,20 @@ impl Store {
         if digest(raw.as_deref()) != a.candidate || self.exists(SLOTS[usize::from(!slot)])? {
             return Err(StoreError::Invalid);
         }
-        document(self.state.high, raw.as_deref())?;
+        let candidate = document(self.state.high, raw.as_deref())?;
+        self.check_locked()?;
+        if self.state.current() == 0 {
+            // Restore still requires the retained trial slot to be intact.
+            return document(0, None);
+        }
+        Ok(candidate)
+    }
+    pub(crate) fn trial(&self) -> Result<Option<Trial>> {
+        if self.state.format == Format::Sha256 {
+            self.check_locked()?;
+            return Ok(None);
+        }
+        self.trial_document()?;
         Ok(Some(Trial {
             state: self.state,
             writer: self.schedule_lock.clone(),

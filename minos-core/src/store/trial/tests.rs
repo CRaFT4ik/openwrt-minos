@@ -211,3 +211,45 @@ fn stale_selector_does_not_authorize_later_generation_and_exhaustion_stays_close
         .unwrap();
     assert_eq!(store.first_revision(), Err(StoreError::Conflict));
 }
+
+#[test]
+fn load_pins_trial_bytes_and_locked_selector_in_all_outcomes() {
+    for commit in [None, Some(true), Some(false)] {
+        let t = Tmp::new();
+        let mut s = t.open();
+        let live = stage(&mut s);
+        if let Some(commit) = commit {
+            s.select_trial(&live, commit, || true).unwrap();
+        }
+        let revision = u64::from(commit != Some(false));
+        assert_eq!(s.load().unwrap().revision, revision);
+        let path = t.0.join(SLOTS[1]);
+        let raw = fs::read(&path).unwrap();
+        let mut changed = document(1, Some(&raw)).unwrap();
+        changed.router_vpn = !changed.router_vpn;
+        let replacement = encode(&changed).unwrap();
+        document(1, Some(&replacement)).unwrap();
+        fs::write(&path, replacement).unwrap();
+        assert!(
+            matches!(s.load(), Err(StoreError::Invalid)),
+            "slot for {commit:?}"
+        );
+        let mut reformatted = raw.clone();
+        reformatted.push(b' ');
+        document(1, Some(&reformatted)).unwrap();
+        fs::write(&path, reformatted).unwrap();
+        assert!(
+            matches!(s.load(), Err(StoreError::Invalid)),
+            "whitespace for {commit:?}"
+        );
+        fs::write(path, raw).unwrap();
+        assert_eq!(s.load().unwrap().revision, revision);
+        let mut substitute = s.state;
+        substitute.format = Format::Sha256;
+        fs::write(t.0.join(STATE), serde_json::to_vec(&substitute).unwrap()).unwrap();
+        assert!(
+            matches!(s.load(), Err(StoreError::Conflict)),
+            "selector for {commit:?}"
+        );
+    }
+}

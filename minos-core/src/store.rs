@@ -483,6 +483,9 @@ impl Store {
         if self.poisoned {
             return Err(StoreError::Io);
         }
+        if self.state.format != Format::Sha256 {
+            return self.trial_document();
+        }
         let bytes = if self.state.pending {
             self.slot_bytes(self.state.high, self.state.active_slot())?
         } else {
