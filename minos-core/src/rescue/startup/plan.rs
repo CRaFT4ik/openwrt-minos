@@ -26,6 +26,11 @@ enum Step {
     Network,
     Finish,
 }
+impl Step {
+    fn dns_write(self) -> bool {
+        self == Self::Finish
+    }
+}
 
 impl Plan {
     fn seal(&self) -> Result<Vec<u8>> {
@@ -53,11 +58,14 @@ impl Plan {
         Ok(candidate)
     }
     fn check_mode(&self) -> Result<()> {
-        let grant: serde_json::Value = serde_json::from_str(&self.grant)?;
-        require(grant.get("local_doh").is_some() == self.local.is_some())
+        require(
+            authority::handover(self.grant.as_bytes())?
+                == self.local.map(super::local::Record::pin),
+        )
     }
     // Require both the observed state and the independently reconstructed
-    // remaining projections. WAN autostart is always the last UCI change.
+    // remaining projections. DNS can only change after WAN autostart is
+    // durably off and the final network and rescue files have been reread.
     fn next(&self, images: [Digest32; 3], granted: bool) -> Result<Step> {
         let [_, guard, complete] = self.images;
         if images == self.images {
@@ -200,25 +208,20 @@ pub(super) fn apply(bytes: &[u8], mut fence: impl FnMut() -> Result<()>) -> Resu
             require(current_grant(&candidate)? == granted)?;
             require(edits::capture().map_err(|_| invalid())?.id == id)?;
             if let Some(record) = plan.local {
-                match step {
-                    Step::Grant => record.original()?,
-                    Step::Guard | Step::Network | Step::Finish => {
-                        // Power may fail after the DHCP rename but before the guard
-                        // UCI image. Only the exact approved post-image can resume.
-                        if step == Step::Guard {
-                            record.apply()?;
-                        } else {
-                            record.installed()?;
-                        }
-                        super::local::install()?;
-                        fence()?;
-                        check()?;
-                        require(
-                            current_grant(&candidate)?
-                                && edits::capture().map_err(|_| invalid())?.id == id,
-                        )?;
-                        record.installed()?;
-                    }
+                if step.dns_write() {
+                    // Idempotent only for this exact old or installed image.
+                    // Failure after this point cannot bring WAN up at boot.
+                    record.apply()?;
+                    super::local::install(record.pin())?;
+                    fence()?;
+                    check()?;
+                    require(
+                        current_grant(&candidate)?
+                            && edits::capture().map_err(|_| invalid())?.id == id,
+                    )?;
+                    record.installed()?;
+                } else {
+                    record.original()?;
                 }
             }
             match step {
@@ -271,6 +274,9 @@ mod tests {
             .unwrap(),
         )
         .unwrap();
+        // A pre-handover grant authorized local ports only.
+        assert!(p.candidate(A, OTHER).is_err());
+        p.grant = String::from_utf8(authority::seal_local(p.grant.as_bytes(), B).unwrap()).unwrap();
         let pin = Plan::read(&p.seal().unwrap())
             .unwrap()
             .candidate(A, OTHER)
@@ -278,10 +284,36 @@ mod tests {
             .consent_digest();
         for (a, b) in [(A, C), (C, B), (B, A)] {
             p.local = Some(super::super::local::Record::fixture(a, b));
-            assert_ne!(p.candidate(A, OTHER).unwrap().consent_digest(), pin);
+            if b == B {
+                assert_ne!(p.candidate(A, OTHER).unwrap().consent_digest(), pin);
+            } else {
+                assert!(p.candidate(A, OTHER).is_err());
+            }
         }
         p.local = None;
         assert!(p.candidate(A, OTHER).is_err());
+    }
+
+    #[test]
+    fn no_dns_write_until_wan_is_durably_disabled_even_after_crash() {
+        for change in [true, false] {
+            let p = plan(change);
+            let [_, guard, end] = p.images;
+            let mut writes = Vec::new();
+            for (images, granted) in [
+                (p.images, false),
+                (p.images, true),
+                ([guard, guard, end], true),
+                ([end; 3], true),
+            ] {
+                let step = p.next(images, granted).unwrap();
+                if step.dns_write() {
+                    writes.push(images);
+                }
+                assert_eq!(step.dns_write(), images == [end; 3]);
+            }
+            assert!(!writes.is_empty());
+        }
     }
 
     #[test]

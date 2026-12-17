@@ -63,7 +63,10 @@ impl Eligibility {
             crate::transaction::check_dns_settings(&document).map_err(|_| CommissionError::Dns)?;
         let mut result = prepare(self, url, ip, local_doh, exclusive, root, eligibility)?;
         if local_doh.is_some() {
-            result.1 = Some(super::local::Record::review().map_err(|_| CommissionError::Dns)?);
+            let record = super::local::Record::review().map_err(|_| CommissionError::Dns)?;
+            result.0 = authority::seal_local(result.bytes(), record.pin())
+                .map_err(|_| CommissionError::Dns)?;
+            result.1 = Some(record);
         }
         snapshot.unchanged().map_err(|why| {
             eprintln!("minos: setup DNS changed {why:?}");

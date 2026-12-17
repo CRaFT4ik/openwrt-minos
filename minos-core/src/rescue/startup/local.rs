@@ -170,6 +170,10 @@ type Hash = [u8; 32];
 pub(super) struct Record {
     before: Hash,
     after: Hash,
+    // Review -> confirmation -> staging only. After reboot all that is
+    // durable is content and owner metadata, including the resolver bytes.
+    #[serde(skip)]
+    observation: Option<Hash>,
 }
 struct Current {
     record: Record,
@@ -183,13 +187,19 @@ fn capture_in(config: &Path, deltas: &Path, uid: u32) -> Result<Current> {
     eligibility::pending(deltas, uid).map_err(|_| invalid())?;
     let mut source = None;
     let mut proxy = None;
+    let mut observation = Sha256::new();
     scan_packages(
         config,
         deltas,
         uid,
         &["dhcp", "https-dns-proxy"],
         |name, m, bytes| {
+            observation.update(m.dev().to_be_bytes());
+            observation.update(m.ino().to_be_bytes());
+            observation.update(m.ctime().to_be_bytes());
+            observation.update(m.ctime_nsec().to_be_bytes());
             let pin = Sha256::new()
+                .chain_update(m.uid().to_be_bytes())
                 .chain_update(m.mode().to_be_bytes())
                 .chain_update(m.gid().to_be_bytes());
             if name == "dhcp" {
@@ -201,9 +211,13 @@ fn capture_in(config: &Path, deltas: &Path, uid: u32) -> Result<Current> {
     )?;
     let (pin, bytes, mode, gid) = source.ok_or_else(invalid)?;
     require(mode & 0o7000 == 0)?;
-    let pin = pin.chain_update(proxy.ok_or_else(invalid)?);
     let (next, payload) = project(&bytes)?;
+    let pin = pin
+        .chain_update(b"minos-router-dns-v1")
+        .chain_update(proxy.ok_or_else(invalid)?)
+        .chain_update(Sha256::digest(&payload));
     let record = Record {
+        observation: Some(observation.finalize().into()),
         before: pin.clone().chain_update(&bytes).finalize().into(),
         after: pin.chain_update(&next).finalize().into(),
     };
@@ -216,7 +230,14 @@ fn capture_in(config: &Path, deltas: &Path, uid: u32) -> Result<Current> {
 impl Record {
     #[cfg(test)]
     pub(super) fn fixture(before: Hash, after: Hash) -> Self {
-        Self { before, after }
+        Self {
+            before,
+            after,
+            observation: None,
+        }
+    }
+    pub(super) fn pin(self) -> Hash {
+        self.after
     }
     pub(super) fn review() -> Result<Self> {
         let s = capture()?;
@@ -230,11 +251,17 @@ impl Record {
             .chain_update(digest)
             .chain_update(self.before)
             .chain_update(self.after)
+            .chain_update(self.observation.unwrap_or_default())
             .finalize()
             .into()
     }
     pub(super) fn original(self) -> Result<()> {
-        require(capture()?.record == self)
+        require(self.accepts_source(capture()?.record))
+    }
+    fn accepts_source(self, actual: Self) -> bool {
+        self.before == actual.before
+            && self.after == actual.after
+            && (self.observation.is_none() || self.observation == actual.observation)
     }
     fn final_image(self, actual: Self) -> bool {
         actual.before == self.after && actual.after == self.after
@@ -247,7 +274,7 @@ impl Record {
         if self.final_image(s.record) {
             return Ok(());
         }
-        require(s.record == self)?;
+        require(self.accepts_source(s.record))?;
         publish::dhcp(&s.edit)?;
         self.installed()
     }
@@ -255,6 +282,9 @@ impl Record {
 // Cross-check the edited scalar and preserved search domain with libuci
 // at review and protected boot. Periodic checks don't start a subprocess.
 impl Current {
+    fn matches(&self, pin: Hash) -> Result<()> {
+        require(!self.edit.changed() && self.record.before == pin && self.record.after == pin)
+    }
     fn cursor(&self) -> Result<()> {
         let mut cmd = Command::new("/usr/bin/ucode");
         cmd.env_clear().current_dir("/").args([
@@ -306,19 +336,31 @@ fn file(payload: &[u8], install: bool) -> Result<()> {
     )?;
     stable(Path::new("/tmp/resolv.conf.d"), 0, payload, install)
 }
-fn router(install: bool) -> Result<()> {
+fn router(pin: Hash, install: bool) -> Result<()> {
     let s = capture()?;
-    require(!s.edit.changed())?;
+    s.matches(pin)?;
     if install {
         s.cursor()?;
     }
-    file(&s.payload, install)
+    file(&s.payload, install)?;
+    if install {
+        require(capture()?.record == s.record)?;
+    }
+    Ok(())
 }
-pub(super) fn install() -> Result<()> {
-    router(true)
+pub(super) fn install(pin: Hash) -> Result<()> {
+    router(pin, true)
+}
+pub(super) fn verify(pin: Hash) -> Result<()> {
+    router(pin, false)
 }
 pub(crate) fn verify_router_dns() -> Result<()> {
-    router(false)
+    router(
+        authority::Grant::read()?
+            .router_dns_v1
+            .ok_or_else(invalid)?,
+        false,
+    )
 }
 #[cfg(test)]
 mod tests {
@@ -342,14 +384,36 @@ mod tests {
         fs::set_permissions(&dhcp, fs::Permissions::from_mode(0o600)).unwrap();
         let first = observe().unwrap();
         let record = first.record;
+        let durable: Record =
+            serde_json::from_slice(&serde_json::to_vec(&record).unwrap()).unwrap();
+        let swapped = config.join("swap");
+        fs::copy(&dhcp, &swapped).unwrap();
+        fs::rename(&swapped, &dhcp).unwrap();
+        let equivalent = observe().unwrap();
+        assert!(!record.accepts_source(equivalent.record));
+        assert!(durable.accepts_source(equivalent.record));
+        let pin = record.pin();
         assert!(!record.final_image(record));
         fs::write(&dhcp, first.edit.replacement()).unwrap();
         assert!(record.final_image(observe().unwrap().record));
+        assert!(observe().unwrap().matches(pin).is_ok());
+        let old = observe().unwrap().record;
+        fs::copy(&dhcp, &swapped).unwrap();
+        fs::rename(&swapped, &dhcp).unwrap();
+        let restored = observe().unwrap();
+        assert!(!old.accepts_source(restored.record));
+        assert!(restored.matches(pin).is_ok());
+        let substituted = String::from_utf8_lossy(first.edit.replacement())
+            .replace("127.0.0.1#5053", "198.51.100.2");
+        fs::write(&dhcp, substituted.as_bytes()).unwrap();
+        assert!(observe().unwrap().matches(pin).is_err());
+        fs::write(&dhcp, first.edit.replacement()).unwrap();
         fs::set_permissions(&dhcp, fs::Permissions::from_mode(0o644)).unwrap();
         assert!(!record.final_image(observe().unwrap().record));
         fs::set_permissions(&dhcp, fs::Permissions::from_mode(0o600)).unwrap();
         fs::write(&proxy, b"config main\n#\n").unwrap();
         assert!(!record.final_image(observe().unwrap().record));
+        assert!(observe().unwrap().matches(pin).is_err());
         fs::write(&proxy, b"config main\n").unwrap();
         fs::write(changes.join("dhcp"), b"pending").unwrap();
         assert!(observe().is_err());

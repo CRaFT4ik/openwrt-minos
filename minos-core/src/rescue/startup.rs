@@ -481,7 +481,7 @@ fn commission(stage: &mut Stage) -> Result<()> {
             authority::Grant::factory(Path::new(authority::ROOT), 0)?.ok_or_else(invalid)?;
         require(current.digest == digest)?;
         if matches!(resolver, crate::model::Resolver::Dnsmasq { .. }) {
-            local::install()?;
+            local::install(current.router_dns_v1.ok_or_else(invalid)?)?;
             true
         } else {
             false
@@ -502,18 +502,14 @@ fn commission(stage: &mut Stage) -> Result<()> {
 }
 
 fn matches_grant(gate: &Gate) -> Result<()> {
-    if gate.router_dns {
-        verify_router_dns()?;
-    }
     match gate.grant {
         Some(hash) => {
-            let (current, resolver) =
-                authority::Grant::factory(Path::new(authority::ROOT), 0)?.ok_or_else(invalid)?;
-            require(
-                current.digest == hash
-                    && gate.router_dns
-                        == matches!(resolver, crate::model::Resolver::Dnsmasq { .. }),
-            )
+            let current = authority::Grant::read()?;
+            require(current.digest == hash && gate.router_dns == current.router_dns_v1.is_some())?;
+            if let Some(pin) = current.router_dns_v1 {
+                local::verify(pin)?;
+            }
+            Ok(())
         }
         None => require(cfg!(feature = "isolated-rescue")),
     }
@@ -683,7 +679,7 @@ impl Commission {
     }
     pub(crate) fn check(&self) -> Result<()> {
         if self.0.router_dns {
-            verify_router_dns()?;
+            matches_grant(&self.0)?;
         }
         let expected = self.0.requested.ok_or_else(invalid)?;
         require(process_generation(expected.pid)? == expected && stamp()? == self.0.config)
