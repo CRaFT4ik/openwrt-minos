@@ -9,9 +9,9 @@
 **Tech Stack:** Rust, OpenWrt, procd, LuCI, QEMU.
 
 ### Task 1. Bind retryable trials to a fresh prepared source and a durable selection
-- [ ] Require the correct editor, tab, id, independently generated prepared ticket and live deadline. Revalidate exact private evidence on consumption. Make canceled, expired, concurrent or replayed work inert. A clean rollback to revision zero must permit a new preparation without reusing a reserved number.
-- [ ] Stage under an uninterrupted writer lease. Persist a versioned recovery record with private selection identity before authorizing any takeover operation. Classify reopened states including interruption, confirmed, rolled back, corrupt, incomplete cleanup and supersession. Refuse ambiguous state. No arbitrary paths, raw credentials or replacement Store protocol.
-- [ ] Test real disk state at each cut, full disk or failed writes, reissue after rollback and secret drift after preparation. QA and architecture review before continuing.
+- [x] Require the correct editor, tab, id, independently generated prepared ticket and live deadline. Revalidate exact private evidence on consumption. Make canceled, expired, concurrent or replayed work inert. A clean rollback to revision zero must permit a new preparation without reusing a reserved number.
+- [x] Stage under an uninterrupted writer lease. Persist a versioned recovery record with private selection identity before authorizing any takeover operation. Classify reopened states including interruption, confirmed, rolled back, corrupt, incomplete cleanup and supersession. Refuse ambiguous state. No arbitrary paths, raw credentials or replacement Store protocol.
+- [x] Test real disk state at each cut, full disk or failed writes, reissue after rollback and secret drift after preparation. QA and architecture review before continuing.
 
 ### Task 2. Run an explicit time-bounded activation and restore workflow
 - [ ] Separate trial start, backend validation, client confirmation and cancel. Enforce an absolute boot-time deadline in the controller independently of LuCI polling. Protect loss of controller and restore before normal service startup. Require recovery of actual service ownership before deleting recovery intent.
