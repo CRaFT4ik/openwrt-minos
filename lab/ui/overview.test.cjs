@@ -325,3 +325,50 @@ for (const [theme, width, edit] of [['light', 1120, true], ['dark', 320, false]]
 		assert.deepEqual(await p.evaluate(() => calls), []);
 	});
 }
+
+test('submit timeout waits for observed policy without suggesting daemon failure or sending again', async t => {
+	const p = await open(t, 'dark', 320);
+	await p.evaluate(() => mount({ ...options, prepare(request) { calls.push(request); throw 'uncertain'; } }));
+	await box(p, 'VPN для роутера').click();
+	await button(p, /Проверить/).click();
+	await button(p, /Подтвердить/).click();
+	const area = p.locator('#minos-overview');
+	for (const reason of ['busy', null, 'unavailable']) {
+		await p.evaluate(r => panel.update(null, r), reason);
+		const text = await area.innerText();
+		assert.match(text, /Сверяем настройки/);
+		assert.match(text, /Не отправляйте изменение повторно/);
+		assert.doesNotMatch(text, /Нет связи со службой|Черновик|Защита действует/);
+		assert.ok(await box(p, 'VPN для роутера').isDisabled());
+	}
+	await p.evaluate(() => {
+		const now = performance.now();
+		performance.now = () => now + 120000;
+		panel.update(null, 'unavailable');
+	});
+	assert.match(await area.innerText(), /Нет связи со службой/);
+	assert.doesNotMatch(await area.innerText(), /Сверяем настройки/);
+	assert.match(await area.innerText(), /Не отправляйте изменение повторно/);
+	await p.evaluate(() => panel.update({ ...snapshot, revision: '9007199254740993',
+		policy: { ...snapshot.policy, router_vpn: true }, runtime: null, blocker: 'no_observation' }));
+	assert.doesNotMatch(await area.innerText(), /Сверяем настройки|Не отправляйте|Защита действует/);
+	assert.ok(await box(p, 'VPN для роутера').isChecked());
+	assert.equal(await p.evaluate(() => calls.filter(c => c.edit_id).length), 1);
+});
+
+test('fresh status ends the timeout hint even when a later outage interrupts reconciliation', async t => {
+	const p = await open(t);
+	await p.evaluate(() => mount({ ...options, prepare() { throw 'uncertain'; } }));
+	await box(p, 'VPN для роутера').click();
+	await button(p, /Проверить/).click();
+	await button(p, /Подтвердить/).click();
+	const area = p.locator('#minos-overview');
+	assert.match(await area.innerText(), /Сверяем настройки/);
+	await p.evaluate(() => {
+		panel.update(snapshot);
+		panel.update(null, 'unavailable');
+	});
+	assert.match(await area.innerText(), /Нет связи со службой/);
+	assert.doesNotMatch(await area.innerText(), /Сверяем настройки/);
+	assert.match(await area.innerText(), /Не отправляйте изменение повторно/);
+});

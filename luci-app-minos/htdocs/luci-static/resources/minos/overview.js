@@ -77,7 +77,7 @@ return baseclass.extend({
 		let editable = canEdit === true && [review, prepare, cancel].every(fn => typeof fn === 'function');
 		let latest, base, selected, editId, busy, unavailable, reviewTimer;
 		let canApply = false, revoked = false;
-		let targetRevision, runtime, blocker, lostReply = false;
+		let targetRevision, runtime, blocker, checkingUntil = 0, lostReply = false;
 		let generation = 0;
 		let online = false, conflict = false, message = '';
 		const inputs = {}, facts = {}, changes = {};
@@ -128,6 +128,8 @@ return baseclass.extend({
 			const dirty = Object.keys(delta).length > 0;
 			const disarm = delta.kill_switch === false;
 			const waiting = conflict && base.revision === latest.revision;
+			const checking = lostReply && performance.now() < checkingUntil && !online && !conflict &&
+				(unavailable == null || ['uncertain', 'busy', 'unavailable'].includes(unavailable));
 			const locked = !editable || !base || !online || !!busy || !!targetRevision || conflict;
 			for (const k of keys) {
 				const value = online && !targetRevision && !waiting ? runtime?.[k] : null;
@@ -140,11 +142,13 @@ return baseclass.extend({
 				show(changes[k], k in delta ? (delta[k] ? 'Включить' : 'Выключить') : '');
 			}
 			show(state, !editable ? 'Только чтение' : busy ? 'Запрос…' :
-				targetRevision ? 'Ожидаем обновления' : editId ? 'Проверьте изменения' :
+				checking ? 'Сверяем настройки' : targetRevision ? 'Ожидаем обновления' : editId ? 'Проверьте изменения' :
 				dirty ? 'Черновик' : base ? 'Сохранённые настройки' : '');
 			show(danger, disarm ? 'Если работающий туннель оборвётся, клиенты могут выйти в интернет без VPN. После перезагрузки Minos сначала проверяет туннель. Если VPN-сервер недоступен при запуске, выход клиентов останется заблокированным.' : '');
 			let hint = '';
-			if (!online && unavailable === 'unavailable')
+			if (checking)
+				hint = 'Контроллер мог продолжить применение. Страница автоматически запросит актуальное состояние.';
+			else if (!online && unavailable === 'unavailable')
 				hint = 'Нет связи со службой Minos. Проверьте доступ к роутеру. Если другие страницы LuCI открываются, уточните у администратора, включена ли служба.';
 			else if (online && !canApply)
 				hint = lookup(blockers, blocker, 'Нет подтверждённых данных о сети.') + ' ' +
@@ -231,6 +235,7 @@ return baseclass.extend({
 			blocker = online ? data.blocker : null;
 			runtime = online && blocker == null ? Object.fromEntries(keys.map(k => [k, data.runtime?.[k]])) : null;
 			if (online) {
+				checkingUntil = 0;
 				latest = { revision: data.revision, policy: Object.fromEntries(keys.map(k => [k, data.policy[k]])) };
 				reconcile();
 			}
@@ -326,6 +331,8 @@ return baseclass.extend({
 					request.acknowledge_disarm = true;
 				}
 				invalidate();
+				// Only the hint expires. Keep reconciling without replaying the edit.
+				checkingUntil = performance.now() + 75000;
 				targetRevision = true;
 				runtime = null;
 				render();
