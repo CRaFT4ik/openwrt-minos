@@ -270,6 +270,14 @@ function migrationPanel() {
 		E('p',{},'Minos сверяет сохранённые настройки с файлом основного профиля Xray. Проверка не показывает, какой маршрут использует работающий VPN.'),
 		message,list
 	]);
+	const sockets=new Map([
+		['observed','Порты принадлежат ожидаемым процессам Xray.'],
+		['wildcard6','Xray слушает на всех адресах IPv6. Доступность через IPv4 требует отдельной проверки.'],
+		['missing','Нет ожидаемого порта локального прокси. Проверьте запуск PassWall2.'],
+		['different','Проверьте адреса и владельцев портов локальных прокси. Они расходятся с настройками.'],
+		['unavailable','Не удалось проверить владельцев портов. Повторим автоматически.'],
+		['disabled','Нет включённых локальных прокси в сохранённых настройках.']
+	]);
 	const routing=new Map([
 		['matched','Правила в файле Xray совпадают с настройками основного профиля.'],
 		['different','Правила в файле Xray расходятся с настройками основного профиля. Отложите перенос и проверьте порядок правил и выходы.'],
@@ -289,6 +297,7 @@ function migrationPanel() {
 		['acls','Правила доступа'],['listeners','Секции локальных прокси (socks)'],['subscriptions','Подписки']];
 	return observation(node,message,list,migration,(r,clear)=>{
 		if (!states.has(r.state) || (r.state==='observed' ? !routing.has(r.routing) : r.routing!=='unchecked') ||
+			(r.state==='observed' ? !sockets.has(r.sockets) : r.sockets!=='unchecked') ||
 			!Number.isInteger(r.sections) || r.sections<0 || r.sections>4096 ||
 			['mapped','unknown',...fields.map(([key])=>key)].some(k=>!Number.isInteger(r[k]) || r[k]<0 || r[k]>r.sections) ||
 			fields.reduce((n,[k])=>n+r[k],0)>r.sections || r.mapped+r.unknown>r.sections ||
@@ -302,7 +311,8 @@ function migrationPanel() {
 			return clear(r.reason==='limit' ? 'Превышен допустимый размер конфигурации.' :
 				r.reason==='duplicate' ? 'Проверьте повторяющиеся записи PassWall2.' : states.get(r.state));
 		message.textContent=r.state==='observed' ? routing.get(r.routing) : states.get(r.state);
-		list.replaceChildren(E('li',{},'Распознано секций · '+r.mapped+' из '+r.sections),
+		list.replaceChildren(...(r.state==='observed' ? [E('li',{},sockets.get(r.sockets))] : []),
+			E('li',{},'Распознано секций · '+r.mapped+' из '+r.sections),
 			...fields.map(([k,label])=>E('li',{},label+' · '+r[k])),
 			...(r.unknown ? [E('li',{},'Требуют проверки · '+r.unknown)] : []));
 	});
