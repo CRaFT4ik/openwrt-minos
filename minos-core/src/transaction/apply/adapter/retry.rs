@@ -254,7 +254,7 @@ impl<S: Environment> Adapter<S> {
             }
         }
         let loss = if confirm {
-            require(self.safety.peer_disconnected(mark)?)?;
+            require(self.safety.peer_disconnected(doc, mark)?)?;
             PathLoss::Peer(Transient::Disconnect)
         } else if exited {
             PathLoss::Exit
@@ -349,7 +349,7 @@ impl<S: Environment> Adapter<S> {
         // TCP success only permits the usual full authenticated qualification.
         if stage(
             "endpoint check",
-            still_down(loss, || self.safety.peer_disconnected(mark)),
+            still_down(loss, || self.safety.peer_disconnected(&doc, mark)),
         )? {
             self.rescue()?;
             verified(authority.check())?;

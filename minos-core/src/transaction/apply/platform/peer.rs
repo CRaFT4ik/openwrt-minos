@@ -215,7 +215,7 @@ impl Grant {
             ASSETS.into(),
             Some(CA.into()),
         ))?
-        .isolated_ca_dir(EMPTY.into()))
+        .trusted_ca_dir(EMPTY.into()))
     }
 }
 pub(super) fn admitted(d: &Document, authorized: bool) -> bool {
@@ -264,5 +264,5 @@ pub(super) fn health() -> Health {
     }
 }
 pub(super) fn settings(d: &Document) -> dispatch::Settings<'static> {
-    super::settings(d, HEALTH)
+    super::settings(d, HEALTH.into())
 }

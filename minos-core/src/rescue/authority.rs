@@ -19,8 +19,20 @@ struct Settings {
     profile: String,
     xray_sha256: String,
     exclusive: bool,
+    probe: Option<ProbeSettings>,
 }
-fn parse(bytes: &[u8]) -> Result<[u8; 32]> {
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ProbeSettings {
+    url: String,
+    ip: Option<std::net::IpAddr>,
+}
+#[derive(Clone)]
+pub(crate) struct Probe {
+    pub(crate) ip: std::net::IpAddr,
+    pub(crate) health: crate::model::Health,
+}
+fn parse(bytes: &[u8]) -> Result<([u8; 32], Option<Probe>)> {
     let s: Settings = serde_json::from_slice(bytes)?;
     let digest = s.xray_sha256.as_bytes();
     require(
@@ -37,7 +49,27 @@ fn parse(bytes: &[u8]) -> Result<[u8; 32]> {
             .map_err(|_| invalid())?;
     }
     require(out != [0; 32])?;
-    Ok(out)
+    let probe = if let Some(spec) = s.probe {
+        let ip = crate::download::probe_target(&spec.url, spec.ip).ok_or_else(invalid)?;
+        let health = crate::model::Health {
+            enabled: true,
+            timeout_secs: 12,
+            interval_secs: 60,
+            probe: Some(spec.url.into()),
+        };
+        require(
+            crate::model::Document {
+                health: health.clone(),
+                ..Default::default()
+            }
+            .validate()
+            .is_ok(),
+        )?;
+        Some(Probe { ip, health })
+    } else {
+        None
+    };
+    Ok((out, probe))
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -48,16 +80,23 @@ pub(crate) struct Grant {
 }
 impl Grant {
     pub(crate) fn read() -> Result<Self> {
+        Self::settings().map(|(grant, _)| grant)
+    }
+    pub(crate) fn settings() -> Result<(Self, Option<Probe>)> {
         use sha2::{Digest, Sha256};
         let root = Path::new(ROOT);
         let d = fs::symlink_metadata(root)?;
         require(d.is_dir() && d.uid() == 0 && d.mode() & 0o7777 == 0o700)?;
         let (bytes, id) = read(&root.join("runtime.json"), 0)?;
-        Ok(Self {
-            engine: parse(&bytes)?,
-            id,
-            digest: Sha256::digest(&bytes).into(),
-        })
+        let (engine, probe) = parse(&bytes)?;
+        Ok((
+            Self {
+                engine,
+                id,
+                digest: Sha256::digest(&bytes).into(),
+            },
+            probe,
+        ))
     }
 }
 
@@ -133,12 +172,43 @@ pub(crate) fn fresh(root: &Path, revision: u64) -> Result<bool> {
 mod tests {
     use super::*;
     #[test]
+    fn health_target_is_explicit_and_unambiguous() {
+        let input = |probe: &str| {
+            format!(
+                r#"{{"profile":"static-bridge-v1","xray_sha256":"{}","exclusive":true,"probe":{probe}}}"#,
+                "aa".repeat(32)
+            )
+        };
+        for bad in [
+            r#"{"url":"https://health.invalid/check"}"#,
+            r#"{"url":"https://209.0.0.4:9443/test","ip":"209.0.0.5"}"#,
+            r#"{"url":"https://health.invalid/check","ip":"127.0.0.1"}"#,
+            r#"{"url":"https://user@health.invalid","ip":"209.0.0.4"}"#,
+            r#"{"url":"https://health.invalid/check#x","ip":"209.0.0.4"}"#,
+            r#"{"url":"http://209.0.0.4"}"#,
+        ] {
+            assert!(parse(input(bad).as_bytes()).is_err());
+        }
+        let p = parse(
+            input(r#"{"url":"https://health.invalid:9443/generate_204?x=1","ip":"209.0.0.4"}"#)
+                .as_bytes(),
+        )
+        .unwrap()
+        .1
+        .unwrap();
+        assert_eq!(
+            p.health.probe.unwrap().0,
+            "https://health.invalid:9443/generate_204?x=1"
+        );
+        assert!(parse(input(r#"{"url":"https://209.0.0.4/probe"}"#).as_bytes()).is_ok());
+    }
+    #[test]
     fn explicit_grant_only() {
         let valid = format!(
             r#"{{"profile":"static-bridge-v1","xray_sha256":"{}","exclusive":true}}"#,
             "aa".repeat(32)
         );
-        assert_eq!(parse(valid.as_bytes()).unwrap(), [0xaa; 32]);
+        assert_eq!(parse(valid.as_bytes()).unwrap().0, [0xaa; 32]);
         for bad in [
             valid.replace("true", "false"),
             valid.replace("true", r#"true,"extra":false"#),

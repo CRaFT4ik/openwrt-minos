@@ -825,9 +825,8 @@ impl Supervisor {
             end,
         )
     }
-    #[cfg(feature = "isolated-rescue")]
-    pub(crate) fn isolated_ca_dir(mut self, empty: PathBuf) -> Self {
-        self.ca_dir = Some(empty);
+    pub(crate) fn trusted_ca_dir(mut self, dir: PathBuf) -> Self {
+        self.ca_dir = Some(dir);
         self
     }
     pub(crate) fn peer_success(&self, required: Option<&str>) -> Result<Option<Instant>, Fault> {

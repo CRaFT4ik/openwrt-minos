@@ -5,14 +5,12 @@ use std::path::Path;
 use ActivationBlocker::*;
 type Admission<T> = std::result::Result<T, ActivationBlocker>;
 
-pub(super) fn product_grant(input: Result<installation::Grant>) -> Admission<installation::Grant> {
-    input.map_err(|e| {
-        if e.kind() == ErrorKind::NotFound {
-            NotCommissioned
-        } else {
-            Configuration
-        }
-    })
+pub(super) fn product_grant(e: Error) -> ActivationBlocker {
+    if e.kind() == ErrorKind::NotFound {
+        NotCommissioned
+    } else {
+        Configuration
+    }
 }
 pub(super) fn system_resolver() -> Result<()> {
     use crate::dns::{self, openwrt};
@@ -46,50 +44,199 @@ pub(super) fn system_resolver() -> Result<()> {
     Ok(())
 }
 
+// Retry only a read-only admission attempt while netifd and its resolver
+// settle. Never retry ownership drift, a failed launch or any journal action.
+fn settle<T>(
+    mut inspect: impl FnMut() -> Admission<T>,
+    mut wait: impl FnMut() -> bool,
+) -> Admission<T> {
+    loop {
+        match inspect() {
+            Err(Topology | Resolver) if wait() => continue,
+            result => return result,
+        }
+    }
+}
+const CA: &str = "/etc/ssl/certs/ca-certificates.crt";
+const CAPATH: &str = "/etc/ssl/certs";
+const CURL: &str = "/usr/bin/curl";
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) struct Dependencies([(u64, u64, i64, i64, u64); 3]);
+impl Dependencies {
+    pub(super) fn read() -> Result<Self> {
+        for path in ["/etc/ssl", "/usr", "/usr/bin"] {
+            trusted(path, true)?;
+        }
+        let stamp = |path: &str| -> Result<_> {
+            let m = trusted(path, path == CAPATH)?;
+            require(m.mode() & 0o111 != 0 || path == CA)?;
+            require(m.len() <= 16 << 20 && (path == CAPATH || m.len() > 0))?;
+            Ok((m.dev(), m.ino(), m.ctime(), m.ctime_nsec(), m.len()))
+        };
+        Ok(Self([stamp(CURL)?, stamp(CA)?, stamp(CAPATH)?]))
+    }
+    pub(super) fn check(&self) -> Result<()> {
+        require(*self == Self::read()?)
+    }
+    pub(super) fn engine(&self) -> Result<Supervisor> {
+        self.check()?;
+        Ok(verified(Supervisor::new(
+            ENGINE.into(),
+            ASSETS.into(),
+            Some(CA.into()),
+        ))?
+        .trusted_ca_dir(CAPATH.into()))
+    }
+}
+
+pub(super) fn endpoint(d: &Document, authorized: bool) -> Result<std::net::SocketAddr> {
+    use crate::model::{Fingerprint, NodeSettings};
+    require(authorized && d.kill_switch && d.validate().is_ok())?;
+    let [node] = d.nodes.as_slice() else {
+        return Err(invalid());
+    };
+    let NodeSettings::VlessRealityVision(v) = &node.settings else {
+        return Err(invalid());
+    };
+    require(
+        node.subscription.is_none()
+            && !v.allow_insecure
+            && v.fragment.is_none()
+            && !v.noise
+            && v.spider_x.is_none()
+            && v.fingerprint_override.is_none()
+            && !matches!(v.fingerprint, Fingerprint::Random | Fingerprint::Randomized),
+    )?;
+    let ip = verified(v.host.0.parse::<std::net::IpAddr>())?;
+    require(
+        !ip.is_unspecified()
+            && !ip.is_multicast()
+            && !ip.is_loopback()
+            && match ip {
+                std::net::IpAddr::V4(a) => {
+                    !a.is_link_local()
+                        && !a.is_broadcast()
+                        && a.octets()[0] != 0
+                        && a.octets()[0] < 224
+                }
+                std::net::IpAddr::V6(a) => a.to_ipv4().is_none() && !a.is_unicast_link_local(),
+            },
+    )?;
+    let mut base = d.clone();
+    base.nodes.clear();
+    if let crate::model::Route::Node(id) = &base.profiles[0].fallback {
+        require(*id == node.id)?;
+        base.profiles[0].fallback = crate::model::Route::Block;
+    }
+    require(base_policy(&base))?;
+    Ok((ip, v.port).into())
+}
+
+pub(super) fn remote(
+    ip: std::net::IpAddr,
+    local: std::net::IpAddr,
+    peer: Option<std::net::IpAddr>,
+    prefix: u8,
+    client: bool,
+) -> bool {
+    if ip == local || peer == Some(ip) {
+        return false;
+    }
+    let Ok(network) = ipnet::IpNet::new(local, prefix) else {
+        return false;
+    };
+    if client && network.contains(&ip) {
+        return false;
+    }
+    match network {
+        ipnet::IpNet::V4(net) => prefix >= 31 || (ip != net.network() && ip != net.broadcast()),
+        ipnet::IpNet::V6(net) => prefix >= 127 || ip != net.network(),
+    }
+}
+pub(super) fn disconnected(server: std::net::SocketAddr, mark: u32) -> Result<bool> {
+    use socket2::{Domain, Socket, Type};
+    require(mark != 0)?;
+    let s = Socket::new(Domain::for_address(server), Type::STREAM, None)?;
+    s.set_mark(mark)?;
+    match s.connect_timeout(&server.into(), Duration::from_secs(1)) {
+        Ok(()) => Ok(false),
+        Err(e) if matches!(e.kind(), ErrorKind::ConnectionRefused | ErrorKind::TimedOut) => {
+            Ok(true)
+        }
+        Err(e) => Err(e),
+    }
+}
+
 pub(crate) fn activate(store: &Store) -> Admission<impl Runtime> {
-    let grant = product_grant(installation::Grant::read())?;
+    let (grant, probe) = installation::Grant::settings().map_err(product_grant)?;
+    let dependencies = probe
+        .as_ref()
+        .map(|_| Dependencies::read())
+        .transpose()
+        .map_err(|_| Engine)?;
     let doc = store.load().map_err(|_| Configuration)?;
     store.check_confirmed().map_err(|_| Recovery)?;
-    if !base_policy(&doc) {
+    if !base_policy(&doc) && endpoint(&doc, probe.is_some()).is_err() {
         return Err(Configuration);
     }
-    let commission = Commission::product(&grant).map_err(|_| Ownership)?;
     let writer = Writer::acquire().map_err(|_| Ownership)?;
-    let platform = (|| -> Result<Platform> {
-        let live = verified(topology::observe())?;
-        let ports = commission.links(&live)?;
-        let bridge = live
-            .links
-            .iter()
-            .find(|(_, l)| l.name == "br-lan")
-            .map(|(i, _)| *i)
-            .ok_or_else(invalid)?;
-        let platform = Platform {
-            #[cfg(feature = "isolated-rescue")]
-            feed: None,
-            lease: Lease {
-                #[cfg(feature = "isolated-rescue")]
-                peer: None,
-                installation: Some(grant),
-                ns: identity()?,
-                commission,
-                token: grant.id,
-            },
-            ports,
-            bridge,
-            wall: SystemTime::now(),
-            started: Instant::now(),
-        };
-        platform.check_links(&live)?;
-        // Reject unsupported topology before committing the one-time permit.
-        let mut evidence = verified(verified(Watch::subscribe())?.acquire())?;
-        platform.intent(&mut evidence, &doc, None, None)?;
-        Ok(platform)
-    })()
-    .map_err(|_| Topology)?;
-    platform.plan(&doc).map_err(|_| Configuration)?;
-    platform.quiesce().map_err(|_| Ownership)?;
-    platform.resolver().map_err(|_| Resolver)?;
+    let until = Instant::now() + Duration::from_secs(12);
+    let platform = settle(
+        || {
+            let commission = Commission::product(&grant).map_err(|e| {
+                if e.kind() == ErrorKind::WouldBlock {
+                    Topology
+                } else {
+                    Ownership
+                }
+            })?;
+            let platform = (|| -> Result<Platform> {
+                let live = verified(topology::observe())?;
+                let ports = commission.links(&live)?;
+                let bridge = live
+                    .links
+                    .iter()
+                    .find(|(_, l)| l.name == "br-lan")
+                    .map(|(i, _)| *i)
+                    .ok_or_else(invalid)?;
+                let platform = Platform {
+                    #[cfg(feature = "isolated-rescue")]
+                    feed: None,
+                    probe: probe.clone(),
+                    lease: Lease {
+                        #[cfg(feature = "isolated-rescue")]
+                        peer: None,
+                        installation: Some(grant),
+                        dependencies,
+                        ns: identity()?,
+                        commission,
+                        token: grant.id,
+                    },
+                    ports,
+                    bridge,
+                    wall: SystemTime::now(),
+                    started: Instant::now(),
+                };
+                platform.check_links(&live)?;
+                // Reject unsupported topology before committing the one-time permit.
+                let mut evidence = verified(verified(Watch::subscribe())?.acquire())?;
+                platform.intent(&mut evidence, &doc, None, None)?;
+                Ok(platform)
+            })()
+            .map_err(|_| Topology)?;
+            platform.plan(&doc).map_err(|_| Configuration)?;
+            platform.quiesce().map_err(|_| Ownership)?;
+            platform.resolver().map_err(|_| Resolver)?;
+            Ok(platform)
+        },
+        || {
+            if until.saturating_duration_since(Instant::now()) <= Duration::from_secs(1) {
+                return false;
+            }
+            std::thread::sleep(Duration::from_secs(1));
+            Instant::now() < until
+        },
+    )?;
     (|| -> Result<()> {
         for path in ["/etc", "/usr", "/usr/bin", "/usr/share", ASSETS] {
             trusted(path, true)?;
@@ -123,4 +270,93 @@ pub(crate) fn activate(store: &Store) -> Admission<impl Runtime> {
         Adapter::recover(store, log, platform)
     }
     .map_err(|_| Recovery)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn node() -> Document {
+        let mut d = Document::default();
+        let v=crate::subscription::manual_link("vless://12345678-1234-1234-1234-123456789abc@198.51.100.2:8443?security=reality&type=tcp&encryption=none&flow=xtls-rprx-vision&sni=sample.invalid&fp=chrome&pbk=hSDwCYkwp1R0i33ctD73Wg2_Og0mOBr066SpjqqbTmo&sid=01af").unwrap();
+        d.nodes.push(crate::model::Node {
+            id: "peer".into(),
+            subscription: None,
+            settings: crate::model::NodeSettings::VlessRealityVision(v),
+        });
+        d
+    }
+    #[test]
+    fn peer_may_not_target_local_network_or_directed_broadcast() {
+        let local = "198.51.100.1".parse().unwrap();
+        let other = "198.51.100.2".parse().unwrap();
+        assert!(remote(other, local, None, 24, false));
+        assert!(!remote(other, local, None, 24, true));
+        assert!(!remote(local, local, None, 24, false));
+        assert!(!remote(other, local, Some(other), 24, false));
+        for ip in ["198.51.100.0", "198.51.100.255"] {
+            assert!(!remote(ip.parse().unwrap(), local, None, 24, false));
+        }
+        let v6 = "2001:db8:1::1".parse().unwrap();
+        assert!(!remote(
+            "2001:db8:1::21".parse().unwrap(),
+            v6,
+            None,
+            64,
+            true
+        ));
+        assert!(!remote(
+            "2001:db8:1::".parse().unwrap(),
+            v6,
+            None,
+            64,
+            false
+        ));
+    }
+    #[test]
+    fn commissioned_probe_required_for_manual_peer() {
+        let mut d = node();
+        assert!(endpoint(&d, false).is_err());
+        assert_eq!(endpoint(&d, true).unwrap().port(), 8443);
+        d.profiles[0].fallback = crate::model::Route::Node("peer".into());
+        assert!(endpoint(&d, true).is_ok());
+        d.kill_switch = false;
+        assert!(endpoint(&d, true).is_err());
+        for host in [
+            "0.0.0.0",
+            "127.0.0.1",
+            "224.0.0.251",
+            "169.254.1.1",
+            "peer.invalid",
+            "255.255.255.255",
+            "::ffff:127.0.0.1",
+        ] {
+            let mut d = node();
+            let crate::model::NodeSettings::VlessRealityVision(v) = &mut d.nodes[0].settings else {
+                panic!()
+            };
+            v.host = host.into();
+            assert!(endpoint(&d, true).is_err());
+        }
+    }
+    #[test]
+    fn bounded_boot_wait_stops_on_permanent_failures() {
+        let mut tries = 0;
+        let r = settle(
+            || {
+                tries += 1;
+                if tries < 3 {
+                    Err(Topology)
+                } else {
+                    Ok(())
+                }
+            },
+            || true,
+        );
+        assert_eq!(tries, 3);
+        assert!(r.is_ok());
+        for blocker in [Ownership, Recovery, Engine, Configuration, NotCommissioned] {
+            assert_eq!(settle(|| Err::<(), _>(blocker), || panic!()), Err(blocker));
+        }
+        assert_eq!(settle(|| Err::<(), _>(Resolver), || false), Err(Resolver));
+    }
 }

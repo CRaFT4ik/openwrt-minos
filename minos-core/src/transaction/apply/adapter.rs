@@ -48,7 +48,7 @@ pub(super) trait Environment: Safety + Send + 'static {
     fn allow_recovery(&self) -> bool {
         false
     }
-    fn peer_disconnected(&self, _: u32) -> Result<bool> {
+    fn peer_disconnected(&self, _: &Document, _: u32) -> Result<bool> {
         Err(invalid())
     }
     /// Independently attest continuous custody of surviving claims and
@@ -58,7 +58,7 @@ pub(super) trait Environment: Safety + Send + 'static {
     /// a journal, matching PID, group number or a saved firewall receipt.
     fn custody(&self, state: &State, selected: &Document) -> Result<()>;
     fn plan(&self, doc: &Document) -> Result<Plan>;
-    fn preflight(&self, _: &Document, _: &Document) -> Result<()> {
+    fn preflight(&self, _: &Document, _: &Document, _: &topology::Inventory) -> Result<()> {
         Ok(())
     }
     /// Check actual route health and required service bindings against the
@@ -379,7 +379,12 @@ impl<S: Environment> Runtime for Adapter<S> {
         ActivationBudget::ENGINE
     }
     fn supports(&self, confirmed: &Document, candidate: &Document) -> bool {
-        self.safety.plan(candidate).is_ok() && self.safety.preflight(confirmed, candidate).is_ok()
+        self.safety.plan(candidate).is_ok()
+            && self.machine.live.as_ref().is_some_and(|live| {
+                self.safety
+                    .preflight(confirmed, candidate, live.e.inventory())
+                    .is_ok()
+            })
     }
     fn feed_checks(&self) -> Option<crate::service::runner::Checks> {
         let ticket = self.active?;

@@ -72,7 +72,7 @@ fn base_policy(d: &Document) -> bool {
             .is_ok_and(|bytes| serde_json::to_vec(&expected).is_ok_and(|wanted| wanted == bytes))
 }
 
-fn settings(d: &Document, health: Ipv4Addr) -> dispatch::Settings<'static> {
+fn settings(d: &Document, health: std::net::IpAddr) -> dispatch::Settings<'static> {
     use crate::xray::{Origin, Transparent};
     let mut transparent = vec![Transparent {
         origin: Origin::Client,
@@ -92,11 +92,10 @@ fn settings(d: &Document, health: Ipv4Addr) -> dispatch::Settings<'static> {
         local_fake: None,
         first_private: 23000,
         probe_ip: if d.nodes.is_empty() {
-            Ipv4Addr::LOCALHOST
+            Ipv4Addr::LOCALHOST.into()
         } else {
             health
-        }
-        .into(),
+        },
         transit_probe: 24000,
         local_probe: 25000,
         dual_stack: &[],
@@ -127,6 +126,7 @@ fn marker(path: &str) -> Result<(u64, u64)> {
 
 struct Lease {
     installation: Option<installation::Grant>,
+    dependencies: Option<installed::Dependencies>,
     #[cfg(feature = "isolated-rescue")]
     peer: Option<peer::Grant>,
     commission: Commission,
@@ -140,6 +140,7 @@ impl Lease {
             #[cfg(feature = "isolated-rescue")]
             peer: self.peer,
             installation: self.installation,
+            dependencies: self.dependencies,
             commission: self.commission,
             token: self.token,
             ns: identity()?,
@@ -161,10 +162,14 @@ impl Exclusion for Lease {
         if let Some(grant) = self.peer {
             grant.check()?;
         }
+        if let Some(deps) = self.dependencies {
+            deps.check()?;
+        }
         self.commission.check()
     }
 }
 struct Platform {
+    probe: Option<installation::Probe>,
     #[cfg(feature = "isolated-rescue")]
     feed: Option<feed::Grant>,
     lease: Lease,
@@ -188,7 +193,16 @@ impl Platform {
         if self.lease.installation.is_none() {
             return peer::admitted(d, self.lease.peer.is_some());
         }
-        base_policy(d)
+        base_policy(d) || installed::endpoint(d, self.probe.is_some()).is_ok()
+    }
+    fn verify_target(&self, doc: &Document, inv: &topology::Inventory) -> Result<()> {
+        if self.lease.installation.is_some() && !doc.nodes.is_empty() {
+            let ip = installed::endpoint(doc, self.probe.is_some())?.ip();
+            require(inv.addresses.iter().all(|a| {
+                installed::remote(ip, a.local, a.peer, a.prefix, a.index == self.bridge)
+            }))?;
+        }
+        Ok(())
     }
     fn resolver(&self) -> Result<()> {
         self.lease.check()?;
@@ -215,9 +229,11 @@ impl Platform {
             .map(|(i, _)| *i)
             .ok_or_else(invalid)?;
         let guest = Self {
+            probe: None,
             feed: feed::Grant::read().ok(),
             lease: Lease {
                 installation: None,
+                dependencies: None,
                 peer: peer::Grant::acquire()?,
                 commission,
                 ns: identity()?,
@@ -351,10 +367,9 @@ impl Environment for Platform {
     ) -> Option<crate::service::runner::Checks> {
         self.checks(policy, generation).ok()
     }
-    #[cfg(feature = "isolated-rescue")]
     fn parked_direct(&self, doc: &Document) -> Result<()> {
         self.lease.check()?;
-        require(self.lease.peer.is_some() && !doc.nodes.is_empty() && peer::admitted(doc, true))?;
+        require(!doc.nodes.is_empty() && self.admitted(doc))?;
         let mut retained = Vec::new();
         for l in &doc.listeners[1..] {
             require(l.enabled && matches!(l.route, Path::Direct))?;
@@ -371,11 +386,14 @@ impl Environment for Platform {
     fn allow_recovery(&self) -> bool {
         true
     }
-    #[cfg(feature = "isolated-rescue")]
-    fn peer_disconnected(&self, mark: u32) -> Result<bool> {
-        require(self.lease.peer.is_some())?;
+    fn peer_disconnected(&self, doc: &Document, mark: u32) -> Result<bool> {
         self.lease.check()?;
-        peer::disconnected(mark)
+        #[cfg(feature = "isolated-rescue")]
+        if self.lease.peer.is_some() {
+            return peer::disconnected(mark);
+        }
+        let endpoint = installed::endpoint(doc, self.probe.is_some())?;
+        installed::disconnected(endpoint, mark)
     }
     fn custody(&self, state: &State, selected: &Document) -> Result<()> {
         self.lease.check()?;
@@ -393,7 +411,13 @@ impl Environment for Platform {
             launch: true,
         })
     }
-    fn preflight(&self, confirmed: &Document, d: &Document) -> Result<()> {
+    fn preflight(
+        &self,
+        confirmed: &Document,
+        d: &Document,
+        inv: &topology::Inventory,
+    ) -> Result<()> {
+        self.verify_target(d, inv)?;
         let mut new_ports = Vec::new();
         for l in &d.listeners {
             if !confirmed.listeners.iter().any(|old| old.port == l.port) {
@@ -446,6 +470,9 @@ impl Safety for Platform {
     }
     fn quiesce(&self) -> Result<()> {
         self.lease.check()?;
+        if self.probe.is_some() {
+            vacant(&[24000, 25000])?;
+        }
         #[cfg(feature = "isolated-rescue")]
         if self.lease.peer.is_some() {
             vacant(&[24000, 25000])?;
@@ -459,12 +486,13 @@ impl Safety for Platform {
     fn intent(
         &self,
         e: &mut Evidence,
-        _: &Document,
+        doc: &Document,
         _: Option<(&Receipt, Scope)>,
         _: Option<&Held>,
     ) -> Result<Intent> {
         self.lease.check()?;
         self.check_links(e.inventory())?;
+        self.verify_target(doc, e.inventory())?;
         let [lan, wan] = self.ports;
         let intent = Intent {
             assignments: vec![
@@ -552,14 +580,24 @@ impl Safety for Platform {
         if self.lease.peer.is_some() {
             return Ok(peer::settings(d));
         }
-        require(d.nodes.is_empty())?;
-        Ok(settings(d, Ipv4Addr::LOCALHOST))
+        require(d.nodes.is_empty() || self.probe.is_some())?;
+        Ok(settings(
+            d,
+            self.probe
+                .as_ref()
+                .map_or_else(|| Ipv4Addr::LOCALHOST.into(), |p| p.ip),
+        ))
     }
-    #[cfg(feature = "isolated-rescue")]
     fn qualification(&self, doc: &Document) -> Option<crate::model::Health> {
-        (!doc.nodes.is_empty()).then(peer::health)
+        if doc.nodes.is_empty() {
+            return None;
+        }
+        #[cfg(feature = "isolated-rescue")]
+        if self.lease.peer.is_some() {
+            return Some(peer::health());
+        }
+        self.probe.as_ref().map(|p| p.health.clone())
     }
-    #[cfg(feature = "isolated-rescue")]
     fn renew(
         &self,
         doc: &Document,
@@ -567,7 +605,8 @@ impl Safety for Platform {
         needed: [bool; 2],
     ) -> Result<()> {
         if let [node] = doc.nodes.as_slice() {
-            self.lease.peer.ok_or_else(invalid)?.check()?;
+            require(self.admitted(doc))?;
+            self.lease.check()?;
             super::renew_selected(engines, needed, Some(&node.id), || self.synced())?;
             self.lease.check()?;
         }
@@ -585,11 +624,12 @@ impl Safety for Platform {
     }
     fn engines(&self) -> Result<(Supervisor, Supervisor)> {
         let engine = || {
-            #[cfg(not(feature = "isolated-rescue"))]
-            let sup = supervisor()?;
             #[cfg(feature = "isolated-rescue")]
-            let sup = match self.lease.peer {
-                Some(peer) => peer.supervisor()?,
+            if let Some(peer) = self.lease.peer {
+                return verified(peer.supervisor()?.with_transparent_udp(self.digest()));
+            }
+            let sup = match self.lease.dependencies {
+                Some(deps) => deps.engine()?,
                 None => supervisor()?,
             };
             verified(sup.with_transparent_udp(self.digest()))
@@ -697,16 +737,16 @@ mod tests {
     fn default_install_needs_an_active_commission_and_fresh_permit() {
         use crate::service::ActivationBlocker;
         assert!(matches!(
-            product_grant(Err(ErrorKind::NotFound.into())),
-            Err(ActivationBlocker::NotCommissioned)
+            product_grant(ErrorKind::NotFound.into()),
+            ActivationBlocker::NotCommissioned
         ));
         assert!(matches!(
-            product_grant(Err(ErrorKind::PermissionDenied.into())),
-            Err(ActivationBlocker::Configuration)
+            product_grant(ErrorKind::PermissionDenied.into()),
+            ActivationBlocker::Configuration
         ));
         assert!(matches!(
-            product_grant(Err(invalid())),
-            Err(ActivationBlocker::Configuration)
+            product_grant(invalid()),
+            ActivationBlocker::Configuration
         ));
         let mut d = Document::default();
         assert!(base_policy(&d));

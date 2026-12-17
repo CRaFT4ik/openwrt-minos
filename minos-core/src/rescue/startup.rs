@@ -547,6 +547,9 @@ fn commissioning() -> Result<(Guard, Gate)> {
     let gate = owner.gate.ok_or_else(invalid)?;
     guard.check(&Lease(identity()?), Some(&owner))?;
     matches_grant(&gate)?;
+    if gate.requested.is_none() {
+        return Err(ErrorKind::WouldBlock.into());
+    }
     require(gate.requested == Some(generation()?) && stamp()? == gate.config)?;
     require(ports(&topology::observe().map_err(|_| invalid())?, false)? == gate.ports)?;
     Ok((guard, gate))

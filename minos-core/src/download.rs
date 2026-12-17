@@ -3,6 +3,18 @@
 #[cfg(target_os = "linux")]
 mod http;
 mod origin;
+/// A health request never resolves a hostname outside the explicitly
+/// supplied binding. A numeric URL cannot be rebound to a different host.
+#[cfg(target_os = "linux")]
+pub(crate) fn probe_target(
+    url: &str,
+    address: Option<std::net::IpAddr>,
+) -> Option<std::net::IpAddr> {
+    let ep = origin::Endpoint::parse(url).ok()?;
+    let literal = ep.origin.host.parse::<std::net::IpAddr>().ok();
+    let ip = address.or(literal)?;
+    (origin::public(ip) && literal.is_none_or(|v| v == ip)).then_some(ip)
+}
 /// Offline validation for a changed feed. Preserve an exact HTTPS origin
 /// whenever an existing record might supply private request headers.
 pub(crate) fn accepts_feed_url(url: &str, pinned: Option<&str>) -> bool {
