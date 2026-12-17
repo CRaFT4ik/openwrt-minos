@@ -163,22 +163,26 @@ def _serve(stack, ip, port, handler, tls=None):
 
 
 @contextmanager
-def server(directory: Path):
+def server(directory: Path, *, dns=None):
     """Requires unshare -Urn, lo up and a single private TAP. Leaves ca.pem and client.json."""
     _wan()
     with ExitStack() as stack:
+        tmp = Path(stack.enter_context(tempfile.TemporaryDirectory()))
+        key, cert = str(tmp / "key"), str(tmp / "cert")
+        san = f"IP:{HEALTH},DNS:{NAME}" + (f",IP:{WAN}" if dns is not None else "")
+        sp.run(["openssl", "req", "-x509", "-newkey", "ec", "-pkeyopt",
+                "ec_paramgen_curve:prime256v1", "-nodes", "-days", "2",
+                "-subj", "/CN=" + NAME, "-addext", "subjectAltName=" + san,
+                "-keyout", key, "-out", cert], check=True, timeout=5, **QUIET)
+        if dns is not None:
+            from arm_doh import listen
+            listen(stack, dns, cert, key)
         for host in (HEALTH, ECHO):
             _ip("addr", "add", host + "/32", "dev", "lo")
             stack.callback(_ip, "addr", "del", host + "/32", "dev", "lo")
         for host in (ECHO6, ORIGIN6):
             _ip("-6", "addr", "add", host + "/128", "dev", "lo", "nodad")
             stack.callback(_ip, "-6", "addr", "del", host + "/128", "dev", "lo")
-        tmp = Path(stack.enter_context(tempfile.TemporaryDirectory()))
-        key, cert = str(tmp / "key"), str(tmp / "cert")
-        sp.run(["openssl", "req", "-x509", "-newkey", "ec", "-pkeyopt",
-                "ec_paramgen_curve:prime256v1", "-nodes", "-days", "2",
-                "-subj", "/CN=" + NAME, "-addext", f"subjectAltName=IP:{HEALTH},DNS:{NAME}",
-                "-keyout", key, "-out", cert], check=True, timeout=5, **QUIET)
         _start(stack, ["openssl", "s_server", "-accept", LOCAL + ":23442",
                        "-cert", cert, "-key", key, "-alpn", "h2,http/1.1",
                        "-tls1_3", "-groups", "X25519", "-www", "-quiet"], LOCAL, 23442)
@@ -216,6 +220,12 @@ def server(directory: Path):
                 dict(network="tcp,udp", ip=[ECHO + "/32"], port="18088", outboundTag="fixture"),
                 dict(network="tcp,udp", ip=[ECHO6 + "/128"], port="18088", outboundTag="fixture6"),
             ]))
+        if dns is not None:
+            profile["outbounds"].append(dict(protocol="freedom", tag="doh", sendThrough=ORIGIN,
+                settings=dict(finalRules=[dict(action="allow", ip=[WAN + "/32"], port="18443-18445"),
+                                          dict(action="block")])))
+            profile["routing"]["rules"].append(dict(network="tcp", ip=[WAN + "/32"],
+                                                    port="18443-18445", outboundTag="doh"))
         _xray(stack, profile, WAN, 443)
         with (directory / "ca.pem").open("xb") as out:
             out.write(Path(cert).read_bytes())

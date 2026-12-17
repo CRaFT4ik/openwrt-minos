@@ -16,6 +16,7 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 from threading import Thread
 
 from arm_peer import _require_private_namespace
+from arm_doh import Counters
 
 
 def ip(*args):
@@ -47,29 +48,6 @@ class Outside6(Outside):
     address_family = socket.AF_INET6
 
 
-def negative_answer(packet):
-    """Answer one ordinary uncompressed question, dropping EDNS options."""
-    if len(packet) < 17 or packet[2] & 0xf8 or packet[4:6] != b'\0\1':
-        return None
-    end = 12
-    while end < len(packet) and packet[end]:
-        if packet[end] > 63:
-            return None
-        end += 1 + packet[end]
-    if end - 12 >= 255 or end + 5 > len(packet):
-        return None
-    flags = bytes([0x80 | (packet[2] & 1), 0x83])
-    return packet[:2] + flags + b'\0\1' + bytes(6) + packet[12:end + 5]
-
-
-class OfflineDNS(socketserver.BaseRequestHandler):
-    def handle(self):
-        data, transport = self.request
-        answer = negative_answer(data)
-        if answer:
-            transport.sendto(answer, self.client_address)
-
-
 class DatagramEcho(socketserver.BaseRequestHandler):
     def handle(self):
         data, transport = self.request
@@ -90,12 +68,6 @@ class UDPOutside6(UDPOutside):
 
 def controls(stack):
     _require_private_namespace()
-    # Match the guest's advertised WAN resolver. No recursion or host DNS.
-    resolver = stack.enter_context(socketserver.UDPServer(('198.51.100.2', 53), OfflineDNS))
-    worker = Thread(target=resolver.serve_forever, args=(.1,))
-    worker.start()
-    stack.callback(worker.join)
-    stack.callback(resolver.shutdown)
     listeners = {}
     for family, address, http, udp in (
             ('', '198.51.100.2', Outside, UDPOutside),
@@ -161,7 +133,7 @@ def client(action):
     return True if direct else len(reply)
 
 
-def inspect(role, action, outside=None):
+def inspect(role, action, outside=None, dns=None):
     _require_private_namespace()
     if {name for _, name in socket.if_nameindex()} != {'lo', 'tap0'}:
         raise RuntimeError('unexpected network in fixture')
@@ -174,6 +146,8 @@ def inspect(role, action, outside=None):
             return conn.recv(128).startswith(b'SSH-2.0-')
     if role == 'wan' and action == 'hits':
         return {name: service.hits for name, service in outside.items()}
+    if role == 'wan' and action == 'dns' and dns is not None:
+        return dns.snapshot()
     if role == 'lan' and action in ('route', 'route6', 'echo', 'echo6', 'udp', 'udp6',
                                     'direct', 'direct6', 'direct_udp', 'direct_udp6'):
         return client(action)
@@ -197,6 +171,7 @@ def worker(role, directory, control):
         ip('link', 'set', 'tap0', 'up')
         lan = role == 'lan'
         outside = None
+        dns = None
         ip('addr', 'add', '192.168.1.2/24' if lan else '198.51.100.2/24', 'dev', 'tap0')
         ip('-6', 'addr', 'add', '2001:db8:1::2/64' if lan else '2001:db8:4::2/64',
            'dev', 'tap0', 'nodad')
@@ -205,14 +180,15 @@ def worker(role, directory, control):
             ip('-6', 'route', 'add', 'default', 'via', '2001:db8:1::1')
         else:
             from arm_peer import server
-            stack.enter_context(server(directory))
+            dns = Counters()
+            stack.enter_context(server(directory, dns=dns))
             # IPv6 is routed. The guest does not masquerade its LAN prefix.
             ip('-6', 'route', 'add', '2001:db8:1::/64', 'via', '2001:db8:4::1')
             outside = controls(stack)
         socket.send_fds(control, [b'ready'], [tap.fileno()])
         while msg := control.recv(128):
             try:
-                reply = dict(value=inspect(role, msg.decode('ascii'), outside))
+                reply = dict(value=inspect(role, msg.decode('ascii'), outside, dns))
             except ValueError:
                 reply = dict(error=True)
             except OSError as exc:

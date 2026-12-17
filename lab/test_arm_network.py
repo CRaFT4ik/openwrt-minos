@@ -9,12 +9,12 @@ import tempfile
 import unittest
 
 from arm_network import Segment, inspect, ports
+from arm_doh import Counters, listen, negative_answer
 from unittest.mock import Mock, patch
 
 
 class Network(unittest.TestCase):
     def test_offline_resolver_preserves_question_and_never_forwards(self):
-        from arm_network import negative_answer
         header = bytes.fromhex("cafe01000001000000000001")
         query = b"\x04test\x07invalid\0\0\x01\0\x01"
         edns = bytes.fromhex("00002904d0000000000000")
@@ -23,6 +23,32 @@ class Network(unittest.TestCase):
         for invalid in (b"", header, header + query[:-1], header + b"\xc0\x0c\0\1\0\1",
                         bytes.fromhex("cafe81830001000000000000") + query):
             self.assertIsNone(negative_answer(invalid))
+
+    def test_dns_counts_only_fixture_queries_and_never_opens_host_sockets(self):
+        dns = Counters()
+        with patch("socket.socket") as sock:
+            with self.assertRaises(RuntimeError):
+                listen(None, dns, None, None)
+            sock.assert_not_called()
+        header = bytes.fromhex("000001000001000000000001")
+        tail = bytes.fromhex("0001000100002904d0000000000000")
+        ordinary = header + b"\x05minos\x04test\x07invalid\0" + tail
+        probe = header + b"\x02ab\x05MINOS\x04test\0" + tail
+        self.assertEqual(dns.answer(ordinary, "udp53"), negative_answer(ordinary))
+        self.assertEqual(dns.answer(ordinary, "direct", 1), negative_answer(ordinary))
+        self.assertEqual(dns.answer(probe, "tcp53"), negative_answer(probe))
+        before = dns.snapshot()
+        self.assertEqual(dns.answer(probe, "direct", 2)[-4:], bytes([192, 0, 2, 13]))
+        self.assertEqual(before, dict(direct=[0, 0, 0], tunnel=[0, 0, 0], wrong=0,
+                                      udp53=1, tcp53=1, leaks=1, local=0))
+        self.assertEqual(dns.snapshot()["direct"], [0, 0, 1])
+
+    @unittest.skipUnless(os.environ.get("MINOS_TOOLS"), "requires isolated Xray fixture")
+    def test_wan_dns_witness_separate_from_bypass_counters(self):
+        with tempfile.TemporaryDirectory() as tmp, Segment("wan", Path(tmp)) as wan:
+            self.assertEqual(wan.request("dns"), dict(direct=[0, 0, 0], tunnel=[0, 0, 0],
+                             wrong=0, udp53=0, tcp53=0, leaks=0, local=0))
+            self.assertEqual(wan.request("hits"), dict(direct=0, direct6=0, direct_udp=0, direct_udp6=0))
 
     def test_explicit_rejection_only_counts_for_direct_controls(self):
         with patch("arm_network._require_private_namespace"), \
@@ -101,6 +127,8 @@ class Network(unittest.TestCase):
                     self.fail("duplicate port accepted")
                 with self.assertRaises(ValueError):
                     lan.request('unexpected')
+                with self.assertRaises(ValueError):
+                    lan.request('dns')
             with self.assertRaises(OSError):
                 os.fstat(fd)
             self.assertEqual(lan.proc.returncode, 0)

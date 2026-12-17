@@ -1,5 +1,6 @@
 """Run as an ordinary user with MINOS_TOOLS set. No network setup outside unshare."""
 from contextlib import ExitStack
+import base64
 import json
 import os
 from pathlib import Path
@@ -84,6 +85,46 @@ def socks_echo(family, target, udp):
             assert stream.read(len(message)) == message
 
 
+def check_dns(directory, dns):
+    arm_peer._require_private_namespace()
+    # Emulate the guest only inside this netns, after peer admission.
+    sp.run(["ip", "addr", "add", "198.51.100.1/32", "dev", "lo"], check=True, timeout=5)
+    question = bytes.fromhex("cafe01000001000000000000") + b"\x07private\x05Minos\x04test\0\0\1\0\1"
+    expected = bytes.fromhex("cafe81800001000100000000") + question[12:] + bytes.fromhex("c00c00010001000000000004")
+
+    def request(index, source, post=True, path="/dns-query"):
+        url = f"https://198.51.100.2:{18443+index}{path}"
+        cmd = ["curl", "-q", "--silent", "--show-error", "--fail", "--cacert",
+               str(directory / "ca.pem"), "--noproxy", ""]
+        if source:
+            cmd.extend(["--interface", source])
+        else:
+            cmd.extend(["--socks5", "127.0.0.1:25003"])
+        if post:
+            cmd.extend(["-H", "Content-Type: application/dns-message", "--data-binary", "@-"])
+        else:
+            url += "?dns=" + base64.urlsafe_b64encode(question).decode().rstrip("=")
+        return sp.run(cmd+[url], input=question if post else b"", stdout=sp.PIPE,
+                      stderr=sp.PIPE, timeout=12, env={"PATH": os.defpath})
+
+    for i in range(3):
+        answer = request(i, "198.51.100.1", post=i != 1)
+        assert answer.returncode == 0 and answer.stdout == expected + bytes([192, 0, 2, 11+i]), answer.stderr
+    assert request(1, None).stdout == expected + bytes([192, 0, 2, 12])
+    assert request(2, "127.0.0.1").returncode
+    assert request(2, "198.51.100.1", path="/other").returncode
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+        sock.settimeout(3)
+        sock.sendto(question, (arm_peer.WAN, 53))
+        assert sock.recv(512)[3] == 0x83
+    with socket.create_connection((arm_peer.WAN, 53), timeout=3) as sock:
+        sock.sendall(len(question).to_bytes(2, "big") + question)
+        with sock.makefile("rb") as reader:
+            assert reader.read(6)[5] == 0x83
+    assert dns.snapshot() == dict(direct=[1, 1, 1], tunnel=[0, 1, 0], wrong=2,
+                                  udp53=1, tcp53=1, leaks=2, local=6), dns.snapshot()
+
+
 def exercise(directory):
     if socket.if_nameindex() != [(1, "lo")]:
         raise RuntimeError("expected an empty namespace")
@@ -95,7 +136,7 @@ def exercise(directory):
     refused(directory)
     run("tuntap", "add", "tap0", "mode", "tap")
     run("addr", "add", "198.51.100.2/24", "dev", "tap0")
-    run("addr", "add", "2001:db8:4::2/64", "dev", "tap0")
+    run("addr", "add", "2001:db8:4::2/64", "dev", "tap0", "nodad")
     run("link", "set", "tap0", "up")
     run("link", "add", "foreign", "type", "dummy")
     refused(directory)
@@ -104,7 +145,9 @@ def exercise(directory):
     refused(directory)
     run("route", "del", "default", "dev", "tap0")
 
-    with arm_peer.server(directory) as peer, ExitStack() as stack:
+    from arm_doh import Counters
+    dns = Counters()
+    with arm_peer.server(directory, dns=dns) as peer, ExitStack() as stack:
         assert json.loads((directory / "client.json").read_text()) == peer
         client(stack, peer)
         assert peer["echo_host6"] == "2001:db8:5::5"
@@ -114,6 +157,7 @@ def exercise(directory):
             "--noproxy", "", "--write-out", "%{http_code}", peer["health"],
         ], timeout=22, env={"PATH": os.defpath})
         assert result == b"204"
+        check_dns(directory, dns)
         for family, key in [(socket.AF_INET, "echo_host"), (socket.AF_INET6, "echo_host6")]:
             target = peer[key], peer["echo_port"]
             no_shortcut(family, target)
