@@ -356,10 +356,9 @@ impl Environment for Platform {
             retained.push(l.port);
         }
         require(!retained.is_empty())?;
-        vacant_except(
-            &[10800, 10801, 10802, 17991, 17992, 24000, 25000],
-            &retained,
-        )?;
+        let mut ports = listener_ports(doc);
+        ports.extend([17991, 17992, 24000, 25000]);
+        vacant_except(&ports, &retained)?;
         self.lease.check()
     }
     fn native_forwarding(&self, d: &Document) -> bool {
@@ -450,7 +449,7 @@ impl Safety for Platform {
     fn rescue(&self, _: &State) -> Result<()> {
         self.lease.check()
     }
-    fn quiesce(&self) -> Result<()> {
+    fn quiesce(&self, listeners: &[u16]) -> Result<()> {
         self.lease.check()?;
         if self.probe.is_some() {
             vacant(&[24000, 25000])?;
@@ -459,7 +458,7 @@ impl Safety for Platform {
         if self.lease.peer.is_some() {
             vacant(&[24000, 25000])?;
         }
-        vacant(&[10800, 10801, 10802, 17991, 17992])
+        vacant(&[listeners, &[17991, 17992]].concat())
     }
     fn services(&self, _: &Document, _: bool) -> Result<()> {
         self.lease.check()?;
@@ -639,7 +638,7 @@ pub(crate) fn open() -> Result<(Store, impl Runtime)> {
     let writer = Writer::acquire()?;
     let doc = verified(store.load())?;
     guest.plan(&doc)?;
-    guest.quiesce()?;
+    guest.quiesce(&listener_ports(&doc))?;
     dns()?;
     eprintln!("minos: qualifying isolated engines");
     let engine = verified(supervisor()?.with_transparent_udp(HASH))?;
@@ -676,6 +675,29 @@ pub(crate) fn open() -> Result<(Store, impl Runtime)> {
 mod tests {
     use super::*;
     use crate::model::{ListenerKind, Route};
+    #[test]
+    fn quiescence_covers_moved_and_retained_listener_ports() {
+        let old = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let other = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let mut d = Document::default();
+        d.listeners[0].port = old.local_addr().unwrap().port();
+        let retired = listener_ports(&d);
+        d.listeners[0].port = other.local_addr().unwrap().port();
+        let current = listener_ports(&d);
+        assert!(vacant(&retired).is_err());
+        assert!(vacant(&current).is_err());
+        assert!(
+            vacant_except(&current, &current).is_err(),
+            "UDP is never retained"
+        );
+        assert_eq!(
+            listener_changes(&retired, &current),
+            [retired[0], current[0]]
+        );
+        assert_eq!(listener_changes(&retired, &[]), retired);
+        assert_eq!(listener_changes(&[], &current), current);
+    }
+
     #[cfg(feature = "isolated-rescue")]
     #[test]
     #[ignore = "isolated loopback namespace with MINOS_TOOLS/xray-dist"]

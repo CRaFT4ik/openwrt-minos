@@ -296,7 +296,7 @@ impl Safety for Lab {
                 && !(self.fail_install && matches!(state.pending, Some((_, Effect::Install)))),
         )
     }
-    fn quiesce(&self) -> Result<()> {
+    fn quiesce(&self, _: &[u16]) -> Result<()> {
         require(self.stopped)
     }
     fn services(&self, _: &Document, running: bool) -> Result<()> {

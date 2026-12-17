@@ -317,7 +317,7 @@ impl<S: Environment> Adapter<S> {
             require(self.machine.direct_pid(&self.safety)? == before)?;
             Ok(true)
         } else {
-            self.safety.quiesce()?;
+            self.safety.quiesce(&listener_ports(doc))?;
             Ok(false)
         }
     }

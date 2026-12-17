@@ -140,7 +140,7 @@ impl<S: Environment> Adapter<S> {
         attach(&mut log, &safety)?;
         fenced(&log, &safety)?;
         check(log.state())?;
-        safety.quiesce()?;
+        safety.quiesce(&listener_ports(&doc))?;
         check(log.state())?;
         let mut machine = Machine::new(log)?;
         trace("retiring", authority);

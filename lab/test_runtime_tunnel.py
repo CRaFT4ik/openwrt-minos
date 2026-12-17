@@ -3,6 +3,8 @@
 Arguments: kernel, raw image, Minos feed, public key, signed OpenWrt packages
 directory containing packages.adb and the matching curl APK. The base image
 must include libcurl. Set MINOS_TOOLS to the lab Xray directory.
+Append --listeners to edit and probe custom loopback proxies, or --disarm
+to exercise confirmed opt-out. The default tests the protected tunnel.
 """
 from functools import partial
 import json
@@ -152,7 +154,49 @@ echo 'SAMPLE disarmed with unchanged engines and a fresh routing generation'
 """
 
 
-def connected(peer, disarm=False):
+def listener_checks(tab):
+    mixed = dict(id='proxy', enabled=True, bind='127.0.0.1', port=11800,
+                 kind='mixed', authenticated=False, route=dict(profile='main'))
+    direct = dict(id='local_http', enabled=True, bind='127.0.0.1', port=11802,
+                  kind='http', authenticated=False, route='direct')
+    move = dict(section='listeners', op='replace', id=mixed['id'], value=mixed)
+    add = dict(section='listeners', op='insert', id=direct['id'], index=1, value=direct)
+    script = r"""
+listener_ports() {
+ netstat -lntu >/tmp/minos-ports || return 1
+ awk -v custom="$1" '
+  $4 ~ /:(10800|11800|11802)$/ {
+   if ($1 != "tcp" || $6 != "LISTEN" || $4 !~ /^127[.]0[.]0[.]1:/) bad=1
+   split($4,parts,":"); seen[parts[2]]++
+  }
+  END { exit (bad || seen[10800]+0 != 1-custom || seen[11800]+0 != custom || seen[11802]+0 != custom) }
+ ' /tmp/minos-ports
+}
+listener_ports 0
+"""
+    for revision, row in [('2', move), ('3', add)]:
+        script += edit(dict(version=1, base_revision=revision, patch=dict(row=row)), tab, 'vpn')
+    return script + r"""
+listener_ports 1
+# The TLS origin accepts only the private peer's loopback source. Verify
+# curl's connected endpoint too, so no_proxy cannot bypass the listener.
+for protocol in socks5h http; do
+ result=$(curl -q -sS --max-time 15 --noproxy '' --proxy "$protocol://127.0.0.1:11800" \
+  --cacert /etc/ssl/certs/ca-certificates.crt -o /dev/null -w '%{remote_ip}:%{remote_port} %{http_code}' \
+  https://209.0.0.4:9443/health)
+ test "$result" = '127.0.0.1:11800 204'
+ echo "SAMPLE Mixed 11800 via $protocol reached the private TLS origin"
+done
+# The peer has no route to this origin. Count the Direct GET separately
+# from the router's IPv4 positive control in the WAN counters below.
+result=$(curl -q -sS --max-time 10 --noproxy '' --proxy http://127.0.0.1:11802 \
+ -o /dev/null -w '%{remote_ip}:%{remote_port} %{http_code}' http://198.51.100.2:18090/)
+test "$result" = '127.0.0.1:11802 204'
+echo 'SAMPLE Direct HTTP 11802 reached the WAN origin, old port 10800 closed'
+"""
+
+
+def connected(peer, disarm=False, listeners=False):
     session = """
 session=$(ubus call session create '{"timeout":900}' | jsonfilter -e '@.ubus_rpc_session')
 test "${#session}" = 32
@@ -160,6 +204,8 @@ test "${#session}" = 32
     tab = secrets.token_hex(16)
     node, route = proposals(peer)
     boot = VERIFY + session + edit(node, tab, 'blocked') + edit(route, tab, 'vpn')
+    if listeners:
+        boot += listener_checks(tab)
     if disarm:
         boot += RETAINED
         boot += edit(dict(version=1, base_revision="2", patch=dict(kill_switch=False)), tab, 'vpn')
@@ -202,17 +248,17 @@ def stop_transit(proc):
 BASELINE = dict(direct=1, direct6=1, direct_udp=1, direct_udp6=1)
 
 
-def blocked(lan, wan):
-    for action in BASELINE:
-        if lan.request(action) or wan.request("hits") != BASELINE:
+def blocked(lan, wan, baseline=BASELINE):
+    for action in baseline:
+        if lan.request(action) or wan.request("hits") != baseline:
             raise RuntimeError("client reached WAN directly via " + action)
     time.sleep(1)
-    if wan.request("hits") != BASELINE:
+    if wan.request("hits") != baseline:
         raise RuntimeError("delayed client bypass")
 
 
 def main(kernel, image, feed, key, repo, mode=None):
-    if mode not in (None, "--disarm"):
+    if mode not in (None, "--disarm", "--listeners"):
         raise SystemExit("unknown mode")
     packages = inputs(feed, key, repo)
     with tempfile.TemporaryDirectory() as d, Segment('lan', d) as lan, Segment('wan', d) as wan:
@@ -245,14 +291,17 @@ echo 'TEST=> prepared'
 """
 
         def traffic(proc):
+            baseline = dict(BASELINE)
+            if mode == "--listeners":
+                baseline["direct"] += 1
             for action, expected in (("echo", 6000), ("echo6", 6000), ("udp", 1100), ("udp6", 1100)):
                 print("SAMPLE checking", action, flush=True)
                 if lan.request(action) != expected:
                     raise RuntimeError("VPN data missing for " + action)
                 print("SAMPLE", action, expected, "bytes via guest tunnel", flush=True)
-            if wan.request("hits") != BASELINE or not wan.request("ssh"):
+            if wan.request("hits") != baseline or not wan.request("ssh"):
                 raise RuntimeError("missing WAN control or SSH greeting")
-            blocked(lan, wan)
+            blocked(lan, wan, baseline)
             stop_transit(proc)
             if not wan.request("ssh"):
                 raise RuntimeError("WAN SSH unavailable immediately after transit loss")
@@ -268,7 +317,7 @@ echo 'TEST=> prepared'
                 print("SAMPLE direct TCP/UDP IPv4/IPv6 with confirmed opt-out", flush=True)
             else:
                 for _ in range(3):
-                    blocked(lan, wan)
+                    blocked(lan, wan, baseline)
                 print("SAMPLE no client bypass on three rounds of TCP/UDP IPv4/IPv6", flush=True)
             if not wan.request("ssh"):
                 raise RuntimeError("WAN SSH unavailable during transit loss")
@@ -276,7 +325,8 @@ echo 'TEST=> prepared'
 
         guest(kernel, image, prepare, b'TEST=> prepared', packages,
               recovery=(stage_checks(), b'TEST=> staged'),
-              subsequent=[(connected(peer, mode == '--disarm'), b'TEST=> vpn')],
+              subsequent=[(connected(peer, disarm=mode == '--disarm', listeners=mode == '--listeners'),
+                           b'TEST=> vpn')],
               port_factory=partial(ports, lan, wan), after=traffic)
 
 

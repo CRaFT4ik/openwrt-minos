@@ -337,7 +337,9 @@ pub(crate) fn activate(store: &Store) -> Admission<impl Runtime> {
             })()
             .map_err(|_| Topology)?;
             platform.plan(&doc).map_err(|_| Configuration)?;
-            platform.quiesce().map_err(|_| Ownership)?;
+            platform
+                .quiesce(&listener_ports(&doc))
+                .map_err(|_| Ownership)?;
             platform.lease.check().map_err(|_| Ownership)?;
             let evidence = system_resolver().map_err(|_| Resolver)?;
             dns().map_err(|_| Resolver)?;

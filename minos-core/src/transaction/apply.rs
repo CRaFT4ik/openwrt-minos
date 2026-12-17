@@ -69,7 +69,7 @@ trait Safety {
     }
     /// Stop and verify all prior engines, private sockets and proxied sessions
     /// including direct connections. Never flush unrelated conntrack.
-    fn quiesce(&self) -> Result<()>;
+    fn quiesce(&self, listeners: &[u16]) -> Result<()>;
     /// Prove DNS path and health, ports, ACL and session isolation. Require
     /// exact candidate service readiness if launched, no engines otherwise.
     fn services(&self, doc: &Document, launched: bool) -> Result<()>;
@@ -334,7 +334,22 @@ fn disarm_delta(plan: &transit::Plan) -> bool {
             })
 }
 
+fn listener_ports(doc: &Document) -> Vec<u16> {
+    doc.listeners
+        .iter()
+        .filter(|l| l.enabled)
+        .map(|l| l.port)
+        .collect()
+}
+
+// During a port move both sets must be free after shutdown. Retirement
+// has no successor and cold startup has no in-memory predecessor.
+fn listener_changes(retired: &[u16], next: &[u16]) -> Vec<u16> {
+    [retired, next].concat()
+}
+
 struct Running {
+    listener_ports: Vec<u16>,
     engines: [Supervisor; 2],
     needed: [bool; 2],
     direct: Option<Supervisor>,
@@ -361,16 +376,18 @@ impl Machine {
         })
     }
 
-    fn stop(&mut self, s: &impl Safety) -> Result<()> {
+    fn stop(&mut self, s: &impl Safety, next: &[u16]) -> Result<()> {
         self.log.writer.check()?;
         fenced(&self.log, s)?;
+        let mut retired = Vec::new();
         if let Some(r) = &mut self.running {
             for engine in r.engines.iter_mut().chain(&mut r.direct) {
                 verified(engine.stop())?;
             }
+            retired = std::mem::take(&mut r.listener_ports);
             self.running = None;
         }
-        s.quiesce()?;
+        s.quiesce(&listener_changes(&retired, next))?;
         fenced(&self.log, s)
     }
     // Cold start or reapplication accepts only a durable confirmation.
@@ -429,7 +446,7 @@ impl Machine {
     fn transition(&mut self, s: &impl Safety, request: Transition<'_>, launch: bool) -> Result<()> {
         let doc = request.doc;
         verified(request.authority.check())?;
-        self.stop(s)?;
+        self.stop(s, &listener_ports(doc))?;
         let state = self.log.state();
         require(
             state.pending.is_none()
@@ -678,6 +695,7 @@ impl Machine {
                     || s.synced(),
                 ))?;
                 self.running = Some(Running {
+                    listener_ports: listener_ports(doc),
                     engines: [a, b],
                     direct,
                     needed,
@@ -853,7 +871,7 @@ impl Machine {
         check(self.log.state())?;
         self.live = None;
         self.log.change(Change::Degrade)?;
-        self.stop(s)?;
+        self.stop(s, &[])?;
         let mask = self
             .log
             .state()
