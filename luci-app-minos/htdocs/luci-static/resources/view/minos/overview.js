@@ -281,15 +281,18 @@ function migrationPanel() {
 	const fields=[['nodes','Узлы'],['profiles','Профили маршрутизации'],['rules','Правила'],
 		['acls','Правила доступа'],['listeners','Секции локальных прокси (socks)'],['subscriptions','Подписки']];
 	return observation(node,message,list,migration,(r,clear)=>{
-		if (!states.has(r.state) || !['none','source','stale','limit','duplicate','syntax','policy','unknown'].includes(r.reason))
+		if (!states.has(r.state) || !Number.isInteger(r.sections) || r.sections<0 || r.sections>4096 ||
+			['mapped','unknown',...fields.map(([key])=>key)].some(k=>!Number.isInteger(r[k]) || r[k]<0 || r[k]>r.sections) ||
+			fields.reduce((n,[k])=>n+r[k],0)>r.sections || r.mapped+r.unknown>r.sections ||
+			(['pending','missing'].includes(r.state) && (r.sections || r.reason!=='none')) ||
+			(r.state==='invalid' && !['limit','duplicate','syntax','policy'].includes(r.reason)) ||
+			(r.state==='unavailable' && (r.sections || !['source','stale'].includes(r.reason))) ||
+			(r.state==='unsupported' && (!r.sections || r.reason!=='unknown')) ||
+			(r.state==='observed' && (!r.sections || r.mapped!==r.sections || r.reason!=='none')))
 			throw 'malformed';
 		if (!['observed','unsupported'].includes(r.state))
 			return clear(r.reason==='limit' ? 'Превышен допустимый размер конфигурации.' :
 				r.reason==='duplicate' ? 'Проверьте повторяющиеся записи PassWall2.' : states.get(r.state));
-		if (!Number.isInteger(r.sections) || r.sections<1 || r.sections>4096 ||
-			['mapped','unknown',...fields.map(([key])=>key)].some(k=>!Number.isInteger(r[k]) || r[k]<0 || r[k]>r.sections) ||
-			fields.reduce((n,[k])=>n+r[k],0)>r.sections ||
-			(r.state==='observed' && (r.unknown || r.reason!=='none'))) throw 'malformed';
 		message.textContent=states.get(r.state);
 		list.replaceChildren(E('li',{},'Распознано секций · '+r.mapped+' из '+r.sections),
 			...fields.map(([k,label])=>E('li',{},label+' · '+r[k])),

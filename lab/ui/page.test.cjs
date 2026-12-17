@@ -263,14 +263,19 @@ test('migration inventory reads only on demand and drops stale or malformed coun
 	await section.getByText(/Узлы · 1/).waitFor({timeout:1500});
 	assert.match(await section.innerText(),/Работающие правила Xray ещё не сверены/);
 	assert.ok(await section.evaluate(s=>s.scrollWidth<=s.clientWidth+1));
-	for (const patch of [{nodes:8},{mapped:-1},{revision:'stale'},{reason:'private.invalid'},{unknown:1}]) {
+	for (const patch of [{nodes:8},{mapped:-1},{revision:'stale'},{reason:'private.invalid'},{unknown:1},
+		{mapped:6},{state:'unsupported',reason:'unknown',mapped:6,unknown:2},{state:'unsupported',mapped:6}]) {
 		await p.evaluate(patch=>{window.good=inventory;window.inventory={...inventory,...patch};},patch);
 		await poll(p);
 		assert.match(await section.innerText(),/Нет актуальных данных/);
 		assert.doesNotMatch(await section.innerText(),/Узлы ·|private.invalid/);
 		await p.evaluate(()=>window.inventory=good);
 	}
-	await p.evaluate(()=>Object.assign(inventory,{state:'pending',reason:'stale'}));
+	await p.evaluate(()=>Object.assign(inventory,{state:'unsupported',reason:'unknown',mapped:6,unknown:1}));
+	await poll(p);
+	assert.match(await section.innerText(),/Требуют проверки · 1/);
+	await p.evaluate(()=>window.inventory={revision:snapshot.revision,state:'pending',reason:'none',
+		sections:0,nodes:0,profiles:0,rules:0,acls:0,listeners:0,subscriptions:0,mapped:0,unknown:0});
 	await poll(p);
 	assert.match(await section.innerText(),/несохранённые изменения/);
 	assert.doesNotMatch(await section.innerText(),/Узлы ·/);
