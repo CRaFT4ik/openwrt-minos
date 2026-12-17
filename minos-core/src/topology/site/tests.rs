@@ -571,3 +571,23 @@ fn watched_roles_require_live_static_binding_and_consistent_layout() {
         }
     }
 }
+
+#[test]
+fn standby_requires_ordinary_static_links_even_with_wan_intentionally_down() {
+    let (mut inv, mut dump, mut devices) = fixture();
+    let check = |i: &Inventory, d: &Value, v: &Value| {
+        Net::read(d.to_string().as_bytes(), v.to_string().as_bytes())
+            .unwrap()
+            .standby(i, [3, 4], 2)
+    };
+    assert!(check(&inv, &dump, &devices));
+    dump["interface"][1]["proto"] = json!("dhcp");
+    assert!(!check(&inv, &dump, &devices));
+    dump["interface"][1] = json!({"interface":"wan","device":"wan-private","proto":"static","up":false,"pending":false,"available":true,"dynamic":false,"autostart":false});
+    assert!(!check(&inv, &dump, &devices));
+    inv.addresses.retain(|a| a.index != 4);
+    devices["wan-private"]["up"] = json!(false);
+    assert!(check(&inv, &dump, &devices));
+    devices["wan-private"]["devtype"] = json!("dsa");
+    assert!(!check(&inv, &dump, &devices));
+}

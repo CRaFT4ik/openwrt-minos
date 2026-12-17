@@ -34,21 +34,8 @@ pub(crate) struct Probe {
 }
 fn parse(bytes: &[u8]) -> Result<([u8; 32], Option<Probe>)> {
     let s: Settings = serde_json::from_slice(bytes)?;
-    let digest = s.xray_sha256.as_bytes();
-    require(
-        s.profile == PROFILE
-            && s.exclusive
-            && digest.len() == 64
-            && digest
-                .iter()
-                .all(|&b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()),
-    )?;
-    let mut out = [0; 32];
-    for (i, pair) in digest.chunks_exact(2).enumerate() {
-        out[i] = u8::from_str_radix(std::str::from_utf8(pair).map_err(|_| invalid())?, 16)
-            .map_err(|_| invalid())?;
-    }
-    require(out != [0; 32])?;
+    require(s.profile == PROFILE && s.exclusive)?;
+    let out = approved_digest(s.xray_sha256.as_bytes())?;
     let probe = if let Some(spec) = s.probe {
         let ip = crate::download::probe_target(&spec.url, spec.ip).ok_or_else(invalid)?;
         let health = crate::model::Health {
@@ -70,6 +57,22 @@ fn parse(bytes: &[u8]) -> Result<([u8; 32], Option<Probe>)> {
         None
     };
     Ok((out, probe))
+}
+
+pub(super) fn approved_digest(digest: &[u8]) -> Result<[u8; 32]> {
+    require(
+        digest.len() == 64
+            && digest
+                .iter()
+                .all(|&b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()),
+    )?;
+    let mut out = [0; 32];
+    for (i, pair) in digest.chunks_exact(2).enumerate() {
+        out[i] = u8::from_str_radix(std::str::from_utf8(pair).map_err(|_| invalid())?, 16)
+            .map_err(|_| invalid())?;
+    }
+    require(out != [0; 32])?;
+    Ok(out)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -100,7 +103,7 @@ impl Grant {
     }
 }
 
-fn read(path: &Path, uid: u32) -> Result<(Vec<u8>, (u64, u64))> {
+pub(super) fn read(path: &Path, uid: u32) -> Result<(Vec<u8>, (u64, u64))> {
     let file = fs::OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
@@ -126,7 +129,7 @@ fn read(path: &Path, uid: u32) -> Result<(Vec<u8>, (u64, u64))> {
     Ok((bytes, (m.dev(), m.ino())))
 }
 
-const PERMIT: &[u8] = b"static-bridge-v1\n";
+pub(super) const PERMIT: &[u8] = b"static-bridge-v1\n";
 /// Only the package installer on an independently verified fresh install
 /// can create the directory. Never infer freshness from missing journals.
 pub fn initialize_runtime() -> Result<()> {

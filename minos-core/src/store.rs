@@ -76,6 +76,12 @@ fn digest(bytes: Option<&[u8]>) -> [u8; 32] {
     bytes.map_or([0; 32], |b| Sha256::digest(b).into())
 }
 
+/// Exact bytes written by the first controller open. A rolled-back edit
+/// still consumes a revision and can never qualify as a clean installation.
+pub(crate) fn factory_state(bytes: &[u8]) -> bool {
+    serde_json::to_vec(&State::default()).is_ok_and(|initial| initial == bytes)
+}
+
 impl State {
     fn current(self) -> u64 {
         if self.pending {

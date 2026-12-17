@@ -183,3 +183,44 @@ pub(in crate::rescue) fn exercise(guard: &mut Guard, action: &str) {
         _ => panic!(),
     }
 }
+
+#[test]
+fn standby_projects_only_explicit_product_boot_changes() {
+    use eligibility::Ineligible::*;
+    let mut v = fixture();
+    v["minos_rescue"][0]["enabled"] = json!("0");
+    assert_eq!(eligibility::preview(v.clone()), Err(Profile));
+    v["minos_rescue"][0]["profile"] = json!(authority::PROFILE);
+    assert_eq!(eligibility::preview(v.clone()), Ok(false));
+    v["network"][3]["auto"] = json!("1");
+    assert_eq!(eligibility::preview(v.clone()), Ok(true));
+    v["network"][3].as_object_mut().unwrap().remove("auto");
+    assert_eq!(eligibility::preview(v.clone()), Ok(true));
+    for (field, value, reason) in [
+        ("/network/3/proto", json!("dhcp"), Topology),
+        ("/network/3/device", json!("wan"), Topology),
+        ("/network/1/ports", json!(["lan1"]), Topology),
+        ("/minos_rescue/0/enabled", json!("1"), Profile),
+        ("/minos_rescue/0/profile", json!(PROFILE), Profile),
+    ] {
+        let mut bad = v.clone();
+        *bad.pointer_mut(field).unwrap() = value;
+        assert_eq!(eligibility::preview(bad), Err(reason));
+    }
+    for bad in [
+        json!(false),
+        json!(""),
+        json!(null),
+        json!("true"),
+        json!(["1"]),
+    ] {
+        v["network"][3]["auto"] = bad;
+        assert_eq!(eligibility::preview(v.clone()), Err(Topology));
+    }
+    v["network"][3]["auto"] = json!("1");
+    for key in ["flow_offloading", "flow_offloading_hw"] {
+        let mut bad = v.clone();
+        bad["defaults"][0][key] = json!("1");
+        assert_eq!(eligibility::preview(bad), Err(Offload));
+    }
+}

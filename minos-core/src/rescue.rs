@@ -16,6 +16,11 @@ use std::{
 };
 
 pub(crate) mod authority;
+pub(crate) use startup::eligibility::{Eligibility, Ineligible};
+
+pub(crate) fn eligibility() -> std::result::Result<Eligibility, Ineligible> {
+    startup::eligibility::eligibility()
+}
 mod handoff;
 pub(crate) use handoff::Held;
 const TABLE: &str = "minos_rescue";

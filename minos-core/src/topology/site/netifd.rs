@@ -135,6 +135,60 @@ impl Net {
             devices,
         })
     }
+    pub(super) fn standby(&self, inv: &Inventory, [port, wan]: [u32; 2], bridge: u32) -> bool {
+        if self.hardware()
+            || self.extra(false)
+            || self.interfaces.contains_key("wan6")
+            || inv
+                .links
+                .get(&port)
+                .is_none_or(|p| p.master != Some(bridge))
+        {
+            return false;
+        }
+        let mut used = BTreeMap::new();
+        let mut issues = BTreeSet::new();
+        for (is_wan, index) in [(false, bridge), (true, wan)] {
+            let Some(link) = inv.links.get(&index) else {
+                return false;
+            };
+            let Some(i) = self.interfaces.get(if is_wan { "wan" } else { "lan" }) else {
+                return false;
+            };
+            if i.proto != "static"
+                || i.dynamic
+                || i.pending
+                || !i.available
+                || i.device.as_ref() != Some(&link.name)
+            {
+                return false;
+            }
+            if is_wan && !i.up {
+                // WAN auto=0 can legitimately be idle on first install.
+                return i.autostart == Some(false)
+                    && i.l3_device.is_none()
+                    && i.v4.is_empty()
+                    && i.v6.is_empty()
+                    && i.delegated.is_empty()
+                    && i.route.is_empty()
+                    && !inv.addresses.iter().any(|a| a.index == wan && a.scope == 0)
+                    && self.devices.get(&link.name).is_some_and(|d| {
+                        !d.up && d.present != Some(false) && d.agrees(wan, link, &mut issues)
+                    })
+                    && issues.is_empty();
+            }
+            let mut side = Side::default();
+            if self.side(is_wan, inv, &mut used, &mut issues, &mut side) != Some(index)
+                || !issues.is_empty()
+                || side.dynamic
+                || !side.ipv4
+                || !side.ipv6
+            {
+                return false;
+            }
+        }
+        true
+    }
     pub(super) fn hardware(&self) -> bool {
         self.devices.values().any(|d| d.hardware == Some(true))
     }

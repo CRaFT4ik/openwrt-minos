@@ -4,6 +4,7 @@ use super::*;
 use sha2::{Digest, Sha256};
 use std::{net::Ipv4Addr, path::Path, thread};
 
+pub(crate) mod eligibility;
 const PROFILE: &str = "isolated-eth1-v1";
 const CONFIG: [&str; 3] = ["minos_rescue", "network", "firewall"];
 const READ: &str = r#"
@@ -49,7 +50,22 @@ fn stamp() -> Result<[u8; 32]> {
             Err(e) if e.kind() == ErrorKind::NotFound => (),
             Err(e) => return Err(e),
         }
-        let bytes = fs::read(path)?;
+        use std::{io::Read, os::unix::fs::OpenOptionsExt};
+        let file = fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW)
+            .open(&path)?;
+        let current = file.metadata()?;
+        require(current.dev() == m.dev() && current.ino() == m.ino())?;
+        let mut bytes = Vec::new();
+        file.take(m.len() + 1).read_to_end(&mut bytes)?;
+        let after = fs::symlink_metadata(path)?;
+        require(
+            after.dev() == m.dev()
+                && after.ino() == m.ino()
+                && after.ctime() == m.ctime()
+                && after.ctime_nsec() == m.ctime_nsec(),
+        )?;
         require(bytes.len() as u64 == m.len())?;
         hash.update(m.len().to_be_bytes());
         hash.update(bytes);
@@ -78,12 +94,8 @@ fn config(stage: &mut Stage) -> Result<([u8; 32], Option<[u8; 32]>)> {
     *stage = Stage::Files;
     let before = stamp()?;
     *stage = Stage::Uci;
-    let mut cmd = Command::new("/usr/bin/ucode");
-    cmd.env_clear().current_dir("/").args(["-e", READ]);
-    let bytes = exchange(cmd, b"", Duration::from_secs(3)).map_err(|_| invalid())?;
-    require(bytes.len() <= 65536)?;
+    let v = settings()?;
     *stage = Stage::Profile;
-    let v = serde_json::from_slice(&bytes)?;
     validate(&v)?;
     let grant = if one(&v["minos_rescue"])?["profile"] == authority::PROFILE {
         Some(authority::Grant::read()?.digest)
@@ -93,6 +105,14 @@ fn config(stage: &mut Stage) -> Result<([u8; 32], Option<[u8; 32]>)> {
     };
     require(stamp()? == before)?;
     Ok((before, grant))
+}
+
+fn settings() -> Result<Value> {
+    let mut cmd = Command::new("/usr/bin/ucode");
+    cmd.env_clear().current_dir("/").args(["-e", READ]);
+    let bytes = crate::transaction::exchange_limited(cmd, b"", Duration::from_secs(3), 65536)
+        .map_err(|_| invalid())?;
+    Ok(serde_json::from_slice(&bytes)?)
 }
 
 fn one(v: &Value) -> Result<&Value> {

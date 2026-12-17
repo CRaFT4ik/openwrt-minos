@@ -12,6 +12,12 @@ use crate::model::{Access, Document, Selector, Source};
 use ipnet::IpNet;
 use netifd::Net;
 pub(crate) use observe::Cache;
+/// Commissioning only. The live policy still requires a full site binding
+/// after the next protected boot, including an operational WAN.
+pub(crate) fn standby(inv: &Inventory, ports: [u32; 2], bridge: u32) -> super::Result<bool> {
+    let net = observe::openwrt()?;
+    Ok(net.standby(inv, ports, bridge))
+}
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
