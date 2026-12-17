@@ -10,7 +10,7 @@ import sys
 
 from arm_guest import until
 from luci_proxy import luci_proxy
-from test_runtime_doh import ORIGINAL_DHCP, main
+from test_runtime_doh import ORIGINAL_DHCP, PROXY_CYCLE, main
 
 
 BROWSER = r"""
@@ -163,9 +163,12 @@ test "$(uci get 'dhcp.@host[-1].name')" = minos-lab-lease
 test "$(uci get 'dhcp.@host[-1].ip')" = 192.168.1.177
 sha256sum -c /root/lease-original
 """
-        if check.count(ORIGINAL_DHCP) != 1:
-            raise ValueError("missing first-activation DHCP check")
-        verify = check.replace(ORIGINAL_DHCP, lease + 'sha256sum -c /root/lease-saved\n')
+        if check.count(ORIGINAL_DHCP) != 1 or check.count(PROXY_CYCLE) != 1:
+            raise ValueError("missing first-activation DHCP or proxy lifecycle check")
+        # The proxy cycle already ran before the lease edit. Isolate Minos
+        # restart and cold recovery from any further DNS service changes.
+        verify = check.replace(PROXY_CYCLE, '').replace(
+            ORIGINAL_DHCP, lease + 'sha256sum -c /root/lease-saved\n')
         restart = 'set -e\n' + identity + lease + r"""
 before=$(cat /tmp/lease-owner)
 test "$before" = "$(controller)"

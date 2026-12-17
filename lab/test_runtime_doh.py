@@ -145,16 +145,7 @@ test "$(sha256sum </tmp/dhcp.compared)" = "$(sha256sum </root/dhcp.original)"
 """
 
 
-def scripts(fixture, loopback=False):
-    # Reuse the exact runtime network without the usual DoH package removal.
-    _, network = STATIC_STANDBY.split(PREREQUISITES + SYSTEM_DNS + INSTALL +
-                                       "\ntest -d /usr/share/xray\n")
-    if fixture:
-        setup = configure() + network.replace("option auto '0'", "option auto '1'")
-        if loopback:
-            setup += LOOPBACK
-        setup += "sync\necho 'TEST=> prepared'\n"
-        check = PROBE + r"""
+PROXY_CYCLE = r"""
 # Native restart is a procd reload with an unchanged instance definition.
 # Check the daemon identities, then exercise actual loss in a separate cycle.
 generation() {
@@ -183,7 +174,7 @@ before=$(generation)
 echo "SAMPLE DNS before restart $before"
 /etc/init.d/https-dns-proxy restart
 /etc/init.d/dnsmasq restart
-probe
+after_proxy_change
 reloaded=$(generation)
 echo "SAMPLE DNS native reload $reloaded"
 test "$reloaded" = "$before"
@@ -207,9 +198,21 @@ for identity in $after; do
  case " $before " in *" $identity "*) exit 1;; esac
 done
 echo "SAMPLE DNS replacement $after"
-probe
+after_proxy_change
 test "$(generation)" = "$after"
 """
+
+
+def scripts(fixture, loopback=False):
+    # Reuse the exact runtime network without the usual DoH package removal.
+    _, network = STATIC_STANDBY.split(PREREQUISITES + SYSTEM_DNS + INSTALL +
+                                       "\ntest -d /usr/share/xray\n")
+    if fixture:
+        setup = configure() + network.replace("option auto '0'", "option auto '1'")
+        if loopback:
+            setup += LOOPBACK
+        setup += "sync\necho 'TEST=> prepared'\n"
+        check = PROBE + "after_proxy_change() { probe; }\n" + PROXY_CYCLE
         if loopback:
             check += STABLE
     else:
@@ -221,11 +224,28 @@ sed -i '1d' /root/dns.before
         setup += "sync\necho 'TEST=> prepared'\n"
         # netifd starts the proxy on an interface event. Allow the same
         # bounded retry for transient admission as on a late dnsmasq boot.
-        check = VERIFY.replace("no_observation)", "no_observation|resolver|topology)") + r"""
+        active = VERIFY.replace("no_observation)", "no_observation|resolver|topology)") + r"""
 test "$(uci get dhcp.@dnsmasq[0].localuse)" = 0
 test "$(cat /etc/resolv.conf)" = "$(printf 'search lan\nnameserver 127.0.0.1\nnameserver ::1\n')"
 grep -q '^nameserver 198\.51\.100\.2$' /tmp/resolv.conf.d/resolv.conf.auto
-""" + ORIGINAL_DHCP + PROBE
+""" + ORIGINAL_DHCP
+        # A working DNS forwarder alone cannot prove Minos recovered. Read
+        # current policy and kernel evidence after each fresh set of answers.
+        check = "set -e\nverify_active() {\n" + active + r"""
+owner=$(pidof minosd)
+case "$owner" in ''|*[!0-9]*) exit 1 ;; esac
+test "$(readlink /proc/$owner/exe)" = /usr/sbin/minosd
+epoch=$(awk '{print $22}' "/proc/$owner/stat")
+test "$epoch" -gt 0
+echo "SAMPLE active Minos controller $owner-$epoch"
+}
+verify_active
+""" + PROBE + r"""
+after_proxy_change() {
+ probe
+ verify_active
+}
+""" + PROXY_CYCLE
     return setup, check + "sha256sum -c /root/dns.before\necho 'TEST=> doh'\n"
 
 
