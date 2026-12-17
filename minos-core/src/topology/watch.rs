@@ -119,6 +119,7 @@ impl Watch {
             expires,
             watch: Some(self),
             openwrt: None,
+            docker: None,
         })
     }
     fn wait(&self, timeout: Duration) -> Result<()> {
@@ -155,6 +156,7 @@ pub struct Evidence {
     expires: Duration,
     watch: Option<Watch>,
     pub(super) openwrt: Option<super::site::Binding>,
+    pub(super) docker: Option<std::sync::Arc<super::docker::Snapshot>>,
 }
 impl Evidence {
     pub(super) fn invalidate(&mut self) {
@@ -223,6 +225,14 @@ impl Evidence {
                 return Err(Limit);
             }
             next.openwrt = Some(binding);
+        }
+        if let Some(snapshot) = self.docker.take() {
+            snapshot.recheck(&next.inventory)?;
+            next.check()?;
+            if boottime()? >= self.expires {
+                return Err(Limit);
+            }
+            next.docker = Some(snapshot);
         }
         next.epoch = self.epoch.clone();
         *self = next;
@@ -296,6 +306,13 @@ impl Link {
 mod tests {
     use super::*;
     use std::os::unix::net::UnixDatagram;
+
+    impl Evidence {
+        pub(in crate::topology) fn isolated_watch() -> (Self, UnixDatagram) {
+            let (watch, events) = fixture();
+            (watch.sample(|| Ok(Inventory::default())).unwrap(), events)
+        }
+    }
 
     fn fixture() -> (Watch, UnixDatagram) {
         let (a, b) = UnixDatagram::pair().unwrap();

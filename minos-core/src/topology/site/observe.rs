@@ -68,12 +68,31 @@ impl Read {
         let tables = self.command("/usr/sbin/nft", &["-nja", "list", "ruleset"], 1 << 20);
         offload(config.as_deref(), tables.as_deref())
     }
+    fn docker(&self, inv: &Inventory) -> Docker {
+        use crate::topology::{docker, Error};
+        let mut r = Docker::default();
+        let capture = || docker::diagnostic(inv, self.until);
+        match capture() {
+            Ok(None) => r.state = DockerState::Absent,
+            Ok(Some(s)) if capture().is_ok_and(|second| second.as_ref() == Some(&s)) => {
+                r.state = DockerState::Observed;
+                r.dormant = usize::from(s.inert());
+                r.bridges = s.bridges.len();
+                r.endpoints = s.endpoints;
+                r.publications = s.ports.len();
+            }
+            Err(Error::Conflict | Error::Invalid) => r.state = DockerState::Unsupported,
+            _ => (),
+        }
+        r
+    }
     fn collect(&self, input: &Input) -> Result<(Report, Evidence), Blocker> {
         let mut live = Watch::subscribe()
             .and_then(Watch::acquire)
             .map_err(|_| Blocker::Topology)?;
         let first = self.network().ok_or(Blocker::Netifd)?;
         let state = self.offload(&first);
+        let docker = self.docker(live.inventory());
         let second = self.network().ok_or(Blocker::Netifd)?;
         if second != first || self.offload(&second) != state {
             return Err(Blocker::Stale);
@@ -82,7 +101,7 @@ impl Read {
             return Err(Blocker::Stale);
         }
         live.reobserve().map_err(|_| Blocker::Stale)?;
-        let report = assess(input, live.inventory(), &first, state);
+        let report = observed(input, live.inventory(), &first, state, docker);
         live.check().map_err(|_| Blocker::Stale)?;
         if !report.valid() || self.until <= Instant::now() {
             return Err(Blocker::Stale);

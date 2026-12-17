@@ -30,6 +30,7 @@ struct Route {
 }
 #[derive(Deserialize, PartialEq, Eq)]
 struct Interface {
+    autostart: Option<bool>,
     data: Option<Lease>,
     #[serde(default)]
     route: Vec<Route>,
@@ -137,21 +138,38 @@ impl Net {
     pub(super) fn hardware(&self) -> bool {
         self.devices.values().any(|d| d.hardware == Some(true))
     }
-    pub(super) fn extra(&self) -> bool {
-        self.interfaces
-            .keys()
-            .any(|name| !matches!(name.as_str(), "lan" | "wan" | "wan6" | "loopback"))
-            || self.interfaces.get("loopback").is_some_and(|lo| {
-                !lo.up
-                    || lo.pending
-                    || !lo.available
-                    || lo.dynamic
-                    || lo.proto != "static"
-                    || lo.l3_device.as_deref() != Some("lo")
-                    || lo.device.as_deref() != Some("lo")
-                    || !lo.delegated.is_empty()
-                    || lo.v4.iter().chain(&lo.v6).any(|a| !a.address.is_loopback())
-            })
+    pub(super) fn extra(&self, inert: bool) -> bool {
+        self.interfaces.keys().any(|name| {
+            !matches!(
+                name.as_str(),
+                "lan" | "wan" | "wan6" | "loopback" | "docker"
+            )
+        }) || self.interfaces.get("docker").is_some_and(|d| {
+            !inert
+                || d.up
+                || d.available
+                || d.pending
+                || d.dynamic
+                || d.autostart != Some(false)
+                || d.proto != "none"
+                || d.device.as_deref() != Some("docker0")
+                || d.l3_device.is_some()
+                || !d.v4.is_empty()
+                || !d.v6.is_empty()
+                || !d.delegated.is_empty()
+                || !d.route.is_empty()
+                || self.devices.contains_key("docker0")
+        }) || self.interfaces.get("loopback").is_some_and(|lo| {
+            !lo.up
+                || lo.pending
+                || !lo.available
+                || lo.dynamic
+                || lo.proto != "static"
+                || lo.l3_device.as_deref() != Some("lo")
+                || lo.device.as_deref() != Some("lo")
+                || !lo.delegated.is_empty()
+                || lo.v4.iter().chain(&lo.v6).any(|a| !a.address.is_loopback())
+        })
     }
     pub(super) fn side(
         &self,
