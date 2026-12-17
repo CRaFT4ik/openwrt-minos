@@ -122,10 +122,7 @@ echo 'TEST=> vpn'
 """
 
 
-def stop_transit(proc):
-    # Identify the controller's transparent listener and verify the image
-    # before stopping only this guest process.
-    command = r"""
+STOP_TRANSIT = r"""
 set -e
 netstat -lnpt >/tmp/listeners || exit 1
 pid=$(awk '$4 ~ /:17991$/ {split($7,a,"/");print a[1]}' /tmp/listeners | sort -u)
@@ -139,8 +136,12 @@ actual=$(sha256sum /proc/$pid/exe) || exit 1
 test "${actual%% *}" = "$expected" || exit 1
 kill -KILL "$pid"
 """
+
+
+def stop_transit(proc):
+    # Keep console input short. BusyBox ash truncates long interactive lines.
     token = secrets.token_hex(16)
-    line = "( " + command.strip().replace("\n", "; ") + " ) && echo STOPPED || echo FAILED; echo " + token
+    line = "sh /tmp/stop-transit && echo STOPPED || echo FAILED; echo " + token
     proc.stdin.write((line + "\n").encode())
     proc.stdin.flush()
     lines = until(proc, b"\n" + token.encode(), 30)
@@ -160,6 +161,9 @@ def main(kernel, image, feed, key, repo, mode=None):
         root = Path(d)
         peer = json.loads((root / 'client.json').read_text())
         packages.append((root / 'ca.pem', 'ca.pem'))
+        stop = root / 'stop-transit'
+        stop.write_text(STOP_TRANSIT)
+        packages.append((stop, 'stop-transit'))
         if peer['health'] != 'https://209.0.0.4:9443/health':
             raise ValueError('unexpected probe URL')
         prepare = """set -e
