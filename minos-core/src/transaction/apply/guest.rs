@@ -450,11 +450,7 @@ impl Safety for Guest {
     fn renew(&self, doc: &Document, engines: &mut [Supervisor; 2]) -> Result<()> {
         if let [node] = doc.nodes.as_slice() {
             self.lease.peer.ok_or_else(invalid)?.check()?;
-            peer::renew_pair(
-                engines,
-                |engine| verified(engine.peer_success(&node.id)),
-                |engine| verified(engine.renew_peer(&node.id, || self.synced())),
-            )?;
+            super::renew_selected(engines, Some(&node.id), || self.synced())?;
             self.lease.check()?;
         }
         Ok(())

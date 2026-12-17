@@ -23,6 +23,7 @@ use crate::{
 };
 pub(crate) use adapter::Replacement;
 use std::io::{Error, ErrorKind, Result};
+use std::time::{Duration, Instant};
 use Target::{Candidate, Incumbent};
 
 fn invalid() -> Error {
@@ -93,8 +94,82 @@ trait Safety {
     fn qualification(&self, _: &Document) -> Option<crate::model::Health> {
         None
     }
-    fn renew(&self, _: &Document, _: &mut [Supervisor; 2]) -> Result<()> {
-        Ok(())
+    fn renew(&self, _: &Document, engines: &mut [Supervisor; 2]) -> Result<()> {
+        renew_selected(engines, None, || self.synced())
+    }
+}
+fn renew_selected(
+    engines: &mut [Supervisor; 2],
+    required: Option<&str>,
+    synced: impl Fn() -> bool,
+) -> Result<()> {
+    let end = Instant::now() + Duration::from_secs(6);
+    let before = synced();
+    let result = renew_pair(
+        engines,
+        |engine| verified(engine.peer_success(required)),
+        |engine| verified(engine.renew_peers(end, || before)),
+    );
+    let after = synced();
+    if !before || !after {
+        for engine in engines {
+            engine.invalidate_clock();
+        }
+        return Err(invalid());
+    }
+    result?;
+    require(Instant::now() < end)
+}
+/// Keep both independent engines in the same cycle. Neither an early
+/// failure nor a slow companion may detach a helper from the writer.
+fn renew_pair<T: Send>(
+    pair: &mut [T; 2],
+    stamp: impl Fn(&T) -> Result<Option<Instant>>,
+    refresh: impl Fn(&mut T) -> Result<()> + Sync,
+) -> Result<()> {
+    let [transit, local] = pair;
+    let oldest = [stamp(transit)?, stamp(local)?].into_iter().flatten().min();
+    if oldest.is_some_and(|at| at.elapsed() >= Duration::from_secs(4)) {
+        std::thread::scope(|scope| -> Result<()> {
+            let other = std::thread::Builder::new().spawn_scoped(scope, || refresh(transit))?;
+            let result = refresh(local);
+            other.join().map_err(|_| invalid())??;
+            result
+        })?;
+    }
+    let oldest = [stamp(transit)?, stamp(local)?].into_iter().flatten().min();
+    require(oldest.is_none_or(|at| at.elapsed() < Duration::from_secs(10)))
+}
+#[cfg(test)]
+mod renewal_tests {
+    use super::*;
+    #[test]
+    fn paired_renewal_joins_and_rechecks_even_the_first_result() {
+        let old = Instant::now() - Duration::from_secs(10);
+        let mut pair = [old, Instant::now()];
+        let same = pair;
+        let stamp = |at: &Instant| Ok(Some(*at));
+        assert!(renew_pair(&mut pair, stamp, |_| Ok(())).is_err());
+        assert_eq!(pair, same);
+        let complete = std::sync::atomic::AtomicU8::new(0);
+        assert!(renew_pair(&mut pair, stamp, |at| {
+            complete.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if *at == old {
+                return Err(invalid());
+            }
+            *at = Instant::now();
+            Ok(())
+        })
+        .is_err());
+        assert_eq!(complete.load(std::sync::atomic::Ordering::SeqCst), 2);
+        renew_pair(&mut pair, stamp, |at| {
+            *at = Instant::now();
+            Ok(())
+        })
+        .unwrap();
+        let recent = pair;
+        renew_pair(&mut pair, stamp, |_| panic!("duplicate qualification")).unwrap();
+        assert_eq!(pair, recent);
     }
 }
 fn attach(log: &mut Log, s: &impl Safety) -> Result<()> {

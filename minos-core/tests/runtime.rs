@@ -31,6 +31,12 @@ fn policy(port: u16) -> PrivateConfig {
         l.route = Route::Node(id);
         d.listeners.push(l);
     }
+    let mut spare = d.nodes[0].clone();
+    spare.id = "idle".into();
+    if let NodeSettings::Socks { port, .. } = &mut spare.settings {
+        *port = 22999;
+    }
+    d.nodes.push(spare);
     d.listeners[0].route = Route::Block;
     if port == 22103 {
         d.listeners[0].route = Route::Profile("main".into());
@@ -302,6 +308,20 @@ fn supervised() {
     let udp = UdpSocket::bind("127.0.0.1:22599").unwrap();
     assert!(apply(&mut s, 22101, "ok").is_err());
     drop(udp);
+    apply(&mut s, 22101, "ok").unwrap();
+    s.ready(true).unwrap();
+    let renew =
+        |s: &mut Supervisor| s.renew_peers(Instant::now() + Duration::from_secs(2), || true);
+    assert_eq!(s.state("idle", true), Err(Fault::Config));
+    renew(&mut s).unwrap();
+    let failure = std::env::var_os("LAB_FAIL").unwrap();
+    fs::write(&failure, []).unwrap();
+    assert_eq!(renew(&mut s), Err(Fault::Payload));
+    assert_eq!(s.state("peer0", true), Ok(HealthState::Healthy));
+    assert_eq!(s.state("peer1", true), Ok(HealthState::Failed));
+    assert!(s.ready(true).is_err());
+    fs::remove_file(failure).unwrap();
+    assert_eq!(renew(&mut s), Err(Fault::Payload));
     apply(&mut s, 22101, "ok").unwrap();
     let before = s.ready(true).unwrap();
     let launch = std::fs::read(format!("/proc/{before}/environ")).unwrap();
