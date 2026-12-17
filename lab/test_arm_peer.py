@@ -23,7 +23,7 @@ def refused(directory):
 def client(stack, node):
     profile = {
         "inbounds": [dict(listen="127.0.0.1", port=25003, protocol="socks",
-                          settings=dict(auth="noauth"))],
+                          settings=dict(auth="noauth", udp=True))],
         "outbounds": [dict(protocol="vless", settings=dict(vnext=[dict(
             address=node["host"], port=node["port"], users=[dict(
                 id=node["uuid"], flow=node["flow"], encryption="none")])]),
@@ -34,6 +34,51 @@ def client(stack, node):
                                                      fingerprint=node["fingerprint"])))],
     }
     return arm_peer._xray(stack, profile, "127.0.0.1", 25003)
+
+
+def no_shortcut(family, target):
+    source = ("::1" if family == socket.AF_INET6 else "127.0.0.1", 0)
+    with socket.create_connection(target, timeout=3, source_address=source) as sock:
+        try:
+            sock.sendall(b"direct")
+            assert not sock.recv(1)
+        except ConnectionResetError:
+            pass
+    with socket.socket(family, socket.SOCK_DGRAM) as sock:
+        sock.bind(source)
+        sock.settimeout(.3)
+        sock.sendto(b"direct", target)
+        try:
+            sock.recvfrom(1024)
+            raise AssertionError("direct UDP succeeded")
+        except TimeoutError:
+            pass
+
+
+def socks_echo(family, target, udp):
+    with socket.create_connection(("127.0.0.1", 25003), timeout=12) as sock, \
+            sock.makefile("rb") as stream:
+        sock.sendall(b"\x05\x01\x00")
+        assert stream.read(2) == b"\x05\x00"
+        kind = b"\x01" if family == socket.AF_INET else b"\x04"
+        dest = kind + socket.inet_pton(family, target[0]) + target[1].to_bytes(2, "big")
+        request = b"\x03\x00\x01" + bytes(6) if udp else b"\x01\x00" + dest
+        sock.sendall(b"\x05" + request)
+        assert stream.read(4) == b"\x05\x00\x00\x01"
+        relay = socket.inet_ntoa(stream.read(4)), int.from_bytes(stream.read(2), "big")
+        if udp:
+            assert relay[0] == "127.0.0.1" and relay[1] > 0
+            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as datagram:
+                datagram.settimeout(8)
+                datagram.connect(relay)
+                for size in (128, 1200):
+                    packet = bytes(3) + dest + os.urandom(size)
+                    datagram.send(packet)
+                    assert datagram.recv(2048) == packet
+        else:
+            message = os.urandom(6000)
+            sock.sendall(message)
+            assert stream.read(len(message)) == message
 
 
 def exercise(directory):
@@ -59,30 +104,20 @@ def exercise(directory):
     with arm_peer.server(directory) as peer, ExitStack() as stack:
         assert json.loads((directory / "client.json").read_text()) == peer
         client(stack, peer)
-        target = peer["echo_host"], peer["echo_port"]
-        with socket.create_connection(target, timeout=3) as sock:
-            try:
-                sock.sendall(b"direct")
-                assert not sock.recv(1)
-            except ConnectionResetError:
-                pass
+        assert peer["echo_host6"] == "2001:db8:5::5"
         result = sp.check_output([
             "curl", "-q", "--silent", "--show-error", "--fail", "--cacert",
             str(directory / "ca.pem"), "--socks5", "127.0.0.1:25003",
             "--noproxy", "", "--write-out", "%{http_code}", peer["health"],
         ], timeout=22, env={"PATH": os.defpath})
         assert result == b"204"
-        with socket.create_connection(("127.0.0.1", 25003), timeout=12) as sock:
-            sock.sendall(b"\x05\x01\x00")
-            assert sock.recv(2, socket.MSG_WAITALL) == b"\x05\x00"
-            sock.sendall(b"\x05\x01\x00\x01" + socket.inet_aton(target[0])
-                         + target[1].to_bytes(2, "big"))
-            assert sock.recv(10, socket.MSG_WAITALL)[:2] == b"\x05\x00"
-            message = os.urandom(6000)
-            sock.sendall(message)
-            with sock.makefile("rb") as stream:
-                assert stream.read(len(message)) == message
-    assert b"209.0.0." not in sp.check_output(["ip", "addr", "show", "lo"], timeout=3)
+        for family, key in [(socket.AF_INET, "echo_host"), (socket.AF_INET6, "echo_host6")]:
+            target = peer[key], peer["echo_port"]
+            no_shortcut(family, target)
+            for udp in (False, True):
+                socks_echo(family, target, udp)
+    loopback = sp.check_output(["ip", "addr", "show", "lo"], timeout=3)
+    assert b"209.0.0." not in loopback and b"2001:db8:5:" not in loopback
 
 
 if __name__ == "__main__":

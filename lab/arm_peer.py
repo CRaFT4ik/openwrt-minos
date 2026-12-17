@@ -17,6 +17,8 @@ import uuid
 WAN = "198.51.100.2"
 HEALTH = "209.0.0.4"
 ECHO = "209.0.0.5"
+ECHO6 = "2001:db8:5::5"
+ORIGIN6 = "2001:db8:5::2"
 ORIGIN = "127.0.0.2"
 LOCAL = "127.0.0.1"
 NAME = "front.invalid"
@@ -99,15 +101,32 @@ def _xray(stack, profile, host, port):
                   host, port, profile)
 
 
-class _Origin(socketserver.TCPServer):
-    allow_reuse_address = True
+class _Loopback:
+    def server_bind(self):
+        # Even a guest spoofing an expected address cannot answer the challenge.
+        self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_BINDTODEVICE, b"lo\x00")
+        super().server_bind()
 
     def verify_request(self, request, client_address):
-        return client_address[0] == ORIGIN
+        return client_address[0] == (ORIGIN6 if self.address_family == socket.AF_INET6 else ORIGIN)
 
     def handle_error(self, request, client_address):
         # A dropped test connection must never dump a request or client identity.
         pass
+
+
+class _Origin(_Loopback, socketserver.TCPServer):
+    allow_reuse_address = True
+
+
+class _Datagrams(_Loopback, socketserver.UDPServer):
+    max_packet_size = 65535
+
+
+class _EchoUDP(socketserver.BaseRequestHandler):
+    def handle(self):
+        data, sock = self.request
+        sock.sendto(data, self.client_address)
 
 
 class _Echo(socketserver.BaseRequestHandler):
@@ -132,13 +151,15 @@ class _Health(socketserver.BaseRequestHandler):
 
 
 def _serve(stack, ip, port, handler, tls=None):
-    origin = stack.enter_context(_Origin((ip, port), handler))
+    class Server(_Datagrams if handler is _EchoUDP else _Origin):
+        address_family = socket.AF_INET6 if ip == ECHO6 else socket.AF_INET
+
+    origin = stack.enter_context(Server((ip, port), handler))
     origin.tls = tls
     worker = Thread(target=origin.serve_forever, args=(.1,))
     worker.start()
     stack.callback(worker.join)
     stack.callback(origin.shutdown)
-
 
 
 @contextmanager
@@ -149,6 +170,9 @@ def server(directory: Path):
         for host in (HEALTH, ECHO):
             _ip("addr", "add", host + "/32", "dev", "lo")
             stack.callback(_ip, "addr", "del", host + "/32", "dev", "lo")
+        for host in (ECHO6, ORIGIN6):
+            _ip("-6", "addr", "add", host + "/128", "dev", "lo", "nodad")
+            stack.callback(_ip, "-6", "addr", "del", host + "/128", "dev", "lo")
         tmp = Path(stack.enter_context(tempfile.TemporaryDirectory()))
         key, cert = str(tmp / "key"), str(tmp / "cert")
         sp.run(["openssl", "req", "-x509", "-newkey", "ec", "-pkeyopt",
@@ -161,14 +185,16 @@ def server(directory: Path):
         tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
         tls.load_cert_chain(cert, key)
         _serve(stack, HEALTH, 9443, _Health, tls)
-        _serve(stack, ECHO, 18088, _Echo)
+        for host in (ECHO, ECHO6):
+            _serve(stack, host, 18088, _Echo)
+            _serve(stack, host, 18088, _EchoUDP)
         keys = sp.check_output([_binary(), "x25519"], env=QUIET["env"],
                                stderr=sp.DEVNULL, timeout=5)
         private, public = [line.split()[-1].decode() for line in keys.splitlines()[:2]]
         client = dict(host=WAN, port=443, uuid=str(uuid.uuid4()), public_key=public,
                       short_id="abcd", server_name=NAME, fingerprint="chrome",
                       flow="xtls-rprx-vision", health=f"https://{HEALTH}:9443/health",
-                      echo_host=ECHO, echo_port=18088)
+                      echo_host=ECHO, echo_host6=ECHO6, echo_port=18088)
         inbound = dict(listen=WAN, port=443, protocol="vless", settings=dict(
             clients=[dict(id=client["uuid"], flow=client["flow"])], decryption="none"),
             streamSettings=dict(network="raw", security="reality",
@@ -177,10 +203,19 @@ def server(directory: Path):
         profile = dict(
             log=dict(loglevel="none"), inbounds=[inbound],
             outbounds=[dict(protocol="blackhole", tag="deny"),
-                       dict(protocol="freedom", tag="fixture", sendThrough=ORIGIN)],
-            routing=dict(rules=[dict(network="tcp", ip=[ip + "/32"], port=str(port),
-                                     outboundTag="fixture")
-                                for ip, port in [(HEALTH, 9443), (ECHO, 18088)]]))
+                       dict(protocol="freedom", tag="fixture", sendThrough=ORIGIN),
+                       dict(protocol="freedom", tag="fixture6", sendThrough=ORIGIN6,
+                            # Xray's default reserved-address policy excludes the
+                            # synthetic documentation prefix. Permit only this target.
+                            settings=dict(finalRules=[
+                                dict(action="allow", ip=[ECHO6 + "/128"], port="18088"),
+                                dict(action="block"),
+                            ]))],
+            routing=dict(rules=[
+                dict(network="tcp", ip=[HEALTH + "/32"], port="9443", outboundTag="fixture"),
+                dict(network="tcp,udp", ip=[ECHO + "/32"], port="18088", outboundTag="fixture"),
+                dict(network="tcp,udp", ip=[ECHO6 + "/128"], port="18088", outboundTag="fixture6"),
+            ]))
         _xray(stack, profile, WAN, 443)
         with (directory / "ca.pem").open("xb") as out:
             out.write(Path(cert).read_bytes())
