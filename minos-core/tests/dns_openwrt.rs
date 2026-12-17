@@ -2,6 +2,10 @@
 use minos_core::dns::{observe, syntax, Config, Exception, Inventory, Proxy};
 use observe::ProxyProcess;
 #[path = "../src/dns/openwrt.rs"]
+#[allow(
+    dead_code,
+    reason = "Private parser is compiled here without its transaction adapter callers."
+)]
 pub mod openwrt;
 use openwrt::*;
 use serde_json::{json, Value};
