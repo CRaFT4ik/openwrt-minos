@@ -82,6 +82,18 @@ fn malformed_or_ambiguous_never_discard_inventory() {
     }
     let dup=config()+"\nconfig nodes 'extra'\n option type 'Xray'\n option protocol 'socks'\n option transport 'raw'\n option tls '0'\n option address 'peer.invalid'\n option port '1080'\n";
     assert_eq!(inspect(&dup, MAIN.as_bytes()).routing, Routing::Unsupported);
+    for (first, alias) in [
+        ("2001:db8::1", "2001:0db8:0:0:0:0:0:1"),
+        ("192.0.2.1", "::ffff:192.0.2.1"),
+    ] {
+        let rows = dup
+            .replacen("peer.invalid", first, 1)
+            .replace("peer.invalid", alias);
+        let generated = MAIN.replace("peer.invalid", first);
+        let report = inspect(&rows, generated.as_bytes());
+        assert_eq!(report.state, State::Observed);
+        assert_eq!(report.routing, Routing::Unsupported);
+    }
     let bad = config() + "\noption unknown 'hidden'\n";
     assert_eq!(inspect(&bad, MAIN.as_bytes()).routing, Routing::Unchecked);
 }

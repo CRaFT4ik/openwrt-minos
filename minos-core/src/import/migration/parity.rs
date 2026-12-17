@@ -68,13 +68,21 @@ fn peer(n: &NodeSettings, ob: &Value, fragment: Option<&Fragment>) -> Check {
     }
     check(ob["streamSettings"] == stream)
 }
+fn same_host(a: &str, b: &str) -> bool {
+    use std::net::IpAddr;
+    match (a.parse::<IpAddr>(), b.parse::<IpAddr>()) {
+        (Ok(a), Ok(b)) => a.to_canonical() == b.to_canonical(),
+        _ => a.eq_ignore_ascii_case(b),
+    }
+}
+
 // Detect ambiguous saved identities without repeatedly constructing
 // JSON for unrelated nodes when the policy has many bindings.
 fn same_identity(a: &NodeSettings, b: &NodeSettings) -> bool {
     match (a, b) {
         (NodeSettings::VlessRealityVision(a), NodeSettings::VlessRealityVision(b)) => {
             a.port == b.port
-                && a.host.0.eq_ignore_ascii_case(&b.host.0)
+                && same_host(&a.host.0, &b.host.0)
                 && a.uuid.0.eq_ignore_ascii_case(&b.uuid.0)
         }
         (
@@ -90,7 +98,7 @@ fn same_identity(a: &NodeSettings, b: &NodeSettings) -> bool {
             },
         ) => {
             p == q
-                && a.0.eq_ignore_ascii_case(&b.0)
+                && same_host(&a.0, &b.0)
                 && x.as_ref().map(|u| &u.username.0) == y.as_ref().map(|u| &u.username.0)
         }
         _ => false,
