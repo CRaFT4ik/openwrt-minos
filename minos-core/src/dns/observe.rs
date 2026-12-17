@@ -105,7 +105,7 @@ fn stamp(m: Metadata) -> Stamp {
     Stamp(m.dev(), m.ino(), m.ctime(), m.ctime_nsec())
 }
 
-fn bounded(f: File, max: usize) -> Check<String> {
+pub(crate) fn bounded(f: File, max: usize) -> Check<String> {
     let mut s = String::new();
     f.take(max as u64 + 1).read_to_string(&mut s)?;
     if s.len() > max {
@@ -365,7 +365,7 @@ struct Daemon {
     fds: BTreeSet<u64>,
 }
 
-fn descriptors(dir: &Path, budget: &mut usize) -> Check<BTreeSet<u64>> {
+pub(crate) fn descriptors(dir: &Path, budget: &mut usize) -> Check<BTreeSet<u64>> {
     let mut fds = BTreeSet::new();
     let entries = match fs::read_dir(dir.join("fd")) {
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(fds),
@@ -499,16 +499,23 @@ fn address(s: &str, v6: bool) -> Option<SocketAddr> {
     Some(SocketAddr::new(ip, u16::from_str_radix(port, 16).ok()?))
 }
 
-struct Socket {
-    addr: SocketAddr,
-    udp: bool,
-    listening: bool,
-    inode: u64,
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct Socket {
+    pub(crate) addr: SocketAddr,
+    pub(crate) udp: bool,
+    pub(crate) listening: bool,
+    pub(crate) inode: u64,
 }
 
 fn sockets(proc: &Path) -> Check<Vec<Socket>> {
+    tables(proc, ["udp", "tcp", "udp6", "tcp6"])
+}
+pub(crate) fn tcp_listeners(proc: &Path) -> Check<Vec<Socket>> {
+    tables(proc, ["tcp", "tcp6"])
+}
+fn tables(proc: &Path, names: impl IntoIterator<Item = &'static str>) -> Check<Vec<Socket>> {
     let mut rows = vec![];
-    for table in ["udp", "tcp", "udp6", "tcp6"] {
+    for table in names {
         let text = bounded(File::open(proc.join("net").join(table))?, 2 * 1024 * 1024)?;
         let mut lines = text.lines();
         if !lines
