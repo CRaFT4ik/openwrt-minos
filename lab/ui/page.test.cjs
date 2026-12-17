@@ -125,6 +125,7 @@ async function adoptionPanel(t,missing='') {
 			if(method==='discard')return reply('discarded');
 			const result=reply(approved?'prepared':'review').result;
 			if(!approved)result.review_id='b'.repeat(32);
+			else result.ticket='c'.repeat(32);
 			result.summary={sections:38,nodes:8,profiles:2,rules:11,acls:5,subscriptions:1,listeners:3,
 				exposed:1,wildcard6:true,widened:1,saved_full:1,effective_full:2,local_doh:0,
 				warnings:['wildcard6','bridge_override'],dns:plan.dns,bridges:plan.bridges,health:true};
@@ -218,6 +219,28 @@ test('adoption blocks inconsistent DNS, counts, warnings and empty nonces',async
 		await button(a,'Проверить настройки').click();
 		await a.getByText(/Повторите проверку/).waitFor();
 		assert.equal(await a.getByRole('checkbox').count(),0);
+	}
+});
+
+test('adoption accepts only a distinct private preparation ticket and never echoes it',async t=>{
+	const [p,a]=await adoptionPanel(t);
+	await p.evaluate(()=>{
+		const original=proposals;
+		window.proposals=(m,b)=>{
+			const r=original(m,b);
+			if(r.result.state==='prepared')r.result.ticket=window.ticket;
+			return r;
+		};
+	});
+	for(const ticket of [null,'0'.repeat(32),'b'.repeat(32),'private_value','d'.repeat(32)]){
+		await p.evaluate(x=>window.ticket=x,ticket);
+		await button(a,'Проверить настройки').click();
+		const ok=button(a,'Подтвердить проект');
+		await ok.waitFor();
+		for(const c of await a.getByRole('checkbox').all())await c.check();
+		await ok.click();
+		await a.getByText(ticket==='d'.repeat(32)?/Проект подтверждён/:/Повторите проверку/).waitFor();
+		if(ticket)assert.ok(!(await a.innerHTML()).includes(ticket));
 	}
 });
 

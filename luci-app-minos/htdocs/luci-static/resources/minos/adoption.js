@@ -63,6 +63,9 @@ function select(items) {
 	return E('select',{},Object.entries(items).map(([value,label])=>E('option',{value},[label])));
 }
 function field(name,input) { return E('label',{},[name,input]); }
+function nonce(value) {
+	return typeof value==='string' && /^[a-f0-9]{32}$/.test(value) && !/^0+$/.test(value);
+}
 
 return baseclass.extend({
 	create(api) {
@@ -139,11 +142,14 @@ return baseclass.extend({
 				}
 				if(!valid(r.summary,job.choices))throw 'invalid';
 				if(job.confirming){
+					if(!nonce(r.ticket) || r.ticket===job.key.id || r.ticket===job.review || r.review_id!=null)throw 'invalid';
 					if(JSON.stringify(job.summary)!==JSON.stringify(r.summary))throw 'changed';
+					job.ticket=r.ticket;
 					message.textContent='Проект подтверждён. Трафик по-прежнему обслуживает PassWall2.';
 					return;
 				}
-				if(typeof r.review_id!=='string' || !/^[a-f0-9]{32}$/.test(r.review_id) || /^0+$/.test(r.review_id))throw 'invalid';
+				if(!nonce(r.review_id) || r.review_id===job.key.id || r.ticket!=null)throw 'invalid';
+				job.review=r.review_id;
 				job.summary=r.summary;
 				show(job,r.review_id);
 			}
