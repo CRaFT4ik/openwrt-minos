@@ -181,9 +181,24 @@ struct Current {
     payload: Vec<u8>,
 }
 fn capture() -> Result<Current> {
-    capture_in(Path::new("/etc/config"), Path::new("/tmp/.uci"), 0)
+    capture_in(
+        Path::new("/etc/config"),
+        Path::new("/tmp/.uci"),
+        Path::new("/var/run/uci"),
+        0,
+    )
 }
-fn capture_in(config: &Path, deltas: &Path, uid: u32) -> Result<Current> {
+fn capture_in(config: &Path, deltas: &Path, overrides: &Path, uid: u32) -> Result<Current> {
+    let unshadowed = || {
+        for name in ["dhcp", "https-dns-proxy"] {
+            require(matches!(
+                fs::symlink_metadata(overrides.join(name)),
+                Err(e) if e.kind() == ErrorKind::NotFound
+            ))?;
+        }
+        Ok::<(), std::io::Error>(())
+    };
+    unshadowed()?;
     eligibility::pending(deltas, uid).map_err(|_| invalid())?;
     let mut source = None;
     let mut proxy = None;
@@ -209,6 +224,7 @@ fn capture_in(config: &Path, deltas: &Path, uid: u32) -> Result<Current> {
             }
         },
     )?;
+    unshadowed()?;
     let (pin, bytes, mode, gid) = source.ok_or_else(invalid)?;
     require(mode & 0o7000 == 0)?;
     let (next, payload) = project(&bytes)?;
@@ -376,7 +392,8 @@ mod tests {
             fs::DirBuilder::new().mode(0o700).create(dir).unwrap();
         }
         let uid = fs::metadata(&root).unwrap().uid();
-        let observe = || capture_in(&config, &changes, uid);
+        let overrides = root.join("overrides");
+        let observe = || capture_in(&config, &changes, &overrides, uid);
         let dhcp = config.join("dhcp");
         let proxy = config.join("https-dns-proxy");
         fs::write(&dhcp, SOURCE).unwrap();
@@ -397,6 +414,19 @@ mod tests {
         fs::write(&dhcp, first.edit.replacement()).unwrap();
         assert!(record.final_image(observe().unwrap().record));
         assert!(observe().unwrap().matches(pin).is_ok());
+        // Even an identical shadow file leaves the pinned path outside
+        // libuci's control. Neither package may be overridden at S13.
+        fs::create_dir(&overrides).unwrap();
+        for name in ["dhcp", "https-dns-proxy"] {
+            let shadow = overrides.join(name);
+            fs::copy(config.join(name), &shadow).unwrap();
+            assert!(observe().is_err());
+            fs::remove_file(&shadow).unwrap();
+            std::os::unix::fs::symlink("missing", &shadow).unwrap();
+            assert!(observe().is_err());
+            fs::remove_file(&shadow).unwrap();
+        }
+        observe().unwrap().matches(pin).unwrap();
         let old = observe().unwrap().record;
         fs::copy(&dhcp, &swapped).unwrap();
         fs::rename(&swapped, &dhcp).unwrap();
