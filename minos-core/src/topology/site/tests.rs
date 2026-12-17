@@ -467,3 +467,75 @@ fn dhcp_route_must_be_a_main_table_unicast_for_the_same_lease() {
     dump["interface"][1]["data"]["dhcpserver"] = json!("203.0.113.5");
     assert_eq!(report(&inv, &dump, &dev).state, State::Observed);
 }
+#[test]
+fn inert_default_requires_absent_unavailable_explicitly_disabled_entry() {
+    let (_, mut dump, dev) = fixture();
+    dump["interface"].as_array_mut().unwrap().push(json!({"interface":"docker","up":false,"pending":false,"available":false,"autostart":false,"dynamic":false,"proto":"none","device":"docker0"}));
+    let net = parsed(&dump, &dev);
+    assert!(!net.extra(true));
+    assert!(net.extra(false));
+    for (k, v) in [
+        ("up", json!(true)),
+        ("available", json!(true)),
+        ("pending", json!(true)),
+        ("autostart", json!(true)),
+        ("device", json!("docker1")),
+        ("l3_device", json!("docker0")),
+        ("proto", json!("static")),
+    ] {
+        let mut bad = dump.clone();
+        bad["interface"][2][k] = v;
+        assert!(parsed(&bad, &dev).extra(true));
+    }
+}
+
+#[test]
+fn docker_report_requires_consistent_counts_and_state() {
+    let (inv, dump, dev) = dhcp_fixture();
+    let expected = report(&inv, &dump, &dev);
+    for state in [
+        DockerState::Unsupported,
+        DockerState::Unavailable,
+        DockerState::Absent,
+        DockerState::Observed,
+    ] {
+        let mut sample = expected.clone();
+        sample.docker.state = state;
+        match state {
+            DockerState::Absent => sample.docker.bridges = 3,
+            DockerState::Observed => sample.docker.publications = 2,
+            _ => (),
+        }
+        assert!(!sample.valid());
+    }
+}
+
+#[test]
+fn unclaimed_bridge_does_not_imply_engine_ownership() {
+    let (mut inv, dump, dev) = fixture();
+    let net = parsed(&dump, &dev);
+    let input = Input::from(&Document::default());
+    let mut link = link("docker0", Some("bridge"), None);
+    link.carrier = false;
+    link.operstate = 2;
+    inv.links.insert(5, link);
+    inv.addresses.push(address(5, "172.17.0.1", 16));
+    inv.controls.insert("docker0".into(), controls());
+    let roles = approved(&inv, &net, &[], true).unwrap();
+    assert!(roles
+        .iter()
+        .any(|a| a.index == 5 && a.role == Role::Dormant));
+    assert!(approved(&inv, &net, &[], false).is_err());
+    let report = observed(
+        &input,
+        &inv,
+        &net,
+        Offload::Clear,
+        Docker {
+            state: DockerState::Observed,
+            ..Default::default()
+        },
+    );
+    assert!(report.valid());
+    assert_eq!(report.docker.state, DockerState::Unsupported);
+}

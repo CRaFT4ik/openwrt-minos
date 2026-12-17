@@ -70,6 +70,10 @@ struct Side {
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 struct Docker {
+    state: DockerState,
+    endpoints: usize,
+    publications: usize,
+    dormant: usize,
     bridges: usize,
     selectors: usize,
     matched: usize,
@@ -84,6 +88,15 @@ pub struct Report {
     docker: Docker,
     offload: Offload,
     blockers: BTreeSet<Blocker>,
+}
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum DockerState {
+    Absent,
+    #[default]
+    Unavailable,
+    Unsupported,
+    Observed,
 }
 impl Report {
     fn empty(revision: u64, reason: Option<Blocker>) -> Self {
@@ -108,6 +121,18 @@ impl Report {
         if revision.to_string() != self.revision
             || self.docker.matched > self.docker.selectors
             || self.docker.selectors > 65536
+            || self.docker.endpoints > 1024
+            || self.docker.publications > 512
+            || self.docker.dormant > 1
+            || self.docker.state == DockerState::Absent && self.docker.bridges > 0
+            || self.docker.publications > 0 && self.docker.endpoints == 0
+            || self.docker.state == DockerState::Observed
+                && (self.docker.bridges > self.docker.endpoints
+                    || self.docker.endpoints > 0 && self.docker.bridges == 0)
+            || self.docker.state != DockerState::Observed
+                && (self.docker.endpoints != 0
+                    || self.docker.publications != 0
+                    || self.docker.dormant != 0)
             || self.docker.bridges > 1024
             || self.lan.ports > 1024
             || self.wan.ports > 1024
@@ -120,6 +145,11 @@ impl Report {
             }
             State::Observed => {
                 self.blockers.is_empty()
+                    && matches!(
+                        self.docker.state,
+                        DockerState::Absent | DockerState::Observed
+                    )
+                    && self.docker.bridges == 0
                     && self.offload == Offload::Clear
                     && (self.lan.ipv4 || self.lan.ipv6)
                     && (self.wan.ipv4 || self.wan.ipv6)
@@ -240,6 +270,16 @@ fn layout<'a>(inv: &'a Inventory, net: &Net, r: &mut Report, docker: &[u32]) -> 
             issues.insert(Blocker::Unassigned);
             continue;
         }
+        if r.docker.dormant == 1
+            && l.name == "docker0"
+            && ports.is_empty()
+            && policy::validate_link(l, Role::Dormant).is_ok()
+            && !l.carrier
+            && l.operstate == libc::IF_OPER_DOWN as u8
+        {
+            used.insert(id, Role::Dormant);
+            continue;
+        }
         // Structural matches alone never attest who owns this bridge.
         let matches = policy::validate_link(l, Role::Docker).is_ok()
             && networks.contains_key(&id)
@@ -260,7 +300,7 @@ fn layout<'a>(inv: &'a Inventory, net: &Net, r: &mut Report, docker: &[u32]) -> 
         .links
         .iter()
         .any(|(i, l)| l.name != "lo" && !used.contains_key(i))
-        || net.extra()
+        || net.extra(r.docker.dormant == 1)
     {
         issues.insert(Blocker::Unassigned);
     }
@@ -275,12 +315,22 @@ fn layout<'a>(inv: &'a Inventory, net: &Net, r: &mut Report, docker: &[u32]) -> 
         roles: used,
     }
 }
+#[cfg(test)]
 fn assignments(
     inv: &Inventory,
     net: &Net,
     docker: &[u32],
 ) -> super::Result<Vec<policy::Assignment>> {
+    approved(inv, net, docker, false)
+}
+fn approved(
+    inv: &Inventory,
+    net: &Net,
+    docker: &[u32],
+    inert: bool,
+) -> super::Result<Vec<policy::Assignment>> {
     let mut report = Report::empty(0, None);
+    report.docker.dormant = usize::from(inert);
     let layout = layout(inv, net, &mut report, docker);
     if !report.blockers.is_empty() || net.hardware() {
         return Err(super::Error::Conflict);
@@ -299,8 +349,23 @@ fn assignments(
         })
         .collect())
 }
+#[cfg(test)]
 fn assess(input: &Input, inv: &Inventory, net: &Net, offload: Offload) -> Report {
+    observed(
+        input,
+        inv,
+        net,
+        offload,
+        Docker {
+            state: DockerState::Absent,
+            ..Default::default()
+        },
+    )
+}
+fn observed(input: &Input, inv: &Inventory, net: &Net, offload: Offload, docker: Docker) -> Report {
     let mut r = Report::empty(input.revision, None);
+    let from_engine = docker.bridges;
+    r.docker = docker;
     r.offload = offload;
     let Layout {
         lan,
@@ -311,6 +376,22 @@ fn assess(input: &Input, inv: &Inventory, net: &Net, offload: Offload) -> Report
     let issues = &mut r.blockers;
     if offload != Offload::Clear {
         issues.insert(Blocker::Offload);
+    }
+    if r.docker.state == DockerState::Observed && r.docker.bridges != from_engine {
+        r.docker = Docker {
+            bridges: r.docker.bridges,
+            state: DockerState::Unsupported,
+            ..Default::default()
+        };
+    }
+    if r.docker.state == DockerState::Absent && r.docker.bridges > 0 {
+        r.docker.state = DockerState::Unavailable;
+    }
+    if matches!(
+        r.docker.state,
+        DockerState::Unavailable | DockerState::Unsupported
+    ) {
+        issues.insert(Blocker::Docker);
     }
     let lan_name = lan
         .and_then(|id| inv.links.get(&id))
@@ -401,6 +482,11 @@ pub(super) struct Binding {
     roles: Vec<policy::Assignment>,
 }
 impl Binding {
+    pub(super) fn wan(&self, name: &str) -> bool {
+        self.roles
+            .iter()
+            .any(|a| matches!(a.role, Role::Wan | Role::DsaWan { .. }) && a.name == name)
+    }
     fn agrees(&self, net: &Net, roles: &[policy::Assignment]) -> bool {
         &self.net == net && self.roles == roles
     }
@@ -421,7 +507,12 @@ pub(super) fn bind(
 ) -> super::Result<Vec<policy::Assignment>> {
     live.check()?;
     let net = observe::openwrt()?;
-    let roles = assignments(live.inventory(), &net, docker)?;
+    let inert = match &live.docker {
+        Some(sample) if sample.bridges == docker => sample.inert(),
+        None if docker.is_empty() => false,
+        _ => return Err(super::Error::Conflict),
+    };
+    let roles = approved(live.inventory(), &net, docker, inert)?;
     if live
         .openwrt
         .as_ref()

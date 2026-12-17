@@ -3,6 +3,7 @@
 //! Use Watch for link, address and TC notifications. The caller owns policy
 //! validation, fencing and independent producer checks (including TCX, BPF
 //! links and legacy packet filters).
+pub mod docker;
 pub mod groups;
 mod linux;
 mod observe;

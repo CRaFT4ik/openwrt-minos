@@ -260,7 +260,17 @@ impl Manifest {
         if let Some(dev) = &self.dns_redirect {
             require(policy.internal.iter().any(|l| &l.dev == dev))?;
         }
+        let inert = evidence
+            .inert_docker_rule(self)
+            .map_err(|_| Error::Conflict)?;
         for (dev, net) in &self.docker_masquerade {
+            if inert && dev == "docker0" {
+                require(
+                    i.verified.docker_ownership
+                        && !self.services.iter().any(|s| s.publication.dev == "docker0"),
+                )?;
+                continue;
+            }
             require(
                 i.verified.docker_ownership
                     && policy.internal.iter().any(|l| {
