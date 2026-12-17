@@ -9,7 +9,7 @@
 **Tech Stack:** Rust, OpenWrt, LuCI. Reference upstream PassWall2 26.12.1-1 revision 73964c0cc6e7adddfa96a728515c5a7eb936dd0c.
 
 ### Task 1. Compare generated Xray routing and saved policy
-- [ ] Add independent positive fixtures and negative mutations. Order, missing pairs, bypass, unexpected selectors, spoofed target, fallback, malformed data, ambiguous destinations and wrong protocol all matter.
-- [ ] Implement bounded comparator and read-only report. No new permission, caller path, credentials or raw configuration in results.
-- [ ] Show comparison and limitations in LuCI. Targeted tests and ARM guest.
-- [ ] Independent QA then review and resolve blockers.
+- [x] Add independent positive fixtures and negative mutations. Order, missing pairs, bypass, unexpected selectors, spoofed target, fallback, malformed data, ambiguous destinations and wrong protocol all matter.
+- [x] Implement bounded comparator and read-only report. No new permission, caller path, credentials or raw configuration in results.
+- [x] Show comparison and limitations in LuCI. Targeted tests and ARM guest.
+- [x] Independent QA then review and resolve blockers.
