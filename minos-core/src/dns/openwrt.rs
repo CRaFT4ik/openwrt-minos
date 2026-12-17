@@ -593,17 +593,20 @@ function clean(c, name) {
  if (type(changes) != 'object') exit(2);
  if (length(keys(changes))) exit(3);
 }
+// Absolute libuci loads select only committed files. A separate savedir
+// would still search /tmp/.uci. Never fall back to a named load on error.
+let committed = getenv('MINOS_COMMITTED') == '1';
 let out = { dns: [], proxy: [] };
 for (let name in packages) {
- clean(cursor(), name);
+ if (!committed) clean(cursor(), name);
  let c = cursor();
- if (!c.load(name)) exit(2);
- clean(c, name);
+ if (!c.load(committed ? '/etc/config/' + name : name)) exit(2);
+ if (!committed) clean(c, name);
  c.foreach(name, null, function(s) {
   if (name == proxy) push(out.proxy, s);
   else if (s['.type'] == 'dnsmasq') push(out.dns, s);
  });
- clean(cursor(), name);
+ if (!committed) clean(cursor(), name);
 }
 if (length(packages) == 2 && !length(out.proxy)) exit(2);
 printf('%J', out);
@@ -680,15 +683,46 @@ fn config(path: &Path, uid: u32) -> Check<Option<(FileStamp, Vec<u8>)>> {
     Ok(Some((before, raw)))
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DnsRead {
+    Admission,
+    Committed,
+}
+impl DnsRead {
+    pub(crate) fn accepts_delta(self, size: u64) -> bool {
+        size == 0 || (self == Self::Committed && size <= syntax::MAX_BYTES as u64)
+    }
+}
+
 #[derive(PartialEq, Eq)]
 struct Inputs {
+    mode: DnsRead,
     dhcp: (FileStamp, Vec<u8>),
     proxy: Option<(FileStamp, Vec<u8>)>,
     tools: std::collections::BTreeMap<PathBuf, FileStamp>,
 }
 
+pub(crate) fn clean_inputs() -> Check<()> {
+    check_sources(Path::new("/"), 0, DnsRead::Admission)
+}
+
+fn check_sources(root: &Path, uid: u32, mode: DnsRead) -> Check<()> {
+    // A runtime override can shadow /etc/config. Never reuse the
+    // semantic result across a second config source. Only periodic checks
+    // can coexist with bounded, unapplied LuCI edits.
+    for name in ["dhcp", "https-dns-proxy"] {
+        if optional(&root.join("var/run/uci").join(name), uid)?.is_some()
+            || optional(&root.join("tmp/.uci").join(name), uid)?
+                .is_some_and(|s| !mode.accepts_delta(s.size))
+        {
+            return Err(Failure::Pending);
+        }
+    }
+    Ok(())
+}
+
 impl Inputs {
-    fn read(root: &Path, uid: u32) -> Check<Self> {
+    fn read(root: &Path, uid: u32, mode: DnsRead) -> Check<Self> {
         let dhcp = config(&root.join("etc/config/dhcp"), uid)?.ok_or(Ownership)?;
         let proxy = config(&root.join("etc/config/https-dns-proxy"), uid)?;
         let mut tools = std::collections::BTreeMap::new();
@@ -726,28 +760,25 @@ impl Inputs {
                 }
             }
         }
-        // A runtime override can shadow /etc/config. Never reuse the
-        // semantic result across a pending delta or a second config source.
-        for name in ["dhcp", "https-dns-proxy"] {
-            if optional(&root.join("var/run/uci").join(name), uid)?.is_some()
-                || optional(&root.join("tmp/.uci").join(name), uid)?.is_some_and(|s| s.size != 0)
-            {
-                return Err(Failure::Pending);
-            }
-        }
-        Ok(Self { dhcp, proxy, tools })
+        check_sources(root, uid, mode)?;
+        Ok(Self {
+            mode,
+            dhcp,
+            proxy,
+            tools,
+        })
     }
-    fn current() -> Check<Self> {
-        Self::read(Path::new("/"), 0)
+    fn current(mode: DnsRead) -> Check<Self> {
+        Self::read(Path::new("/"), 0, mode)
     }
 }
 
 #[cfg(feature = "isolated-rescue")]
 pub(super) fn installed() -> Check<bool> {
-    Ok(Inputs::current()?.proxy.is_some())
+    Ok(Inputs::current(DnsRead::Admission)?.proxy.is_some())
 }
 
-fn uci(live: &impl Fn() -> bool, present: bool) -> Check<Vec<u8>> {
+fn uci(live: &impl Fn() -> bool, present: bool, mode: DnsRead) -> Check<Vec<u8>> {
     if !live() {
         return Err(Drift);
     }
@@ -755,6 +786,10 @@ fn uci(live: &impl Fn() -> bool, present: bool) -> Check<Vec<u8>> {
         .env_clear()
         .current_dir("/")
         .env("MINOS_PROXY", if present { "1" } else { "0" })
+        .env(
+            "MINOS_COMMITTED",
+            if mode == DnsRead::Committed { "1" } else { "0" },
+        )
         .args(["-e", READ])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -813,16 +848,20 @@ pub fn capture() -> Check<Capture> {
 }
 
 pub(super) fn capture_while(live: &impl Fn() -> bool) -> Check<Capture> {
+    capture_mode(live, DnsRead::Admission)
+}
+
+pub(crate) fn capture_mode(live: &impl Fn() -> bool, mode: DnsRead) -> Check<Capture> {
     if !live() {
         return Err(Drift);
     }
-    let inputs = Inputs::current()?;
-    let bytes = uci(live, inputs.proxy.is_some())?;
+    let inputs = Inputs::current(mode)?;
+    let bytes = uci(live, inputs.proxy.is_some(), mode)?;
     if !live() {
         return Err(Drift);
     }
     let snapshot = observe::snapshot().map_err(Failure::Observation)?;
-    if !live() || Inputs::current()? != inputs || !live() {
+    if !live() || Inputs::current(mode)? != inputs || !live() {
         return Err(Drift);
     }
     Ok(Capture {
@@ -840,11 +879,11 @@ impl Capture {
 
     /// Revalidate after external verification and again after packet probes.
     pub fn unchanged(&self) -> Check<()> {
-        if Inputs::current()? != self.inputs {
+        if Inputs::current(self.inputs.mode)? != self.inputs {
             return Err(Drift);
         }
         let fresh = observe::snapshot().map_err(Failure::Observation)?;
-        if Inputs::current()? != self.inputs || fresh != self.snapshot {
+        if Inputs::current(self.inputs.mode)? != self.inputs || fresh != self.snapshot {
             return Err(Drift);
         }
         Ok(())
@@ -880,7 +919,7 @@ mod input_tests {
         let root = std::env::temp_dir().join(format!("minos-dns-inputs-{}", std::process::id()));
         fs::DirBuilder::new().mode(0o700).create(&root).unwrap();
         let uid = fs::metadata(&root).unwrap().uid();
-        let read = || Inputs::read(&root, uid);
+        let read = || Inputs::read(&root, uid, DnsRead::Admission);
         for dir in [
             "etc/config",
             "etc/init.d",
@@ -921,7 +960,21 @@ mod input_tests {
         for name in ["dhcp", "https-dns-proxy"] {
             for dir in ["tmp/.uci", "var/run/uci"] {
                 let path = format!("{dir}/{name}");
+                let active = || Inputs::read(&root, uid, DnsRead::Committed);
+                let before = active().unwrap();
                 write(&path, b"pending");
+                if dir == "tmp/.uci" {
+                    assert!(active().unwrap() == before);
+                    fs::OpenOptions::new()
+                        .write(true)
+                        .open(root.join(&path))
+                        .unwrap()
+                        .set_len(syntax::MAX_BYTES as u64 + 1)
+                        .unwrap();
+                    assert!(active().is_err());
+                } else {
+                    assert!(active().is_err());
+                }
                 assert!(matches!(read(), Err(Failure::Pending)));
                 fs::remove_file(root.join(path)).unwrap();
             }

@@ -228,17 +228,18 @@ impl<S: Environment> Adapter<S> {
         verified(m.live.as_mut().ok_or_else(invalid)?.e.check())
     }
     fn verify(&mut self, doc: &Document, ticket: Ticket) -> Result<Observation> {
-        self.verify_under(doc, ticket, None)
+        self.verify_under(doc, ticket, None, DnsRead::Admission)
     }
     fn verify_under(
         &mut self,
         doc: &Document,
         ticket: Ticket,
         withdrawing: Option<&crate::rescue::Held>,
+        mode: DnsRead,
     ) -> Result<Observation> {
         self.current(doc, ticket)?;
         if ticket.path == dispatch::PeerPath::Native {
-            return self.verify_native(doc, ticket, withdrawing);
+            return self.verify_native(doc, ticket, withdrawing, mode);
         }
         let m = &mut self.machine;
         let s = &self.safety;
@@ -246,7 +247,7 @@ impl<S: Environment> Adapter<S> {
             s.renew(doc, &mut r.engines, r.needed)?;
         }
         let pids = m.engine_pids(s)?;
-        s.services(doc, m.running.is_some())?;
+        s.services(doc, m.running.is_some(), mode)?;
         let [client, router] = s.measure(doc, pids)?;
         // Timestamp at measurement, before potentially slow kernel and
         // engine checks. Never refresh a stale measurement by restamping.
@@ -260,7 +261,7 @@ impl<S: Environment> Adapter<S> {
                 Protection::Off
             }),
         ))?;
-        self.inventory(doc, withdrawing)?;
+        self.inventory(doc, withdrawing, mode)?;
         require(self.machine.engine_pids(&self.safety)? == pids)?;
         self.current(doc, ticket)?;
         require(observation.timely())?;
@@ -270,6 +271,7 @@ impl<S: Environment> Adapter<S> {
         &mut self,
         doc: &'a Document,
         withdrawing: Option<&crate::rescue::Held>,
+        mode: DnsRead,
     ) -> Result<dispatch::Prepared<'a>> {
         let m = &mut self.machine;
         let s = &self.safety;
@@ -281,6 +283,7 @@ impl<S: Environment> Adapter<S> {
             doc,
             Some((receipt, *scope)),
             withdrawing.or(m.log.writer.shield.as_deref()),
+            mode,
         )?;
         let prepared = verified(live.e.prepare(&live.admission, doc, intent, inv, true))?;
         let g = m.log.state().get(Incumbent)?;
@@ -312,7 +315,7 @@ impl<S: Environment> Adapter<S> {
                     && old.binding.plan == target.plan
                     && target.plan == guarded.plan,
             )?;
-            let prepared = self.inventory(&guard, None)?;
+            let prepared = self.inventory(&guard, None, DnsRead::Admission)?;
             let plan = self.machine.retain_pair(
                 &self.safety,
                 &guard,
@@ -431,7 +434,8 @@ impl<S: Environment> Adapter<S> {
                         authority,
                     );
                     if final_inventory.is_some() {
-                        sample = self.verify_under(doc, ticket, final_inventory)?;
+                        sample =
+                            self.verify_under(doc, ticket, final_inventory, DnsRead::Admission)?;
                     }
                     verified(authority.check())?;
                     let store = authority.store();
@@ -533,7 +537,7 @@ impl<S: Environment> Runtime for Adapter<S> {
     }
     fn observe(&mut self, doc: &Document) -> Option<Observation> {
         let ticket = self.active?;
-        match self.verify(doc, ticket) {
+        match self.verify_under(doc, ticket, None, DnsRead::Committed) {
             Ok(obs) => Some(obs),
             Err(_) => {
                 if self.suspend(doc, ticket).is_err() {

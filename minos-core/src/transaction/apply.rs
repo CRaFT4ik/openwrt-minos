@@ -8,6 +8,7 @@ use super::{
 };
 use crate::{
     dispatch,
+    dns::openwrt::DnsRead,
     firewall::{self, Controller, Receipt, RetirementController, Scope},
     model::Document,
     rpdb,
@@ -72,7 +73,7 @@ trait Safety {
     fn quiesce(&self, listeners: &[u16]) -> Result<()>;
     /// Prove DNS path and health, ports, ACL and session isolation. Require
     /// exact candidate service readiness if launched, no engines otherwise.
-    fn services(&self, doc: &Document, launched: bool) -> Result<()>;
+    fn services(&self, doc: &Document, launched: bool, mode: DnsRead) -> Result<()>;
     /// Renew publication evidence through Manifest::attest using this live
     /// subscription and receipt. Persisted retirement bytes cannot substitute.
     fn intent(
@@ -81,6 +82,7 @@ trait Safety {
         doc: &Document,
         active: Option<(&Receipt, Scope)>,
         held: Option<&crate::rescue::Held>,
+        mode: DnsRead,
     ) -> Result<Intent>;
     /// Independent proof of original link lifetime for extant effects.
     /// A name, index or group match alone cannot supply it after watch loss.
@@ -484,13 +486,19 @@ impl Machine {
         let doc = request.doc;
         verified(request.authority.check())?;
         fenced(&self.log, s)?;
-        s.services(doc, false)?;
+        s.services(doc, false, DnsRead::Admission)?;
         let mut e = match self.live.take() {
             Some(live) => return self.replace(s, request, stage, live, false),
             None => verified(verified(Watch::subscribe())?.acquire())?,
         };
         trace("initial-inventory", request.authority);
-        let i = s.intent(&mut e, doc, None, self.log.writer.shield.as_deref())?;
+        let i = s.intent(
+            &mut e,
+            doc,
+            None,
+            self.log.writer.shield.as_deref(),
+            DnsRead::Admission,
+        )?;
         let targets: Vec<_> = i
             .assignments
             .iter()
@@ -595,6 +603,7 @@ impl Machine {
             doc,
             live.receipt.as_ref().map(|(r, s)| (r, *s)),
             self.log.writer.shield.as_deref(),
+            DnsRead::Admission,
         )?;
         if let Stage::Prepare(ref settings)
         | Stage::Launch(ref settings)
@@ -790,7 +799,7 @@ impl Machine {
     fn ready(&mut self, s: &impl Safety, doc: &Document) -> Result<()> {
         fenced(&self.log, s)?;
         self.check_engines(s)?;
-        s.services(doc, self.running.is_some())
+        s.services(doc, self.running.is_some(), DnsRead::Admission)
     }
     fn stop_owned(&mut self) {
         if let Some(mut r) = self.running.take() {

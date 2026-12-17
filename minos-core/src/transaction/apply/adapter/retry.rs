@@ -238,12 +238,13 @@ impl<S: Environment> Adapter<S> {
         doc: &Document,
         ticket: Ticket,
         withdrawing: Option<&crate::rescue::Held>,
+        mode: DnsRead,
     ) -> Result<Observation> {
         require(!doc.kill_switch && self.safety.native_forwarding(doc))?;
         let direct = self.parked(doc)?;
-        self.safety.services(doc, direct)?;
+        self.safety.services(doc, direct, mode)?;
         let stamp = verified(Observation::now(doc.revision, None, None, None))?;
-        self.inventory(doc, withdrawing)?;
+        self.inventory(doc, withdrawing, mode)?;
         require(self.parked(doc)? == direct)?;
         self.current(doc, ticket)?;
         require(stamp.timely())?;
@@ -331,8 +332,9 @@ impl<S: Environment> Adapter<S> {
         self.current(doc, ticket)?;
         self.safety.custody(self.machine.log.state(), doc)?;
         let direct = self.machine.direct_pid(&self.safety)?;
-        self.safety.services(doc, direct.is_some())?;
-        self.inventory(doc, None)?;
+        self.safety
+            .services(doc, direct.is_some(), DnsRead::Admission)?;
+        self.inventory(doc, None, DnsRead::Admission)?;
         self.current(doc, ticket)
     }
     // Only after an observation of an active published generation or a

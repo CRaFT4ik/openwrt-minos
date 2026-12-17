@@ -1,6 +1,7 @@
 //! Standalone protected startup. Product admission requires an appliance
 //! grant in addition to UCI. Isolated builds support a separate lab profile.
 use super::*;
+use crate::dns::openwrt::DnsRead;
 use sha2::{Digest, Sha256};
 use std::{net::Ipv4Addr, path::Path, thread};
 
@@ -48,13 +49,14 @@ fn scan_config(
     uid: u32,
     visit: impl FnMut(&str, &fs::Metadata, Vec<u8>),
 ) -> Result<[u8; 32]> {
-    scan_packages(dir, deltas, uid, &CONFIG, visit)
+    scan_packages(dir, deltas, uid, &CONFIG, DnsRead::Admission, visit)
 }
 fn scan_packages(
     dir: &Path,
     deltas: &Path,
     uid: u32,
     packages: &[&str],
+    mode: DnsRead,
     mut visit: impl FnMut(&str, &fs::Metadata, Vec<u8>),
 ) -> Result<[u8; 32]> {
     let mut hash = Sha256::new();
@@ -77,7 +79,7 @@ fn scan_packages(
         match fs::symlink_metadata(deltas.join(name)) {
             Ok(m) => require(
                 m.is_file()
-                    && m.len() == 0
+                    && mode.accepts_delta(m.len())
                     && m.nlink() == 1
                     && m.uid() == uid
                     && m.mode() & 0o022 == 0,
@@ -501,13 +503,13 @@ fn commission(stage: &mut Stage) -> Result<()> {
     guard.record.save(&owner)
 }
 
-fn matches_grant(gate: &Gate) -> Result<()> {
+fn matches_grant(gate: &Gate, mode: DnsRead) -> Result<()> {
     match gate.grant {
         Some(hash) => {
             let current = authority::Grant::read()?;
             require(current.digest == hash && gate.router_dns == current.router_dns_v2.is_some())?;
             if let Some(pin) = current.router_dns_v2 {
-                local::verify(pin)?;
+                local::verify(pin, mode)?;
             }
             Ok(())
         }
@@ -580,7 +582,7 @@ fn tick(stage: &mut Stage, inactive: &mut Option<Withdrawal>) -> Result<()> {
         return Ok(());
     }
     *stage = Stage::Files;
-    matches_grant(&gate)?;
+    matches_grant(&gate, DnsRead::Admission)?;
     require(stamp()? == gate.config)?;
     *stage = Stage::Uplink;
     ready_to_start(&ubus(&["network.interface", "dump"], None)?)?;
@@ -611,7 +613,7 @@ fn tick(stage: &mut Stage, inactive: &mut Option<Withdrawal>) -> Result<()> {
         gate.requested,
         || {
             watch.reobserve().map_err(|_| invalid())?;
-            matches_grant(&gate)?;
+            matches_grant(&gate, DnsRead::Admission)?;
             require(stamp()? == gate.config)?;
             owner.gate = Some(Gate {
                 requested: Some(after),
@@ -652,7 +654,7 @@ fn commissioning() -> Result<(Guard, Gate)> {
     let owner = guard.record.load::<Owner>()?.ok_or_else(invalid)?;
     let gate = owner.gate.ok_or_else(invalid)?;
     guard.check(&Lease(identity()?), Some(&owner))?;
-    matches_grant(&gate)?;
+    matches_grant(&gate, DnsRead::Admission)?;
     if gate.requested.is_none() {
         return Err(ErrorKind::WouldBlock.into());
     }
@@ -679,7 +681,7 @@ impl Commission {
     }
     pub(crate) fn check(&self) -> Result<()> {
         if self.0.router_dns {
-            matches_grant(&self.0)?;
+            matches_grant(&self.0, DnsRead::Committed)?;
         }
         let expected = self.0.requested.ok_or_else(invalid)?;
         require(process_generation(expected.pid)? == expected && stamp()? == self.0.config)

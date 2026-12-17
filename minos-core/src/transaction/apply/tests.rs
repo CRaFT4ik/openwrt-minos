@@ -110,8 +110,12 @@ fn handoff_exceptions() {
         let held = lab.handoff().unwrap().unwrap();
         let mut e = Watch::subscribe().unwrap().acquire().unwrap();
         let doc = store.load().unwrap();
-        assert!(lab.intent(&mut e, &doc, None, None).is_err());
-        assert!(lab.intent(&mut e, &doc, None, Some(&held)).is_ok());
+        assert!(lab
+            .intent(&mut e, &doc, None, None, DnsRead::Admission)
+            .is_err());
+        assert!(lab
+            .intent(&mut e, &doc, None, Some(&held), DnsRead::Admission)
+            .is_ok());
         let nft = |batch: &str| {
             assert!(std::process::Command::new("nft")
                 .arg(batch)
@@ -120,13 +124,19 @@ fn handoff_exceptions() {
                 .success())
         };
         nft("add chain inet minos_rescue unrelated { type filter hook forward priority -99; policy accept; }");
-        assert!(lab.intent(&mut e, &doc, None, Some(&held)).is_err());
+        assert!(lab
+            .intent(&mut e, &doc, None, Some(&held), DnsRead::Admission)
+            .is_err());
         nft("delete chain inet minos_rescue unrelated");
         nft("add table inet unknown");
         nft("add chain inet unknown forward { type filter hook forward priority -310; policy drop; }");
-        assert!(lab.intent(&mut e, &doc, None, Some(&held)).is_err());
+        assert!(lab
+            .intent(&mut e, &doc, None, Some(&held), DnsRead::Admission)
+            .is_err());
         nft("delete table inet unknown");
-        assert!(lab.intent(&mut e, &doc, None, Some(&held)).is_ok());
+        assert!(lab
+            .intent(&mut e, &doc, None, Some(&held), DnsRead::Admission)
+            .is_ok());
     }
     let adapter = Adapter::start(&store, Machine::new(log(true)).unwrap(), fixture()).unwrap();
     check(&store, adapter, "protected", 0);
@@ -299,7 +309,7 @@ impl Safety for Lab {
     fn quiesce(&self, _: &[u16]) -> Result<()> {
         require(self.stopped)
     }
-    fn services(&self, _: &Document, running: bool) -> Result<()> {
+    fn services(&self, _: &Document, running: bool, _: DnsRead) -> Result<()> {
         // Simulate netifd dropping a barrier during a slow final service probe.
         if self
             .lose_barrier
@@ -320,6 +330,7 @@ impl Safety for Lab {
         doc: &Document,
         active: Option<(&Receipt, Scope)>,
         held: Option<&crate::rescue::Held>,
+        _: DnsRead,
     ) -> Result<Intent> {
         let roles: &[(&str, Role)] = if self.guest {
             &[

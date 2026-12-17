@@ -14,9 +14,13 @@ pub(super) fn product_grant(e: Error) -> ActivationBlocker {
     }
 }
 pub(crate) fn check_dns_settings(doc: &Document) -> Result<crate::dns::openwrt::Capture> {
+    dns_snapshot(doc, DnsRead::Admission)
+}
+pub(super) fn dns_snapshot(doc: &Document, mode: DnsRead) -> Result<crate::dns::openwrt::Capture> {
     use crate::dns::{self, openwrt};
     let snapshot = verified(
-        openwrt::capture().inspect_err(|reason| eprintln!("minos: DNS observation {reason:?}")),
+        openwrt::capture_mode(&|| true, mode)
+            .inspect_err(|reason| eprintln!("minos: DNS observation {reason:?}")),
     )?;
     let resolver = &doc
         .dns

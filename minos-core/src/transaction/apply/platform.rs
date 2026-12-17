@@ -262,7 +262,7 @@ impl Platform {
         }
         Ok(())
     }
-    fn resolver(&self, doc: &Document) -> Result<()> {
+    fn resolver(&self, doc: &Document, mode: DnsRead) -> Result<()> {
         self.lease.check()?;
         let snapshot = if self.lease.installation.is_some() {
             let selected = &doc
@@ -272,9 +272,9 @@ impl Platform {
                 .ok_or_else(invalid)?
                 .resolver;
             if matches!(selected, crate::model::Resolver::Dnsmasq { .. }) {
-                crate::rescue::startup::verify_router_dns()?;
+                crate::rescue::startup::verify_router_dns(mode)?;
             }
-            Some(check_dns_settings(doc)?)
+            Some(installed::dns_snapshot(doc, mode)?)
         } else {
             None
         };
@@ -523,6 +523,7 @@ impl Environment for Platform {
         }
         self.verify_target(candidate, inv)
             .map_err(|_| Refusal::UnsupportedNodes)?;
+        crate::dns::openwrt::clean_inputs().map_err(|_| Refusal::UnsupportedDns)?;
         if serde_json::to_vec(&confirmed.dns).ok() != serde_json::to_vec(&candidate.dns).ok() {
             check_dns_settings(candidate).map_err(|_| Refusal::UnsupportedDns)?;
         }
@@ -539,7 +540,7 @@ impl Environment for Platform {
     ) -> Result<()> {
         self.verify_target(d, inv)?;
         check_ports(confirmed, d)?;
-        self.resolver(d)
+        self.resolver(d, DnsRead::Admission)
     }
     fn measure(&self, d: &Document, pids: [Option<u32>; 2]) -> Result<[Option<Route>; 2]> {
         let [Some(transit), Some(local)] = pids else {
@@ -585,9 +586,9 @@ impl Safety for Platform {
         }
         vacant(&[listeners, &[17991, 17992]].concat())
     }
-    fn services(&self, doc: &Document, _: bool) -> Result<()> {
+    fn services(&self, doc: &Document, _: bool, mode: DnsRead) -> Result<()> {
         self.lease.check()?;
-        self.resolver(doc)
+        self.resolver(doc, mode)
     }
     fn intent(
         &self,
@@ -595,12 +596,13 @@ impl Safety for Platform {
         doc: &Document,
         active: Option<(&Receipt, Scope)>,
         held: Option<&Held>,
+        mode: DnsRead,
     ) -> Result<Intent> {
         let live = self.roles(e, doc, active)?;
         let resolved = verified(policy::resolve(e.inventory(), doc, live.clone()))?
             .policy()
             .clone();
-        let dns_snapshot = check_dns_settings(doc)?;
+        let dns_snapshot = installed::dns_snapshot(doc, mode)?;
         let manifest = crate::firewall::publications::Manifest {
             resolver_ports: verified(dns_snapshot.resolver_ports())?,
             wan: "eth1".into(),

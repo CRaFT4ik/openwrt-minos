@@ -247,14 +247,24 @@ struct Current {
     payload: Vec<u8>,
 }
 fn capture() -> Result<Current> {
+    read(DnsRead::Admission)
+}
+fn read(mode: DnsRead) -> Result<Current> {
     capture_in(
         Path::new("/etc/config"),
         Path::new("/tmp/.uci"),
         Path::new("/var/run/uci"),
         0,
+        mode,
     )
 }
-fn capture_in(config: &Path, deltas: &Path, overrides: &Path, uid: u32) -> Result<Current> {
+fn capture_in(
+    config: &Path,
+    deltas: &Path,
+    overrides: &Path,
+    uid: u32,
+    mode: DnsRead,
+) -> Result<Current> {
     let unshadowed = || {
         for name in ["dhcp", "https-dns-proxy"] {
             require(matches!(
@@ -274,6 +284,7 @@ fn capture_in(config: &Path, deltas: &Path, overrides: &Path, uid: u32) -> Resul
         deltas,
         uid,
         &["dhcp", "https-dns-proxy"],
+        mode,
         |name, m, bytes| {
             observation.update(m.dev().to_be_bytes());
             observation.update(m.ino().to_be_bytes());
@@ -432,8 +443,8 @@ fn file(payload: &[u8], install: bool) -> Result<()> {
     )?;
     stable(Path::new("/tmp/resolv.conf.d"), 0, payload, install)
 }
-fn router(pin: Hash, install: bool) -> Result<()> {
-    let s = capture()?;
+fn router(pin: Hash, install: bool, mode: DnsRead) -> Result<()> {
+    let s = read(mode)?;
     s.matches(pin)?;
     if install {
         s.cursor()?;
@@ -445,17 +456,18 @@ fn router(pin: Hash, install: bool) -> Result<()> {
     Ok(())
 }
 pub(super) fn install(pin: Hash) -> Result<()> {
-    router(pin, true)
+    router(pin, true, DnsRead::Admission)
 }
-pub(super) fn verify(pin: Hash) -> Result<()> {
-    router(pin, false)
+pub(super) fn verify(pin: Hash, mode: DnsRead) -> Result<()> {
+    router(pin, false, mode)
 }
-pub(crate) fn verify_router_dns() -> Result<()> {
+pub(crate) fn verify_router_dns(mode: DnsRead) -> Result<()> {
     router(
         authority::Grant::read()?
             .router_dns_v2
             .ok_or_else(invalid)?,
         false,
+        mode,
     )
 }
 #[cfg(test)]
@@ -473,7 +485,7 @@ mod tests {
         }
         let uid = fs::metadata(&root).unwrap().uid();
         let overrides = root.join("overrides");
-        let observe = || capture_in(&config, &changes, &overrides, uid);
+        let observe = || capture_in(&config, &changes, &overrides, uid, DnsRead::Admission);
         let dhcp = config.join("dhcp");
         let proxy = config.join("https-dns-proxy");
         fs::write(&dhcp, SOURCE).unwrap();
@@ -560,8 +572,22 @@ mod tests {
             assert!(observe().and_then(|s| s.matches(pin)).is_err());
         }
         fs::write(&proxy, package).unwrap();
-        fs::write(changes.join("dhcp"), b"pending").unwrap();
+        fs::write(
+            changes.join("dhcp"),
+            b"+dhcp.cfg01=host\ndhcp.cfg01.name='printer'\n",
+        )
+        .unwrap();
         assert!(observe().is_err());
+        let running = || {
+            capture_in(&config, &changes, &overrides, uid, DnsRead::Committed)
+                .and_then(|s| s.matches(pin))
+        };
+        running().unwrap();
+        fs::write(&dhcp, reordered.replace("5053", "5054")).unwrap();
+        assert!(running().is_err());
+        fs::write(&dhcp, reordered).unwrap();
+        fs::write(overrides.join("dhcp"), reordered).unwrap();
+        assert!(running().is_err());
         fs::remove_dir_all(&root).unwrap();
     }
 
