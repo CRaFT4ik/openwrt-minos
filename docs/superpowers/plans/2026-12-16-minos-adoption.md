@@ -15,6 +15,6 @@
 - [x] Targeted QA, real ARM guest capture without applying, then independent architecture and quality review.
 
 ### Task 2. Integrate with LuCI
-- [ ] Add review, cancellation and scoped confirmation with visible differences, DNS choices and explicit acknowledgements. Reuse controller generation, freshness checks and timed rollback. Separate preparation from commissioning and connect only to an authorized runtime.
-- [ ] Test expiry, conflicts, failed proposals, tab isolation, optional dependencies, permissions, browser usability and unchanged PassWall2 operation before handoff.
-- [ ] Independent QA and architecture review.
+- [x] Add review, cancellation and scoped confirmation with visible differences, DNS choices and explicit acknowledgements. Use controller generation and freshness checks. Preparation has no application path. Timed rollback and commissioning are tracked separately in the trial plan.
+- [x] Test expiry, conflicts, failed proposals, tab isolation, optional dependencies, permissions, browser usability and unchanged PassWall2 operation before handoff.
+- [x] Independent QA and architecture review.
