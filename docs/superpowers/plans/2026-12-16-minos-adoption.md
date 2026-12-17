@@ -9,10 +9,10 @@
 **Tech Stack:** Rust, LuCI, OpenWrt, Xray.
 
 ### Task 1. Build proposals from fresh private observations
-- [ ] Use actual packaged UCI and generated JSON plus synthetic 38-section import, altered paths, mismatched and partial evidence, empty defaults, disabled ACLs, swapped bridge names, and changed private records.
-- [ ] Keep source comparison and private candidate creation on the same validated inputs. Refuse duplicates, unsupported or unstable inputs. Preserve both original and selected DNS semantics and explicit consent for changed exposure.
-- [ ] Require re-read on confirmation and reject changed evidence even with matching counts. Keep raw UCI, credentials and generated content out of transport, logs and Debug.
-- [ ] Targeted QA, real ARM guest capture without applying, then independent architecture and quality review.
+- [x] Use actual packaged UCI and generated JSON plus synthetic 38-section import, altered paths, mismatched and partial evidence, empty defaults, disabled ACLs, swapped bridge names, and changed private records.
+- [x] Keep source comparison and private candidate creation on the same validated inputs. Refuse duplicates, unsupported or unstable inputs. Preserve both original and selected DNS semantics and explicit consent for changed exposure.
+- [x] Require re-read on confirmation and reject changed evidence even with matching counts. Keep raw UCI, credentials and generated content out of transport, logs and Debug.
+- [x] Targeted QA, real ARM guest capture without applying, then independent architecture and quality review.
 
 ### Task 2. Integrate with LuCI
 - [ ] Add review, cancellation and scoped confirmation with visible differences, DNS choices and explicit acknowledgements. Reuse controller generation, freshness checks and timed rollback. Separate preparation from commissioning and connect only to an authorized runtime.
