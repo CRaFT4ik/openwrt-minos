@@ -611,45 +611,149 @@ printf('%J', out);
 use std::{
     fs,
     io::{ErrorKind, Read},
-    os::fd::AsRawFd,
+    os::{
+        fd::AsRawFd,
+        unix::fs::{MetadataExt, OpenOptionsExt},
+    },
+    path::{Path, PathBuf},
     process::{Command, Stdio},
     time::{Duration, Instant},
 };
 
-fn regular(path: &str, max: u64) -> Check<bool> {
+// Exclude atime: libuci and our own reads may update it. Keep raw UCI
+// bytes private alongside the identity, even on coarse timestamp filesystems.
+#[derive(PartialEq, Eq)]
+struct FileStamp {
+    dev: u64,
+    ino: u64,
+    mode: u32,
+    gid: u32,
+    size: u64,
+    ctime: (i64, i64),
+    mtime: (i64, i64),
+}
+fn stamp(m: fs::Metadata, uid: u32) -> Check<FileStamp> {
+    if !m.is_file() || m.uid() != uid || m.mode() & 0o7022 != 0 || m.nlink() != 1 {
+        return Err(Ownership);
+    }
+    Ok(FileStamp {
+        dev: m.dev(),
+        ino: m.ino(),
+        mode: m.mode(),
+        gid: m.gid(),
+        size: m.len(),
+        ctime: (m.ctime(), m.ctime_nsec()),
+        mtime: (m.mtime(), m.mtime_nsec()),
+    })
+}
+fn optional(path: &Path, uid: u32) -> Check<Option<FileStamp>> {
     match fs::symlink_metadata(path) {
-        Ok(m) if m.is_file() && m.len() <= max => Ok(true),
-        Err(e) if e.kind() == ErrorKind::NotFound => Ok(false),
+        Ok(m) => stamp(m, uid).map(Some),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
         _ => Err(Uci),
     }
 }
 
-pub(super) fn installed() -> Check<bool> {
-    let executable = regular("/usr/sbin/https-dns-proxy", u64::MAX)?;
-    if !regular("/etc/config/dhcp", syntax::MAX_BYTES as u64)?
-        || executable != regular("/etc/config/https-dns-proxy", syntax::MAX_BYTES as u64)?
-        || executable != regular("/etc/init.d/https-dns-proxy", u64::MAX)?
-    {
-        return Err(Ownership);
+fn config(path: &Path, uid: u32) -> Check<Option<(FileStamp, Vec<u8>)>> {
+    let Some(before) = optional(path, uid)? else {
+        return Ok(None);
+    };
+    if before.size > syntax::MAX_BYTES as u64 {
+        return Err(Uci);
     }
-    for name in ["dhcp", "https-dns-proxy"] {
-        let path = format!("/tmp/.uci/{name}");
-        if regular(&path, syntax::MAX_BYTES as u64)?
-            && fs::metadata(path).map_err(|_| Uci)?.len() != 0
-        {
-            return Err(Failure::Pending);
-        }
+    let mut file = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW)
+        .open(path)
+        .map_err(|_| Uci)?;
+    if stamp(file.metadata().map_err(|_| Uci)?, uid)? != before {
+        return Err(Drift);
     }
-    Ok(executable)
+    let mut raw = Vec::new();
+    (&mut file)
+        .take(before.size + 1)
+        .read_to_end(&mut raw)
+        .map_err(|_| Uci)?;
+    if raw.len() as u64 != before.size || optional(path, uid)?.as_ref() != Some(&before) {
+        return Err(Drift);
+    }
+    Ok(Some((before, raw)))
 }
 
-fn uci(live: &impl Fn() -> bool) -> Check<Vec<u8>> {
+#[derive(PartialEq, Eq)]
+struct Inputs {
+    dhcp: (FileStamp, Vec<u8>),
+    proxy: Option<(FileStamp, Vec<u8>)>,
+    tools: std::collections::BTreeMap<PathBuf, FileStamp>,
+}
+
+impl Inputs {
+    fn read(root: &Path, uid: u32) -> Check<Self> {
+        let dhcp = config(&root.join("etc/config/dhcp"), uid)?.ok_or(Ownership)?;
+        let proxy = config(&root.join("etc/config/https-dns-proxy"), uid)?;
+        let mut tools = std::collections::BTreeMap::new();
+        for name in ["usr/sbin/https-dns-proxy", "etc/init.d/https-dns-proxy"] {
+            let path = root.join(name);
+            let observed = optional(&path, uid)?;
+            if observed.is_some() != proxy.is_some() {
+                return Err(Ownership);
+            }
+            if let Some(meta) = observed {
+                tools.insert(path, meta);
+            }
+        }
+        for name in ["usr/bin/ucode", "usr/lib/ucode/uci.so"] {
+            let path = root.join(name);
+            tools.insert(path.clone(), optional(&path, uid)?.ok_or(Uci)?);
+        }
+        // Pin the installed versioned parser libraries without hardcoding
+        // a particular OpenWrt package ABI. Firmware and loader are trusted.
+        for dir in ["lib", "usr/lib"] {
+            for (i, item) in fs::read_dir(root.join(dir)).map_err(|_| Uci)?.enumerate() {
+                if i >= 4096 {
+                    return Err(Uci);
+                }
+                let path = item.map_err(|_| Uci)?.path();
+                let name = path.file_name().and_then(|n| n.to_str()).ok_or(Uci)?;
+                if ["libuci.so", "libucode.so", "libubox.so", "libjson-c.so"]
+                    .iter()
+                    .any(|prefix| name.starts_with(prefix))
+                {
+                    tools.insert(
+                        path.clone(),
+                        stamp(fs::metadata(path).map_err(|_| Uci)?, uid)?,
+                    );
+                }
+            }
+        }
+        // A runtime override can shadow /etc/config. Never reuse the
+        // semantic result across a pending delta or a second config source.
+        for name in ["dhcp", "https-dns-proxy"] {
+            if optional(&root.join("var/run/uci").join(name), uid)?.is_some()
+                || optional(&root.join("tmp/.uci").join(name), uid)?.is_some_and(|s| s.size != 0)
+            {
+                return Err(Failure::Pending);
+            }
+        }
+        Ok(Self { dhcp, proxy, tools })
+    }
+    fn current() -> Check<Self> {
+        Self::read(Path::new("/"), 0)
+    }
+}
+
+#[cfg(feature = "isolated-rescue")]
+pub(super) fn installed() -> Check<bool> {
+    Ok(Inputs::current()?.proxy.is_some())
+}
+
+fn uci(live: &impl Fn() -> bool, present: bool) -> Check<Vec<u8>> {
     if !live() {
         return Err(Drift);
     }
-    let present = installed()?;
     let mut child = Command::new("/usr/bin/ucode")
         .env_clear()
+        .current_dir("/")
         .env("MINOS_PROXY", if present { "1" } else { "0" })
         .args(["-e", READ])
         .stdin(Stdio::null())
@@ -694,14 +798,12 @@ fn uci(live: &impl Fn() -> bool) -> Check<Vec<u8>> {
         let _ = child.kill();
         let _ = child.wait();
     }
-    if installed()? != present {
-        return Err(Drift);
-    }
     result
 }
 
 #[derive(PartialEq, Eq)]
 pub struct Capture {
+    inputs: Inputs,
     bytes: Vec<u8>,
     snapshot: observe::Snapshot,
 }
@@ -711,15 +813,23 @@ pub fn capture() -> Check<Capture> {
 }
 
 pub(super) fn capture_while(live: &impl Fn() -> bool) -> Check<Capture> {
-    let bytes = uci(live)?;
+    if !live() {
+        return Err(Drift);
+    }
+    let inputs = Inputs::current()?;
+    let bytes = uci(live, inputs.proxy.is_some())?;
     if !live() {
         return Err(Drift);
     }
     let snapshot = observe::snapshot().map_err(Failure::Observation)?;
-    if uci(live)? != bytes || !live() {
+    if !live() || Inputs::current()? != inputs || !live() {
         return Err(Drift);
     }
-    Ok(Capture { bytes, snapshot })
+    Ok(Capture {
+        inputs,
+        bytes,
+        snapshot,
+    })
 }
 
 impl Capture {
@@ -730,7 +840,11 @@ impl Capture {
 
     /// Revalidate after external verification and again after packet probes.
     pub fn unchanged(&self) -> Check<()> {
-        if self != &capture()? {
+        if Inputs::current()? != self.inputs {
+            return Err(Drift);
+        }
+        let fresh = observe::snapshot().map_err(Failure::Observation)?;
+        if Inputs::current()? != self.inputs || fresh != self.snapshot {
             return Err(Drift);
         }
         Ok(())
@@ -753,5 +867,79 @@ impl Capture {
             },
             external,
         )
+    }
+}
+
+#[cfg(test)]
+mod input_tests {
+    use super::*;
+    use std::os::unix::fs::{symlink, DirBuilderExt, PermissionsExt};
+
+    #[test]
+    fn raw_inputs_detect_replacements_overrides_and_package_drift() {
+        let root = std::env::temp_dir().join(format!("minos-dns-inputs-{}", std::process::id()));
+        fs::DirBuilder::new().mode(0o700).create(&root).unwrap();
+        let uid = fs::metadata(&root).unwrap().uid();
+        let read = || Inputs::read(&root, uid);
+        for dir in [
+            "etc/config",
+            "etc/init.d",
+            "tmp/.uci",
+            "var/run/uci",
+            "lib",
+            "usr/lib/ucode",
+            "usr/bin",
+            "usr/sbin",
+        ] {
+            fs::create_dir_all(root.join(dir)).unwrap();
+        }
+        let write = |path: &str, bytes: &[u8]| {
+            fs::write(root.join(path), bytes).unwrap();
+            fs::set_permissions(root.join(path), fs::Permissions::from_mode(0o600)).unwrap();
+        };
+        for path in [
+            "usr/bin/ucode",
+            "usr/lib/ucode/uci.so",
+            "lib/libuci.so.1",
+            "etc/config/dhcp",
+        ] {
+            write(path, b"before");
+        }
+        let dhcp = "etc/config/dhcp";
+        let initial = read().unwrap();
+        assert!(initial == read().unwrap());
+        write(dhcp, b"change");
+        assert!(initial != read().unwrap());
+        write("etc/config/new", b"before");
+        fs::rename(root.join("etc/config/new"), root.join(dhcp)).unwrap();
+        assert!(initial != read().unwrap());
+        for path in ["usr/bin/ucode", "usr/lib/ucode/uci.so", "lib/libuci.so.1"] {
+            let before = read().unwrap();
+            write(path, b"new version");
+            assert!(before != read().unwrap());
+        }
+        for name in ["dhcp", "https-dns-proxy"] {
+            for dir in ["tmp/.uci", "var/run/uci"] {
+                let path = format!("{dir}/{name}");
+                write(&path, b"pending");
+                assert!(matches!(read(), Err(Failure::Pending)));
+                fs::remove_file(root.join(path)).unwrap();
+            }
+        }
+        write("tmp/.uci/dhcp", b"");
+        let absent = read().unwrap();
+        let proxy = "etc/config/https-dns-proxy";
+        write(proxy, b"before");
+        assert!(matches!(read(), Err(Ownership)));
+        write("etc/init.d/https-dns-proxy", b"script");
+        write("usr/sbin/https-dns-proxy", b"binary");
+        let installed = read().unwrap();
+        assert!(absent != installed);
+        write(proxy, b"change");
+        assert!(installed != read().unwrap());
+        fs::remove_file(root.join(proxy)).unwrap();
+        symlink("dhcp", root.join(proxy)).unwrap();
+        assert!(read().is_err());
+        fs::remove_dir_all(root).unwrap();
     }
 }
