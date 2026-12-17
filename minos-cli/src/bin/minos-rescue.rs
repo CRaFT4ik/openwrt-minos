@@ -11,6 +11,7 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
         let result = match action.as_deref().and_then(|s| s.to_str()) {
+            Some("discard") => protected_startup::discard_unpublished(),
             Some("early") => protected_startup::early(),
             Some("watch") => {
                 protected_startup::watch(|stage| eprintln!("minos-rescue watch {stage:?}"))

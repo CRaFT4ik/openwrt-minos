@@ -322,3 +322,35 @@ html[data-darkmode="true"] #minos-overview {
 	#minos-trial { margin: .5rem auto; padding: .3rem .6rem; }
 	#minos-trial button { width: 100%; margin-inline: 0; }
 }
+
+#minos-setup {
+	max-width: 72rem;
+	margin: 1rem auto;
+	padding: 1rem;
+	box-sizing: border-box;
+	border: 1px solid color-mix(in srgb, currentColor 18%, transparent);
+	border-radius: .5rem;
+	overflow-wrap: anywhere;
+}
+#minos-setup [hidden], #minos-setup[hidden] { display: none !important; }
+#minos-setup p { max-width: 70ch; line-height: 1.5; }
+#minos-setup label { display: block; margin-block: .8rem; line-height: 1.5; }
+#minos-setup input:not([type=checkbox]) {
+	display: block;
+	box-sizing: border-box;
+	margin-top: .35rem;
+	width: min(100%, 36rem);
+	min-width: 0;
+	max-width: 100%;
+}
+#minos-setup .minos-setup-actions { display: flex; flex-wrap: wrap; gap: .6rem; }
+#minos-setup .btn {
+	white-space: normal;
+	height: auto;
+	min-width: 0;
+	max-width: 100%;
+	line-height: 1.45;
+	padding: .55rem .85rem;
+	overflow-wrap: anywhere;
+}
+#minos-setup .minos-setup-plan { border-inline-start: .22rem solid #3176ad; padding-inline-start: 1rem; }

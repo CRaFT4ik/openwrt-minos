@@ -36,7 +36,7 @@ fn rpcd_methods_are_fixed_and_acl_is_separate() {
     let list = invoke(&["list"], b"", true);
     assert_eq!(
         list,
-        json!({"status":{},"setup":{},"setup_review":write,"setup_poll":write,"setup_cancel":write,"events":{},"site":{},"resolver":{},"recovery":{},"migration":{},"jobs":{"payload":"String"},"catalog":{"payload":"String"},"review":write,"submit":write,"reconnect":write,"cancel":write,"propose":write,"proposal":write,"approve":write,"discard":write,"trial_ready":write,"trial_start":write,"trial_poll":write,"trial_finish":write,"trial_cancel":write})
+        json!({"status":{},"setup":{},"setup_review":write,"setup_poll":write,"setup_cancel":write,"setup_confirm":write,"setup_finish":write,"events":{},"site":{},"resolver":{},"recovery":{},"migration":{},"jobs":{"payload":"String"},"catalog":{"payload":"String"},"review":write,"submit":write,"reconnect":write,"cancel":write,"propose":write,"proposal":write,"approve":write,"discard":write,"trial_ready":write,"trial_start":write,"trial_poll":write,"trial_finish":write,"trial_cancel":write})
     );
     let acl: Value = serde_json::from_str(include_str!(
         "../../openwrt/usr/share/rpcd/acl.d/minos.json"
@@ -62,7 +62,13 @@ fn rpcd_methods_are_fixed_and_acl_is_separate() {
         (
             "minos-owner",
             "write",
-            vec!["setup_review", "setup_poll", "setup_cancel"],
+            vec![
+                "setup_review",
+                "setup_poll",
+                "setup_cancel",
+                "setup_confirm",
+                "setup_finish",
+            ],
         ),
         (
             "minos-edit",
@@ -95,7 +101,7 @@ fn rpcd_methods_are_fixed_and_acl_is_separate() {
         vec!["call", "shell"],
         vec!["call", "review", "private"],
         vec!["call", "prepare"],
-        vec!["call", "setup_confirm"],
+        vec!["call", "setup_write"],
     ] {
         invoke(&args, b"", false);
     }
@@ -161,6 +167,8 @@ fn rpcd_rejects_spoofing_and_malformed_boundaries() {
         "setup_review",
         "setup_poll",
         "setup_cancel",
+        "setup_confirm",
+        "setup_finish",
         "review",
         "submit",
         "cancel",

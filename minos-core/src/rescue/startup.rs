@@ -4,11 +4,11 @@ use super::*;
 use sha2::{Digest, Sha256};
 use std::{net::Ipv4Addr, path::Path, thread};
 
+pub(crate) mod candidate;
 pub(crate) mod edits;
 pub(crate) mod eligibility;
-// Kept private until the controller can bind it to a one-use review.
-#[allow(dead_code)]
-pub(crate) mod candidate;
+pub(crate) mod plan;
+mod publish;
 const PROFILE: &str = "isolated-eth1-v1";
 const CONFIG: [&str; 3] = ["minos_rescue", "network", "firewall"];
 const READ: &str = r#"
@@ -407,10 +407,33 @@ impl Exclusion for Lease {
 pub fn early() -> std::result::Result<(), Stage> {
     run(commission)
 }
+pub fn discard_unpublished() -> std::result::Result<(), Stage> {
+    publish::discard_unpublished().map_err(|_| Stage::Files)
+}
+
 fn commission(stage: &mut Stage) -> Result<()> {
     let mut guard = Guard::acquire()?;
     let lease = Lease(identity()?);
     require(guard.record.load::<Owner>()?.is_none())?;
+    let pending = Path::new(authority::ROOT).join("first-install");
+    let staged = match fs::symlink_metadata(&pending) {
+        Ok(_) => true,
+        Err(e) if e.kind() == ErrorKind::NotFound => false,
+        Err(e) => return Err(e),
+    };
+    if staged {
+        *stage = Stage::Topology;
+        let inventory = topology::observe().map_err(|_| invalid())?;
+        let initial = ports(&inventory, true)?;
+        *stage = Stage::Guard;
+        guard.install(&lease)?;
+        *stage = Stage::Files;
+        let bytes = publish::read_journal()?.ok_or_else(invalid)?;
+        plan::apply(&bytes, || {
+            guard.verify(&lease)?;
+            require(ports(&topology::observe().map_err(|_| invalid())?, true)? == initial)
+        })?;
+    }
     let (config, grant) = config(stage)?;
     *stage = Stage::Topology;
     let observed = topology::Watch::subscribe()
@@ -418,7 +441,11 @@ fn commission(stage: &mut Stage) -> Result<()> {
         .map_err(|_| invalid())?;
     let ports = ports(observed.inventory(), true)?;
     *stage = Stage::Guard;
-    guard.install(&lease)?;
+    if staged {
+        guard.verify(&lease)?;
+    } else {
+        guard.install(&lease)?;
+    }
     *stage = Stage::Owner;
     let mut owner = guard
         .record

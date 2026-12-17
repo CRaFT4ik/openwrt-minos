@@ -156,6 +156,8 @@ pub fn call(
         Method::SetupReview => 22,
         Method::SetupPoll => 23,
         Method::SetupCancel => 24,
+        Method::SetupConfirm => 25,
+        Method::SetupFinish => 26,
         Method::Site => 7,
         Method::Resolver => 8,
         Method::Recovery => 9,
@@ -321,6 +323,9 @@ fn decode_reply(method: Method, bytes: &[u8]) -> Result<Reply, Error> {
                 }
         }
         (Method::SetupCancel, Reply::Cancelled {}) => true,
+        (Method::SetupConfirm | Method::SetupFinish, Reply::SetupConfirm { operation, staged }) => {
+            token(Some(operation)).is_ok() && (!*staged || method == Method::SetupFinish)
+        }
         (Method::Site, Reply::Site(report)) => report.valid(),
         (Method::Resolver, Reply::Resolver(report)) => report.valid(),
         (Method::Recovery, Reply::Recovery(state)) => state.valid(),
@@ -360,7 +365,7 @@ impl Job {
             [9, body @ ..] => (Method::Recovery, None, body),
             [11, body @ ..] => (Method::Migration, None, body),
             [4, body @ ..] => (Method::Events, None, body),
-            [id @ (1..=3 | 10 | 12..=20 | 22..=24), rest @ ..] if rest.len() >= 32 => {
+            [id @ (1..=3 | 10 | 12..=20 | 22..=26), rest @ ..] if rest.len() >= 32 => {
                 let method = match id {
                     1 => Method::Review,
                     2 => Method::Cancel,
@@ -377,6 +382,8 @@ impl Job {
                     22 => Method::SetupReview,
                     23 => Method::SetupPoll,
                     24 => Method::SetupCancel,
+                    25 => Method::SetupConfirm,
+                    26 => Method::SetupFinish,
                     _ => Method::Submit,
                 };
                 let scope: Scope = rest[..32].try_into().map_err(|_| Denied)?;

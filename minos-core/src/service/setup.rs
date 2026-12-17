@@ -9,6 +9,7 @@ use std::time::{Duration, Instant};
 #[serde(rename_all = "snake_case")]
 pub enum SetupStatus {
     Checking,
+    Staged,
     Eligible,
     WanChange,
     Installation,
@@ -24,6 +25,11 @@ pub enum SetupStatus {
 
 fn inspect() -> SetupStatus {
     use crate::rescue::Ineligible as Reason;
+    match crate::rescue::startup::plan::staged() {
+        Ok(true) => return SetupStatus::Staged,
+        Err(_) => return SetupStatus::Installation,
+        Ok(false) => {}
+    }
     match crate::rescue::eligibility() {
         Ok(info) if info.wan_change => SetupStatus::WanChange,
         Ok(_) => SetupStatus::Eligible,
@@ -42,16 +48,26 @@ fn inspect() -> SetupStatus {
 // Hashing the installed engine must not block status or the watchdog.
 // Expose at most one result to a caller, never the underlying snapshot.
 #[derive(Default)]
-pub(super) struct Check(Option<JoinHandle<(Instant, SetupStatus)>>);
+pub(super) struct Check {
+    task: Option<JoinHandle<(Instant, SetupStatus)>>,
+    invalidated: bool,
+}
 
 impl Check {
+    // Keep an in-flight reader bounded without waiting for its engine hash.
+    pub(super) fn invalidate(&mut self) {
+        self.invalidated = true;
+    }
+
     fn poll(&mut self, read: fn() -> SetupStatus) -> SetupStatus {
-        if let Some(task) = &self.0 {
+        if let Some(task) = &self.task {
             if !task.is_finished() {
                 return SetupStatus::Checking;
             }
-            match self.0.take().map(JoinHandle::join) {
-                Some(Ok((finished, result))) if finished.elapsed() < Duration::from_secs(5) => {
+            match self.task.take().map(JoinHandle::join) {
+                Some(Ok((finished, result)))
+                    if !self.invalidated && finished.elapsed() < Duration::from_secs(5) =>
+                {
                     return result
                 }
                 Some(Err(_)) => return SetupStatus::Unavailable,
@@ -63,7 +79,8 @@ impl Check {
             (Instant::now(), result)
         }) {
             Ok(task) => {
-                self.0 = Some(task);
+                self.invalidated = false;
+                self.task = Some(task);
                 SetupStatus::Checking
             }
             Err(_) => SetupStatus::Unavailable,
@@ -73,7 +90,7 @@ impl Check {
 
 impl Drop for Check {
     fn drop(&mut self) {
-        if let Some(task) = self.0.take() {
+        if let Some(task) = self.task.take() {
             let _ = task.join();
         }
     }
@@ -102,15 +119,18 @@ mod tests {
     use super::*;
     #[test]
     fn stale_results_are_discarded_and_each_check_is_consumed_once() {
-        let mut check = Check(Some(std::thread::spawn(|| {
-            (
-                Instant::now() - Duration::from_secs(8),
-                SetupStatus::Eligible,
-            )
-        })));
+        let mut check = Check {
+            task: Some(std::thread::spawn(|| {
+                (
+                    Instant::now() - Duration::from_secs(8),
+                    SetupStatus::Eligible,
+                )
+            })),
+            invalidated: false,
+        };
         fn wait(check: &Check) {
             let deadline = Instant::now() + Duration::from_secs(3);
-            while !check.0.as_ref().unwrap().is_finished() {
+            while !check.task.as_ref().unwrap().is_finished() {
                 assert!(Instant::now() < deadline);
                 std::thread::yield_now();
             }
@@ -122,6 +142,14 @@ mod tests {
         assert_eq!(check.poll(|| SetupStatus::Engine), SetupStatus::Checking);
         wait(&check);
         assert_eq!(check.poll(|| panic!()), SetupStatus::Engine);
+        for before in [SetupStatus::Eligible, SetupStatus::WanChange] {
+            check.task = Some(std::thread::spawn(move || (Instant::now(), before)));
+            check.invalidate();
+            wait(&check);
+            assert_eq!(check.poll(|| SetupStatus::Staged), SetupStatus::Checking);
+            wait(&check);
+            assert_eq!(check.poll(|| panic!()), SetupStatus::Staged);
+        }
     }
 
     #[test]

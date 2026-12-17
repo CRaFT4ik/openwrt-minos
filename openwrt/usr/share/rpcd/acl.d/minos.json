@@ -18,13 +18,15 @@
 		}
 	},
 	"minos-owner": {
-		"description": "Prepare, inspect or cancel a first-install review in Minos",
+		"description": "Review and schedule protected startup for the next boot in Minos",
 		"write": {
 			"ubus": {
 				"minos": [
 					"setup_review",
 					"setup_poll",
-					"setup_cancel"
+					"setup_cancel",
+					"setup_confirm",
+					"setup_finish"
 				]
 			}
 		}

@@ -13,7 +13,7 @@ ROOT = Path(__file__).resolve().parents[1]
 TARGET = "aarch64-unknown-linux-musl"
 ARCH = "aarch64_generic"
 APK = os.environ.get("APK", "apk")
-ASSETS = ("access.js", "adoption.js", "overview.css", "overview.js", "profiles.js", "routes.js", "sources.js", "trial.js")
+ASSETS = ("access.js", "adoption.js", "overview.css", "overview.js", "profiles.js", "routes.js", "sources.js", "setup.js", "trial.js")
 
 
 def run(*args):

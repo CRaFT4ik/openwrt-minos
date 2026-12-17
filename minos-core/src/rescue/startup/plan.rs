@@ -2,7 +2,7 @@
 //! UCI images. No arbitrary paths, shell commands or copies of network
 //! configuration are accepted from the journal. Root-only storage supplies
 //! authority; the checksum detects damage, not authorship.
-use super::{authority, candidate::RuntimeCandidate, invalid, require, Result};
+use super::{candidate::RuntimeCandidate, invalid, require, Result};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -64,8 +64,137 @@ impl Plan {
         Err(invalid())
     }
 }
+
+// Advance once per durable step. Reobserve both the actual files and
+// libuci cursor between writes, never infer success from a syscall alone.
+fn drive<T>(
+    change: bool,
+    mut observe: impl FnMut() -> Result<(Step, T)>,
+    mut write: impl FnMut(Step, T) -> Result<()>,
+) -> Result<()> {
+    let mut expected = None;
+    loop {
+        let (step, sample) = observe()?;
+        require(expected.is_none_or(|next| step == next) && (change || step != Step::Network))?;
+        write(step, sample)?;
+        expected = Some(match step {
+            Step::Grant => Step::Guard,
+            Step::Guard if change => Step::Network,
+            Step::Guard | Step::Network => Step::Finish,
+            Step::Finish => return Ok(()),
+        });
+    }
+}
+
+use super::{authority, edits, eligibility, publish, settings, validate};
+use std::{fs, path::Path, time::Duration};
+
+/// A staged journal is a receipt only. Boot revalidates the entire plan.
+pub(crate) fn staged() -> Result<bool> {
+    let Some(bytes) = publish::read_journal()? else {
+        return Ok(false);
+    };
+    let plan = Plan::read(&bytes)?;
+    require(authority::parse(plan.grant.as_bytes())?.1.is_some())?;
+    Ok(true)
+}
+
+/// Called only at the serialized, one-use owner commit boundary.
+/// Enabling an otherwise disabled hook is inert until the journal is durable.
+pub(crate) fn stage(
+    expected: eligibility::Eligibility,
+    grant: RuntimeCandidate,
+    expires: Duration,
+) -> Result<()> {
+    let live = || require(crate::service::now().map_err(|_| invalid())? < expires);
+    live()?;
+    let edits = edits::prepare(&expected).map_err(|_| invalid())?;
+    let plan = Plan {
+        version: 1,
+        images: edits.images(),
+        platform: expected.platform,
+        grant: String::from_utf8(grant.bytes().to_vec()).map_err(|_| invalid())?,
+    };
+    plan.candidate(expected.engine, expected.platform)?;
+    let bytes = plan.seal()?;
+    live()?;
+    publish::enable()?;
+    require(publish::read_journal()?.is_none())?;
+    require(edits::capture().map_err(|_| invalid())?.id == expected.config_id)?;
+    live()?;
+    publish::journal(&bytes)?;
+    require(publish::read_journal()?.as_deref() == Some(bytes.as_slice()))
+}
+
+fn current_grant(candidate: &RuntimeCandidate) -> Result<bool> {
+    let root = Path::new(authority::ROOT);
+    require(authority::fresh(root, 0)?)?;
+    let (state, _) = authority::read(&root.join("state"), 0)?;
+    require(crate::store::factory_state(&state))?;
+    let mut granted = false;
+    let mut writing = false;
+    for item in fs::read_dir(root)? {
+        let item = item?;
+        match item.file_name().to_str() {
+            Some("runtime-new" | "first-install" | "state") => (),
+            Some("runtime.json") => {
+                let (bytes, _) = authority::read(&item.path(), 0)?;
+                require(bytes == candidate.bytes())?;
+                granted = true;
+            }
+            Some(".runtime.json.writing") => writing = true,
+            _ => return Err(invalid()),
+        }
+    }
+    // Publication uses rename, so both names cannot be a crash prefix.
+    require(!(granted && writing))?;
+    Ok(granted)
+}
+
+/// S13 only, with the boot barrier held and both physical interfaces down.
+pub(super) fn apply(bytes: &[u8], mut fence: impl FnMut() -> Result<()>) -> Result<()> {
+    let plan = Plan::read(bytes)?;
+    let binaries = eligibility::BootFiles::read()?;
+    let candidate = plan.candidate(binaries.engine, binaries.platform)?;
+    let check = || {
+        binaries.unchanged()?;
+        require(publish::read_journal()?.as_deref() == Some(bytes))
+    };
+    drive(
+        plan.images[1] != plan.images[2],
+        || {
+            check()?;
+            let original = edits::capture().map_err(|_| invalid())?;
+            let id = original.id;
+            let cursor = settings()?;
+            let edits = original.resume(cursor.clone())?;
+            let granted = current_grant(&candidate)?;
+            let step = plan.next(edits.images(), granted)?;
+            if step == Step::Finish {
+                validate(&cursor)?;
+                require(authority::Grant::read()?.digest == candidate.digest())?;
+            }
+            require(edits::capture().map_err(|_| invalid())?.id == id)?;
+            Ok((step, (edits, id, granted)))
+        },
+        |step, (edits, id, granted)| {
+            fence()?;
+            check()?;
+            require(current_grant(&candidate)? == granted)?;
+            require(edits::capture().map_err(|_| invalid())?.id == id)?;
+            match step {
+                Step::Grant => publish::runtime(&candidate),
+                Step::Guard => publish::rescue(&edits),
+                Step::Network => publish::network(&edits),
+                Step::Finish => publish::clear_journal(bytes),
+            }
+        },
+    )
+}
+
 #[cfg(test)]
 mod tests {
+
     use super::*;
     const A: Digest32 = [1; 32];
     const B: Digest32 = [2; 32];
@@ -136,5 +265,65 @@ mod tests {
         bad = plan(true);
         bad.version = 2;
         assert!(bad.seal().is_err());
+    }
+
+    #[test]
+    fn replay_drives_exact_successors_and_stops_on_stalls_or_jumps() {
+        for sequence in [
+            vec![Step::Grant, Step::Guard, Step::Network, Step::Finish],
+            vec![Step::Guard, Step::Network, Step::Finish],
+            vec![Step::Network, Step::Finish],
+            vec![Step::Finish],
+        ] {
+            let mut observed = sequence.iter().copied();
+            let mut writes = Vec::new();
+            drive(
+                true,
+                || Ok((observed.next().unwrap(), ())),
+                |step, ()| {
+                    writes.push(step);
+                    Ok(())
+                },
+            )
+            .unwrap();
+            assert_eq!(writes, sequence);
+        }
+        let mut bad = [Step::Guard, Step::Finish].into_iter();
+        let mut writes = 0;
+        assert!(drive(
+            true,
+            || Ok((bad.next().unwrap(), ())),
+            |_, ()| {
+                writes += 1;
+                Ok(())
+            }
+        )
+        .is_err());
+        assert_eq!(writes, 1);
+        assert!(drive(true, || Ok((Step::Grant, ())), |_, ()| Ok(())).is_err());
+        let mut no_change = [Step::Guard, Step::Finish].into_iter();
+        drive(
+            false,
+            || Ok((no_change.next().unwrap(), ())),
+            |_, ()| Ok(()),
+        )
+        .unwrap();
+        assert!(drive(
+            false,
+            || Ok((Step::Network, ())),
+            |_, ()| panic!("unexpected write")
+        )
+        .is_err());
+        let mut attempts = 0;
+        assert!(drive(
+            true,
+            || Ok((Step::Grant, ())),
+            |_, ()| {
+                attempts += 1;
+                Err(invalid())
+            }
+        )
+        .is_err());
+        assert_eq!(attempts, 1);
     }
 }

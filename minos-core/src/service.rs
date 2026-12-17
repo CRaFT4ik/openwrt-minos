@@ -2,8 +2,6 @@
 //! invocation of a program is part of the end-user protocol.
 mod activation;
 mod adoption;
-// The private consent protocol precedes any RPC or mutating integration.
-#[allow(dead_code)]
 mod commission;
 mod commission_review;
 mod events;
@@ -49,6 +47,8 @@ pub enum Method {
     SetupReview,
     SetupPoll,
     SetupCancel,
+    SetupConfirm,
+    SetupFinish,
     Events,
     Site,
     Resolver,
@@ -297,6 +297,10 @@ pub struct Policy {
 #[derive(Serialize, Deserialize, Debug)]
 #[serde(untagged, deny_unknown_fields)]
 pub enum Reply {
+    SetupConfirm {
+        operation: String,
+        staged: bool,
+    },
     SetupReview {
         operation: String,
         review: Option<String>,
@@ -622,13 +626,36 @@ impl Controller {
                 let _: Empty = decode(payload)?;
                 Ok(Reply::Resolver(self.resolver.read(&d)))
             }
-            Method::SetupReview | Method::SetupPoll | Method::SetupCancel => {
+            Method::SetupReview
+            | Method::SetupPoll
+            | Method::SetupCancel
+            | Method::SetupConfirm
+            | Method::SetupFinish => {
                 let owner = scope.ok_or(Denied)?;
                 if !self.setup_available(d.revision) {
                     self.commissioning.clear();
                     return Err(Conflict);
                 }
-                self.commissioning.request(method, owner, payload, end)
+                if matches!(method, Method::SetupConfirm | Method::SetupFinish) {
+                    let store = &self.store;
+                    self.commissioning.confirm_request(
+                        method,
+                        owner,
+                        payload,
+                        end,
+                        |expected, grant, expires| {
+                            store.check_confirmed().map_err(|_| Conflict)?;
+                            if !matches!(store.first_revision(), Ok(1)) {
+                                return Err(Conflict);
+                            }
+                            self.setup.invalidate();
+                            crate::rescue::startup::plan::stage(expected, grant, expires)
+                                .map_err(|_| Error::Unavailable)
+                        },
+                    )
+                } else {
+                    self.commissioning.request(method, owner, payload, end)
+                }
             }
             Method::Setup => self.setup_status(payload, d.revision),
             Method::Site => {

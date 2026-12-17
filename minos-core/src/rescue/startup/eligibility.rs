@@ -24,6 +24,7 @@ pub(crate) struct Eligibility {
     pub(crate) wan_change: bool,
     pub(crate) snapshot: [u8; 32],
     pub(crate) engine: [u8; 32],
+    pub(super) platform: [u8; 32],
     pub(super) config_id: [u8; 32],
     pub(super) networks: [ipnet::IpNet; 4],
 }
@@ -196,6 +197,80 @@ fn engine(pin: &Path, bin: &Path, uid: u32, end: Instant) -> Result<([u8; 32], [
     require(<[u8; 32]>::from(hash.finalize()) == expected && artifacts(pin, bin, uid)? == files)?;
     Ok((expected, files))
 }
+
+const BOOT_FILES: [(&str, u32, u64); 7] = [
+    ("/etc/openwrt_release", 0o644, 8192),
+    ("/etc/init.d/minos-rescue", 0o755, 65536),
+    ("/usr/sbin/minos-rescue", 0o755, 16 << 20),
+    ("/usr/sbin/minosd", 0o755, 32 << 20),
+    ("/usr/bin/ucode", 0o755, 16 << 20),
+    ("/usr/bin/curl", 0o755, 16 << 20),
+    ("/etc/ssl/certs/ca-certificates.crt", 0o644, 4 << 20),
+];
+
+fn platform_files() -> Result<Vec<Artifact>> {
+    BOOT_FILES
+        .iter()
+        .map(|(name, mode, limit)| artifact(Path::new(name), 0, *mode, *limit))
+        .collect()
+}
+
+fn platform(end: Instant) -> Result<([u8; 32], Vec<Artifact>)> {
+    let files = platform_files()?;
+    let mut hash = Sha256::new();
+    hash.update(b"minos-boot-v1");
+    let mut buf = [0; 32768];
+    for ((name, _, _), meta) in BOOT_FILES.iter().zip(&files) {
+        let mut f = open(Path::new(name), *meta)?.take(meta.size);
+        hash.update(meta.size.to_be_bytes());
+        while f.limit() > 0 {
+            require(Instant::now() < end)?;
+            let n = f.read(&mut buf)?;
+            require(n > 0)?;
+            hash.update(&buf[..n]);
+        }
+    }
+    require(platform_files()? == files)?;
+    Ok((hash.finalize().into(), files))
+}
+
+pub(super) struct BootFiles {
+    pub(super) engine: [u8; 32],
+    pub(super) platform: [u8; 32],
+    files: Vec<Artifact>,
+    xray: [Artifact; 2],
+}
+
+impl BootFiles {
+    pub(super) fn read() -> Result<Self> {
+        let end = Instant::now() + Duration::from_secs(12);
+        tools().map_err(|_| invalid())?;
+        let (platform, files) = platform(end)?;
+        let (engine, xray) = engine(
+            Path::new("/usr/share/minos/xray.sha256"),
+            Path::new("/usr/bin/xray"),
+            0,
+            end,
+        )?;
+        Ok(Self {
+            platform,
+            files,
+            engine,
+            xray,
+        })
+    }
+    pub(super) fn unchanged(&self) -> Result<()> {
+        require(
+            platform_files()? == self.files
+                && artifacts(
+                    Path::new("/usr/share/minos/xray.sha256"),
+                    Path::new("/usr/bin/xray"),
+                    0,
+                )? == self.xray,
+        )
+    }
+}
+
 pub(super) fn tools() -> Check<()> {
     for p in [
         "/usr",
@@ -227,6 +302,7 @@ pub(crate) fn eligibility() -> Check<Eligibility> {
     let pin = Path::new("/usr/share/minos/xray.sha256");
     let bin = Path::new("/usr/bin/xray");
     let (engine, files) = engine(pin, bin, 0, end).map_err(|_| Engine)?;
+    let (platform, boot_files) = platform(end).map_err(|_| Files)?;
     let mut watch = topology::Watch::subscribe()
         .and_then(|w| w.acquire())
         .map_err(|_| Unavailable)?;
@@ -280,6 +356,7 @@ pub(crate) fn eligibility() -> Check<Eligibility> {
     hash.update(install);
     hash.update(config_id);
     hash.update(engine);
+    hash.update(platform);
     hash.update(dependencies);
     hash.update(serde_json::to_vec(&owner).map_err(|_| Unavailable)?);
     hash.update([u8::from(wan_change)]);
@@ -298,6 +375,7 @@ pub(crate) fn eligibility() -> Check<Eligibility> {
         || crate::transaction::identity().map_err(|_| Unavailable)? != owner
         || fresh_install()? != install
         || edits::capture()?.id != config_id
+        || platform_files().map_err(|_| Files)? != boot_files
         || artifacts(pin, bin, 0).map_err(|_| Engine)? != files
     {
         return Err(Unavailable);
@@ -307,6 +385,7 @@ pub(crate) fn eligibility() -> Check<Eligibility> {
         return Err(Unavailable);
     }
     Ok(Eligibility {
+        platform,
         config_id,
         networks: networks.try_into().map_err(|_| Topology)?,
         wan_change,

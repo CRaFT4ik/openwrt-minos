@@ -18,6 +18,33 @@ def run(*args, fail=False):
 
 
 class UpgradeFiles(unittest.TestCase):
+    def test_pending_journal_runs_before_disabled_uci_and_never_starts_after_error(self):
+        source = (ROOT / "openwrt/etc/init.d/minos-rescue").read_text()
+        with tempfile.TemporaryDirectory() as tmp:
+            script = source.replace("/etc/minos/", "./").replace("/usr/sbin/minos-rescue", "invoke")
+            script += """
+config_load() { return 0; }
+config_get() { enabled=$ENABLED; }
+invoke() { echo "$1"; return "$CODE"; }
+start() { echo watch; }
+boot
+"""
+            for marker, enabled, code, expected, rc in [
+                (None, 0, 0, [], 0),
+                (None, 1, 0, ["early","watch"], 0),
+                ("first-install", 0, 0, ["early","watch"], 0),
+                ("first-install", 0, 1, ["early"], 1),
+                (".first-install.writing", 0, 0, ["discard"], 0),
+            ]:
+                path = Path(tmp) / marker if marker else None
+                if path:
+                    path.touch()
+                result = sp.run(["sh", "-c", script], cwd=tmp, capture_output=True,
+                                env={"CODE":str(code),"ENABLED":str(enabled)},text=True,timeout=3)
+                if path:
+                    path.unlink()
+                self.assertEqual((result.returncode,result.stdout.splitlines()),(rc,expected),result.stderr)
+
     def test_controller_bootstrap_is_one_shot_and_cannot_enable_rescue(self):
         source = (ROOT / "openwrt/post-install").read_text()
         # All paths and service actions are confined to the synthetic tree.
