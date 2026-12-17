@@ -65,12 +65,16 @@ echo 'TEST=> prepared'
 
 VERIFY = r"""set -e
 why=unavailable
+observed=0
 for i in $(seq 1 90); do
  if ubus call minos status >/tmp/status 2>/dev/null; then
   why=$(jsonfilter -i /tmp/status -e '@.result.blocker' 2>/dev/null || :)
   case "$why" in
    no_observation) ;;
-   '') if test -n "$(jsonfilter -i /tmp/status -e '@.result.runtime.client_vpn' 2>/dev/null)"; then break; fi ;;
+   '') if test -n "$(jsonfilter -i /tmp/status -e '@.result.runtime.client_vpn' 2>/dev/null)"; then
+        observed=1
+        break
+       fi ;;
    *) break ;;
   esac
  fi
@@ -85,6 +89,7 @@ done
  nft list tables
  netstat -lnpt | grep 1080 || :
 } | sed 's/^/SAMPLE /'
+test "$observed" = 1
 test -z "$why"
 dmesg >/tmp/boot-messages
 if grep -q 'TX timeout' /tmp/boot-messages; then exit 1; fi
@@ -94,6 +99,13 @@ test "$(jsonfilter -i /tmp/status -e '@.result.runtime.router_vpn')" = direct
 test ! -e /etc/minos/runtime-new
 test -s /etc/minos/group-high-v1
 test -s /etc/minos/group-high-v1.witness
+nft list table inet minos >/tmp/minos-table
+grep -q 'hook prerouting' /tmp/minos-table
+for family in -4 -6; do
+ ip "$family" rule show >/tmp/minos-rules
+ grep -q 'lookup 21001 proto 242' /tmp/minos-rules
+ grep -q 'lookup 21002 suppress_prefixlength 0 proto 242' /tmp/minos-rules
+done
 echo 'TEST=> running'
 """
 
