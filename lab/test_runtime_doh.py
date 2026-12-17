@@ -234,12 +234,14 @@ def check_dns(counts, rounds):
         raise RuntimeError("unexpected isolated WAN DNS activity", counts)
 
 
-def main(kernel, image, *args, browser_action=None):
+def main(kernel, image, *args, browser_action=None, lease_action=None):
     loopback = args == ('--loopback',)
     fixture = args == ('--fixture',) or loopback
     if not fixture and len(args) not in (2, 3):
         raise SystemExit("expected KERNEL IMAGE --fixture, --loopback or FEED KEY [CURL_REPO]")
     setup, check = scripts(fixture, loopback)
+    if lease_action and not browser_action:
+        raise ValueError("the lease scenario needs LuCI commissioning")
     files = [] if fixture else inputs(*args)
     with tempfile.TemporaryDirectory() as d, Segment('lan', d) as lan, Segment('wan', d) as wan:
         control = Path(d) / 'minos-doh-control'
@@ -249,14 +251,15 @@ def main(kernel, image, *args, browser_action=None):
                        check=True, timeout=60)
         files.extend([(control, control.name), (Path(d) / 'ca.pem', 'ca.pem')])
 
-        baseline = ntp = None
+        baseline = ntp = wire_base = None
 
         @contextmanager
         def links():
-            nonlocal baseline, ntp
+            nonlocal baseline, ntp, wire_base
             # A new context starts while this disposable guest is powered off.
             # Exclude first-boot DNS before synthetic settings were installed.
             baseline = wan.request('dns')
+            wire_base = wan.request('wire')
             if loopback:
                 ntp = wan.request('ntp')
             with ports(lan,wan) as link:
@@ -286,6 +289,11 @@ def main(kernel, image, *args, browser_action=None):
                 verify_wan()
 
         def verify_wan():
+            wire = {key: value-wire_base[key] for key, value in wan.request('wire').items()}
+            print("SAMPLE passive WAN", wire, flush=True)
+            if wire['frames'] <= 0 or any(wire[key] for key in (
+                    'udp4', 'tcp4', 'udp6', 'tcp6', 'fragment', 'malformed', 'dropped')):
+                raise RuntimeError("plain DNS or incomplete passive WAN evidence", wire)
             current = wan.request('dns')
             counts = {key: [a-b for a,b in zip(value,baseline[key])]
                       if isinstance(value,list) else value-baseline[key]
@@ -296,6 +304,7 @@ def main(kernel, image, *args, browser_action=None):
             check_dns(counts, 3 if fixture else 1)
 
         checkpoint_action = None
+        subsequent = [] if fixture else [(check, b'TEST=> doh')]
         if browser_action is None:
             review = (stage_checks(local_doh=[f"127.0.0.1:{port}" for port in (5053,5054,5055)]), b'TEST=> staged')
         else:
@@ -303,13 +312,25 @@ def main(kernel, image, *args, browser_action=None):
                 raise ValueError("browser setup requires the installed Minos guest")
             from test_runtime_setup import INITIAL
             review = (INITIAL + 'test "$result" = eligible\necho "TEST=> browser"\n', b'TEST=> browser')
+            if lease_action:
+                # The original byte comparison is for first activation only.
+                # After the LuCI edit retain the actual committed DHCP file.
+                first, restart, cold = lease_action.scripts(check)
+                subsequent = [(first, b'TEST=> doh'), (cold, b'TEST=> doh')]
+                script = Path(d) / 'lease-restart'
+                script.write_text(restart)
+                files.append((script, script.name))
 
             def checkpoint_action(index, proc):
                 if index == 1:
                     browser_action(lan, proc)
+                elif index == 2 and lease_action:
+                    witness(proc)
+                    lease_action.apply(lan, proc)
+                    witness(proc)
         guest(kernel, image, setup, b'TEST=> prepared', files,
               recovery=(check, b'TEST=> doh') if fixture else review,
-              subsequent=[] if fixture else [(check, b'TEST=> doh')],
+              subsequent=subsequent,
               port_factory=links, checkpoint_action=checkpoint_action, after=witness)
 
 

@@ -182,7 +182,7 @@ def _lan_dns(action):
             ask(b"private.minos.test", ("192.0.2.21",))]
 
 
-def inspect(role, action, outside=None, dns=None):
+def inspect(role, action, outside=None, dns=None, wire=None):
     _require_private_namespace()
     if {name for _, name in socket.if_nameindex()} != {'lo', 'tap0'}:
         raise RuntimeError('unexpected network in fixture')
@@ -197,6 +197,8 @@ def inspect(role, action, outside=None, dns=None):
         return {name: service.hits for name, service in outside.items()}
     if role == 'wan' and action == 'dns' and dns is not None:
         return dns.snapshot()
+    if role == 'wan' and action == 'wire' and wire is not None:
+        return wire.snapshot()
     if role == 'wan' and action == 'dns_plain_questions' and dns is not None:
         return dns.plain_questions()
     if role == 'wan' and action == 'ntp' and dns is not None:
@@ -237,6 +239,7 @@ def worker(role, directory, control):
         lan = role == 'lan'
         outside = None
         dns = None
+        wire = None
         ip('addr', 'add', '192.168.1.2/24' if lan else '198.51.100.2/24', 'dev', 'tap0')
         ip('-6', 'addr', 'add', '2001:db8:1::2/64' if lan else '2001:db8:4::2/64',
            'dev', 'tap0', 'nodad')
@@ -245,6 +248,8 @@ def worker(role, directory, control):
             ip('-6', 'route', 'add', 'default', 'via', '2001:db8:1::1')
         else:
             from arm_peer import server
+            from arm_wire import Wire
+            wire = stack.enter_context(Wire())
             dns = Counters()
             stack.enter_context(server(directory, dns=dns))
             # IPv6 is routed. The guest does not masquerade its LAN prefix.
@@ -257,7 +262,7 @@ def worker(role, directory, control):
                     with _luci_socket(role) as conn:
                         socket.send_fds(control, [b"luci"], [conn.fileno()])
                     continue
-                reply = dict(value=inspect(role, msg.decode('ascii'), outside, dns))
+                reply = dict(value=inspect(role, msg.decode('ascii'), outside, dns, wire))
             except ValueError:
                 reply = dict(error=True)
             except OSError as exc:
