@@ -14,10 +14,10 @@ use crate::{
     topology::policy::{Assignment, Verified},
     transaction::{identity, Identity, Writer},
 };
-pub(crate) use installed::activate;
 #[cfg(test)]
 use installed::product_grant;
 use installed::system_resolver;
+pub(crate) use installed::{activate, probe_dependencies};
 use std::{
     fs,
     io::{Read, Write},

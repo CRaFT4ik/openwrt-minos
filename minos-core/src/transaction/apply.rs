@@ -1181,6 +1181,6 @@ fn verify_table(log: &Log, s: &impl Safety, t: Target, mask: u32) -> Result<()> 
 mod tests;
 
 mod platform;
-pub(crate) use platform::activate;
 #[cfg(feature = "isolated-rescue")]
 pub(crate) use platform::open as guest;
+pub(crate) use platform::{activate, probe_dependencies};

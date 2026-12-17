@@ -4,7 +4,7 @@
 mod apply;
 #[cfg(feature = "isolated-rescue")]
 pub(crate) use apply::guest;
-pub(crate) use apply::{activate, Replacement};
+pub(crate) use apply::{activate, probe_dependencies, Replacement};
 mod journal;
 mod linux;
 mod lock;

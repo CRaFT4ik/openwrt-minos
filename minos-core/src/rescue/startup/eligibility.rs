@@ -24,6 +24,7 @@ pub(crate) struct Eligibility {
     pub(crate) wan_change: bool,
     pub(crate) snapshot: [u8; 32],
     pub(crate) engine: [u8; 32],
+    pub(super) networks: [ipnet::IpNet; 4],
 }
 
 pub(super) fn preview(mut v: Value) -> Check<bool> {
@@ -216,6 +217,8 @@ pub(crate) fn eligibility() -> Check<Eligibility> {
     let end = Instant::now() + Duration::from_secs(12);
     let install = fresh_install()?;
     let config = config_stamp()?;
+    let dependencies = crate::transaction::probe_dependencies().map_err(|_| Files)?;
+    let owner = crate::transaction::identity().map_err(|_| Unavailable)?;
     tools()?;
     let value = settings().map_err(|_| Unavailable)?;
     let wan_change = preview(value.clone())?;
@@ -242,6 +245,7 @@ pub(crate) fn eligibility() -> Check<Eligibility> {
     })? {
         return Err(Topology);
     }
+    let mut networks = Vec::with_capacity(4);
     for (name, idx) in [("lan", bridge), ("wan", links[1])] {
         let section = value["network"]
             .as_array()
@@ -250,6 +254,7 @@ pub(crate) fn eligibility() -> Check<Eligibility> {
             .find(|i| i[".name"] == name)
             .ok_or(Topology)?;
         let (v4, v6) = addresses(section).map_err(|_| Topology)?;
+        networks.extend([ipnet::IpNet::from(v4), ipnet::IpNet::from(v6)]);
         let mut count = 0;
         for a in inv
             .addresses
@@ -273,6 +278,8 @@ pub(crate) fn eligibility() -> Check<Eligibility> {
     hash.update(install);
     hash.update(config);
     hash.update(engine);
+    hash.update(dependencies);
+    hash.update(serde_json::to_vec(&owner).map_err(|_| Unavailable)?);
     hash.update([u8::from(wan_change)]);
     for index in [bridge, links[0], links[1]] {
         hash.update(index.to_be_bytes());
@@ -285,7 +292,9 @@ pub(crate) fn eligibility() -> Check<Eligibility> {
         hash.update(artifact.nanos.to_be_bytes());
     }
     tools()?;
-    if fresh_install()? != install
+    if crate::transaction::probe_dependencies().map_err(|_| Files)? != dependencies
+        || crate::transaction::identity().map_err(|_| Unavailable)? != owner
+        || fresh_install()? != install
         || config_stamp()? != config
         || artifacts(pin, bin, 0).map_err(|_| Engine)? != files
     {
@@ -296,6 +305,7 @@ pub(crate) fn eligibility() -> Check<Eligibility> {
         return Err(Unavailable);
     }
     Ok(Eligibility {
+        networks: networks.try_into().map_err(|_| Topology)?,
         wan_change,
         snapshot: hash.finalize().into(),
         engine,

@@ -91,6 +91,14 @@ impl Dependencies {
     }
 }
 
+/// Use the same HTTPS dependency identities at commissioning and every
+/// runtime lease check. This read does not construct or launch an engine.
+pub(crate) fn probe_dependencies() -> Result<[u8; 32]> {
+    use sha2::{Digest, Sha256};
+    let dependencies = Dependencies::read()?;
+    Ok(Sha256::digest(serde_json::to_vec(&dependencies.0)?).into())
+}
+
 pub(super) fn native_peer(d: &Document, authorized: bool) -> bool {
     !d.kill_switch
         && endpoint(d, authorized).is_ok()
