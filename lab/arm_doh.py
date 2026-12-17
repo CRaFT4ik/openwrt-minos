@@ -7,10 +7,13 @@ import socket
 import socketserver
 import ssl
 from threading import Lock, Thread
-from time import monotonic_ns
+from time import monotonic_ns, time_ns
 from urllib.parse import quote_from_bytes
 
-from arm_peer import ORIGIN, WAN, _wan
+from arm_peer import ORIGIN, WAN, _ip, _wan
+
+POOL = {(str(i).encode(), b"openwrt", b"pool", b"ntp", b"org") for i in range(4)}
+CLOCK = "209.0.0.6"
 
 
 def negative_answer(packet):
@@ -33,6 +36,7 @@ class Counters:
         self.lock = Lock()
         # Bound the independent trace to fit one 4096-byte control reply.
         self.plain = deque(maxlen=14)
+        self.ntp = dict(requests=0, bad=0, replies=0, doh=[0]*3)
         self.counts = dict(direct=[0]*3, tunnel=[0]*3, wrong=0, udp53=0, tcp53=0, leaks=0, local=0)
 
     def snapshot(self):
@@ -42,6 +46,10 @@ class Counters:
     def wrong(self):
         with self.lock:
             self.counts["wrong"] += 1
+
+    def ntp_snapshot(self):
+        with self.lock:
+            return dict(self.ntp, doh=self.ntp["doh"].copy())
 
     def plain_questions(self):
         with self.lock:
@@ -68,19 +76,56 @@ class Counters:
                 name = ".".join(quote_from_bytes(label, safe="").replace(".", "%2E") for label in labels)
                 self.plain[-1].update(name=(name[:93] + "..." if len(name) > 96 else name or "."),
                                       qtype=int.from_bytes(reply[-4:-2], "big"))
-            if labels[-2:] not in ([b"minos", b"test"], [b"minos", b"example"]):
+            pool = tuple(labels) in POOL
+            if not pool and labels[-2:] not in ([b"minos", b"test"], [b"minos", b"example"]):
                 return reply
             if labels == [b"private", b"minos", b"test"]:
                 self.counts["local"] += 1
             if index is None:
-                self.counts["leaks"] += 1
+                if not pool:
+                    self.counts["leaks"] += 1
                 return reply
             if reply[-4:] != b"\0\1\0\1":
-                return reply
-            self.counts[path][index] += 1
+                # The pool entries exist, but have no IPv6 records.
+                return reply[:3] + b"\x80" + reply[4:] if pool else reply
+            if pool:
+                self.ntp["doh"][index] += 1
+                address = socket.inet_aton(CLOCK)
+            else:
+                self.counts[path][index] += 1
+                address = bytes([209, 0, 0, 11+index])
         # A IN, TTL zero. Preserve the request ID, RD bit and original question.
         return (reply[:3] + b"\x80\0\1\0\1" + reply[8:]
-                + bytes.fromhex("c00c00010001000000000004") + bytes([209, 0, 0, 11+index]))
+                + bytes.fromhex("c00c00010001000000000004") + address)
+
+
+def _timestamp():
+    seconds, fraction = divmod(time_ns(), 1_000_000_000)
+    return (((seconds + 2208988800) & 0xffffffff).to_bytes(4, "big")
+            + ((fraction << 32) // 1_000_000_000).to_bytes(4, "big"))
+
+
+class _Clock(socketserver.BaseRequestHandler):
+    """Local clock for sysntpd. Accept only guest NTPv3/v4 client datagrams."""
+    def handle(self):
+        received = _timestamp()
+        data, transport = self.request
+        dns = self.server.dns
+        with dns.lock:
+            dns.ntp["requests"] += 1
+            if (self.client_address[0] != "198.51.100.1" or len(data) != 48
+                    or (data[0] & 0x3f) not in (0x1b, 0x23)):
+                dns.ntp["bad"] += 1
+                return
+            # Synchronized, server mode, stratum 1, poll 64s, precision 2^-20.
+            header = bytes([(data[0] & 0x38) | 4, 1, 6, 236]) + bytes(8) + b"LOCL"
+            reply = header + received + data[40:48] + received + _timestamp()
+            try:
+                transport.sendto(reply, self.client_address)
+            except OSError:
+                dns.ntp["bad"] += 1
+            else:
+                dns.ntp["replies"] += 1
 
 
 class _Plain(socketserver.BaseRequestHandler):
@@ -167,13 +212,19 @@ def listen(stack, dns, cert, key):
             def handle_error(self, request, client_address):
                 dns.wrong()
 
-        service = stack.enter_context(Listener((address, port), _Plain if index is None else _HTTPS))
+        handler = _Clock if port == 123 else _Plain if index is None else _HTTPS
+        service = stack.enter_context(Listener((address, port), handler))
         service.dns, service.index, service.tls = dns, index, tls
         thread = Thread(target=service.serve_forever, args=(.1,))
         thread.start()
         stack.callback(thread.join)
         stack.callback(service.shutdown)
 
+    # Validate the untouched WAN first. The only NTP address is a local /32
+    # in this namespace, just like the peer's synthetic health and echo hosts.
+    _ip("addr", "add", CLOCK + "/32", "dev", "lo")
+    stack.callback(_ip, "addr", "del", CLOCK + "/32", "dev", "lo")
+    start(socketserver.UDPServer, CLOCK, 123)
     for host in (WAN, "2001:db8:4::2"):
         start(socketserver.UDPServer, host, 53)
         start(socketserver.ThreadingTCPServer, host, 53)

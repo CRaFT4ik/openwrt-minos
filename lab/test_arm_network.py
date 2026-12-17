@@ -47,6 +47,24 @@ class Network(unittest.TestCase):
         dns.answer(local, "direct", 1)
         self.assertEqual(dns.snapshot()["local"], 1)
 
+    def test_only_exact_guest_time_servers_get_doh_answers(self):
+        dns = Counters()
+        header = bytes.fromhex("cafe01000001000000000000")
+        tail = b"\x07OpenWrt\x04pool\x03ntp\x03org\0\0\1\0\1"
+        for i in range(4):
+            query = header + b"\x01" + str(i).encode() + tail
+            self.assertEqual(dns.answer(query, "direct", i % 3)[-4:], socket.inet_aton("209.0.0.6"))
+        for wrong in [b"\x014", b"\x0200", b"\x01a\x010", b""]:
+            query = header + wrong + tail
+            self.assertEqual(dns.answer(query, "direct", 1), negative_answer(query))
+        query = header + b"\x010" + tail
+        self.assertEqual(dns.answer(query, "udp53"), negative_answer(query))
+        aaaa = query[:-4] + b"\0\x1c\0\1"
+        self.assertEqual(dns.answer(aaaa, "direct", 0), aaaa[:2] + b"\x81\x80" + aaaa[4:])
+        self.assertEqual(dns.ntp_snapshot()["doh"], [2, 1, 1])
+        self.assertEqual(dns.snapshot()["udp53"], 1)
+        self.assertEqual(dns.snapshot()["direct"], [0, 0, 0])
+
     def test_plain_dns_trace_is_bounded_and_excludes_https(self):
         dns = Counters()
         header = bytes.fromhex("010001000001000000000000")
@@ -71,6 +89,7 @@ class Network(unittest.TestCase):
     def test_wan_dns_witness_separate_from_bypass_counters(self):
         with tempfile.TemporaryDirectory() as tmp, Segment("wan", Path(tmp)) as wan:
             self.assertEqual(wan.request("dns_plain_questions"), [])
+            self.assertEqual(wan.request("ntp"), dict(requests=0, bad=0, replies=0, doh=[0, 0, 0]))
             self.assertEqual(wan.request("dns"), dict(direct=[0, 0, 0], tunnel=[0, 0, 0],
                              wrong=0, udp53=0, tcp53=0, leaks=0, local=0))
             self.assertEqual(wan.request("hits"), dict(direct=0, direct6=0, direct_udp=0, direct_udp6=0))
@@ -156,6 +175,8 @@ class Network(unittest.TestCase):
                     lan.request('dns')
                 with self.assertRaises(ValueError):
                     lan.request('dns_plain_questions')
+                with self.assertRaises(ValueError):
+                    lan.request('ntp')
             with self.assertRaises(OSError):
                 os.fstat(fd)
             self.assertEqual(lan.proc.returncode, 0)

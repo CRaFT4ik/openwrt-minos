@@ -150,6 +150,8 @@ def inspect(role, action, outside=None, dns=None):
         return dns.snapshot()
     if role == 'wan' and action == 'dns_plain_questions' and dns is not None:
         return dns.plain_questions()
+    if role == 'wan' and action == 'ntp' and dns is not None:
+        return dns.ntp_snapshot()
     if role == 'lan' and action in ('route', 'route6', 'echo', 'echo6', 'udp', 'udp6',
                                     'direct', 'direct6', 'direct_udp', 'direct_udp6'):
         return client(action)

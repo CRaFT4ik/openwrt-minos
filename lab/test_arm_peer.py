@@ -8,6 +8,7 @@ import socket
 import subprocess as sp
 import sys
 import tempfile
+import time
 
 import arm_peer
 
@@ -127,6 +128,26 @@ def check_dns(directory, dns):
     assert [row["path"] for row in rows] == ["udp53", "tcp53"]
     assert all(row["source"] == arm_peer.WAN and row["port"] > 0
                and row["name"] == "private.minos.test" and row["qtype"] == 1 for row in rows)
+    question = question[:12] + b"\x012\x07openwrt\x04pool\x03ntp\x03org\0\0\1\0\1"
+    result = request(0, "198.51.100.1")
+    assert result.returncode == 0 and result.stdout[-4:] == socket.inet_aton("209.0.0.6")
+    routes = json.loads(arm_peer._ip("-j", "-4", "route", "show", "table", "all"))
+    local, = [route for route in routes if route["dst"] == "209.0.0.6"]
+    assert local["dev"] == "lo" and local["type"] == "local" and local["protocol"] == "kernel"
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as clock:
+        clock.bind(("198.51.100.1", 0))
+        clock.connect(("209.0.0.6", 123))
+        clock.settimeout(3)
+        clock.send(b"\x23")
+        clock.send(b"\x24" + bytes(47))
+        for version in (3, 4):
+            stamp = os.urandom(8)
+            clock.send(bytes([(version << 3) | 3]) + bytes(39) + stamp)
+            reply = clock.recv(512)
+            assert len(reply) == 48 and reply[:2] == bytes([(version << 3) | 4, 1])
+            assert reply[24:32] == stamp and reply[16:24] <= reply[32:40] <= reply[40:48]
+            assert abs(int.from_bytes(reply[40:44], "big") - 2208988800 - time.time()) < 3
+    assert dns.ntp_snapshot() == dict(requests=4, bad=2, replies=2, doh=[1, 0, 0])
 
 
 def exercise(directory):
