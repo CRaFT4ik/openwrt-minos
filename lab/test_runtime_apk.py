@@ -1,7 +1,7 @@
 """Install signed product APKs on a disposable offline ARM OpenWrt disk."""
 from pathlib import Path
 import sys
-from test_adoption import guest
+from arm_guest import guest
 
 
 INSTALL = r"""set -e
@@ -44,4 +44,4 @@ def inputs(feed, key):
 
 if __name__ == "__main__":
     kernel, disk, feed, key = sys.argv[1:]
-    guest(kernel, disk, INSTALL, b"TEST=> installed standby", inputs(feed, key), fixture=None)
+    guest(kernel, disk, INSTALL, b"TEST=> installed standby", inputs(feed, key))

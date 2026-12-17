@@ -151,7 +151,7 @@ class Feed(unittest.TestCase):
             providers = home / "platform-1-r1.apk"
             run(APK, "mkpkg", "--sign-key", key, "--files", empty,
                 "-I", "name:platform", "-I", "version:1-r1", "-I", "arch:" + ARCH,
-                "-I", "provides:libc libgcc1 rpcd luci-base firewall4 ip-full kmod-nft-socket kmod-nft-tproxy ca-bundle ucode-mod-uci",
+                "-I", "provides:libc libgcc1 rpcd luci-base firewall4 ip-full kmod-nft-socket kmod-nft-tproxy ca-bundle ucode-mod-uci ucode-mod-ubus",
                 "-o", providers)
             run(*db, "--initdb", "--repository", home / "one/packages.adb",
                 "add", providers, "minos-cli", "luci-app-minos")

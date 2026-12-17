@@ -70,7 +70,7 @@ def manifest(bins, version):
         content.append((ui / "htdocs" / path, "www/" + path, 0o644))
     dep = f"minos-core={version}"
     return [
-        ("minos-core", ARCH, "libc libgcc1 rpcd firewall4 ip-full kmod-nft-socket kmod-nft-tproxy ca-bundle ucode-mod-uci", core),
+        ("minos-core", ARCH, "libc libgcc1 rpcd firewall4 ip-full kmod-nft-socket kmod-nft-tproxy ca-bundle ucode-mod-uci ucode-mod-ubus", core),
         ("minos-cli", ARCH, "libc libgcc1 " + dep, [(bins["minos-cli"], "usr/bin/minos-cli", 0o755)]),
         ("luci-app-minos", "noarch", "luci-base " + dep, content),
     ]
